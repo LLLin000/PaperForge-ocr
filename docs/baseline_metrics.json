@@ -1,0 +1,77 @@
+{
+  "baseline_source": {
+    "repository": "github-release",
+    "commit": "bd9bf94e",
+    "python_version": "3.14.0",
+    "pytest_version": "9.0.2",
+    "recorded_at": "2026-12-04"
+  },
+  "core_ocr_suite": {
+    "files": [
+      "tests/test_ocr_pipeline_v3.py",
+      "tests/test_ocr_arbiter.py",
+      "tests/test_e2e_ocr_pipeline.py",
+      "tests/test_ocr_object_writeback.py",
+      "tests/test_ocr_initial_fulltext_writeback.py"
+    ],
+    "passed": 58,
+    "failed": 0,
+    "skipped": 0,
+    "duration_seconds": 39.08
+  },
+  "offline_trace_expectations": {
+    "file": "tests/test_ocr_trace_vs_expectations.py",
+    "passed": 4,
+    "failed": 0,
+    "assertions_passed": 81,
+    "assertions_total": 81,
+    "duration_seconds": 0.80
+  },
+  "pdf_backend_benchmark": {
+    "corpus": "6 PDFs / 38 pages / 135,160 chars (paper_{a,b,c}.pdf + Imler 2024 8p + Collarile 2018 7p + He 2024 20p)",
+    "environment": {
+      "pymupdf": "1.28.0",
+      "pypdfium2": "5.3.0",
+      "pdfplumber": "0.11.9"
+    },
+    "metrics": {
+      "raster_150dpi_rgb_ms_per_page": {
+        "pymupdf": 36.10,
+        "pypdfium2": 52.44,
+        "ratio_p2_over_fitz": 1.45
+      },
+      "raster_200dpi_rgb_ms_per_page": {
+        "pymupdf": 81.10,
+        "pypdfium2": 97.62,
+        "ratio_p2_over_fitz": 1.20
+      },
+      "raster_384x512_mobilenetv3_ms_per_page": {
+        "pymupdf": 35.77,
+        "pypdfium2": 64.36,
+        "ratio_p2_over_fitz": 1.80
+      },
+      "text_spans_font_style_ms_per_page": {
+        "pymupdf": 28.63,
+        "pypdfium2": 73.94,
+        "pdfplumber": 1835.17,
+        "ratio_p2_over_fitz": 2.58,
+        "font_size_delta_pt_median": 0.000,
+        "font_size_delta_pt_max": 0.000,
+        "italic_bold_exact_pages": "38/38"
+      },
+      "vector_lines_table_rules_ms_per_page": {
+        "pymupdf": 16.34,
+        "pypdfium2": 15.29,
+        "pdfplumber": 1832.89,
+        "ratio_p2_over_fitz": 0.94,
+        "table_band_exact_pages": "38/38"
+      },
+      "toc_named_dests_boxes_ms_per_doc": {
+        "pymupdf": 18.46,
+        "pypdfium2": 71.29,
+        "pypdf": 58.71,
+        "ratio_p2_over_fitz": 3.86
+      }
+    }
+  }
+}
