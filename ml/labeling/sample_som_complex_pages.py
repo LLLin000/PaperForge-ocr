@@ -167,7 +167,7 @@ def main(argv: list[str] | None = None) -> None:
         pm = paper_meta.get(key, {})
         journal = pm.get("journal") or f"unknown_{key}"
         fi = json.loads(fi_p.read_text(encoding="utf-8"))
-        blocks = [json.loads(l) for l in sf.read_text(encoding="utf-8").splitlines() if l.strip()]
+        blocks = [json.loads(line) for line in sf.read_text(encoding="utf-8").splitlines() if line.strip()]
 
         by_page: dict[int, list[dict[str, Any]]] = defaultdict(list)
         for b in blocks:
@@ -317,9 +317,9 @@ def main(argv: list[str] | None = None) -> None:
     for idx, r in enumerate(picked_previews, 1):
         sf = ocr_root / r["key"] / "structure" / "blocks.structured.jsonl"
         pblocks = [
-            json.loads(l)
-            for l in sf.read_text(encoding="utf-8").splitlines()
-            if l.strip() and int(json.loads(l).get("page") or 0) == r["page"]
+            json.loads(line)
+            for line in sf.read_text(encoding="utf-8").splitlines()
+            if line.strip() and int(json.loads(line).get("page") or 0) == r["page"]
         ]
         out_png = preview_dir / f"som-preview-{idx}-{r['key']}-p{r['page']}.png"
         bar = (

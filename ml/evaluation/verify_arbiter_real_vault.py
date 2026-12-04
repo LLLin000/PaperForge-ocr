@@ -60,7 +60,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Verify OCR Arbiter (off/shadow/hybrid) end-to-end on real vault papers."
     )
-    add_common_data_args(parser, include_pdf_root=True, include_db=True, include_host_repo=True)
+    add_common_data_args(parser, include_pdf_root=True, include_db=True)
     parser.add_argument(
         "--labels-jsonl",
         type=Path,
@@ -80,7 +80,7 @@ def main(argv: list[str] | None = None) -> None:
     args = build_arg_parser().parse_args(argv)
     ocr_root = require_dir(args.vault_ocr_dir, "OCR vault")
     som_path = args.labels_jsonl or (args.data_dir / "som_teacher_labels.jsonl")
-    rt = load_pipeline_runtime(args.host_repo)
+    rt = load_pipeline_runtime()
     pdf_map = build_pdf_map(args.db_path)
 
     spotlight = parse_spotlight_keys(args.spotlight_keys)
@@ -161,7 +161,7 @@ def main(argv: list[str] | None = None) -> None:
         off_ms_list.sort()
         hyb_ms_list.sort()
         mid = len(off_ms_list) // 2
-        overhead = sorted(h - o for h, o in zip(hyb_ms_list, off_ms_list))
+        overhead = sorted(h - o for h, o in zip(hyb_ms_list, off_ms_list, strict=True))
         print("\n=== REAL-VAULT END-TO-END SUMMARY ===")
         print(f"Papers replayed      : {len(keys)}")
         print(f"Shadow zero-mutation : {'PASS (0 diffs)' if shadow_mismatches == 0 else f'FAIL ({shadow_mismatches})'}")

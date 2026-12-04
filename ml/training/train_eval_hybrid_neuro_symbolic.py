@@ -102,7 +102,7 @@ def symbolic_rule_features(
     inner_owner: dict[str, str],
     cap_owner: dict[str, str],
     fig_conf: dict[str, float],
-) -> "np.ndarray":
+) -> np.ndarray:
     """Explicit symbolic / text-rule signals emitted by V3 before final commit."""
     import numpy as np
 
@@ -139,10 +139,10 @@ def symbolic_rule_features(
 
 def solve_global_caption_assignment(
     page_metas: list[dict[str, Any]],
-    probs: "np.ndarray",
+    probs: np.ndarray,
     preds_sf_by_page: dict[tuple[str, int], dict[tuple[str, str], float]],
     tau: float = 0.45,
-) -> "np.ndarray":
+) -> np.ndarray:
     """Global 1-to-1 Hungarian assignment per page over predicted figure clusters."""
     import numpy as np
     from scipy.optimize import linear_sum_assignment
@@ -156,10 +156,10 @@ def solve_global_caption_assignment(
         assets = sorted({str(page_metas[i]["id_j"]) for i in idxs})
         parent = {a: a for a in assets}
 
-        def find(x: str) -> str:
-            while parent[x] != x:
-                parent[x] = parent[parent[x]]
-                x = parent[x]
+        def find(x: str, _parent: dict[str, str] = parent) -> str:
+            while _parent[x] != x:
+                _parent[x] = _parent[_parent[x]]
+                x = _parent[x]
             return x
 
         sf_map = preds_sf_by_page.get(pk_pg, {})
@@ -191,7 +191,7 @@ def solve_global_caption_assignment(
 
         row_ind, col_ind = linear_sum_assignment(-score_mat)
         assigned: dict[str, set[str]] = defaultdict(set)
-        for r_idx, c_idx in zip(row_ind, col_ind):
+        for r_idx, c_idx in zip(row_ind, col_ind, strict=True):
             if score_mat[r_idx, c_idx] >= tau:
                 t = cand_texts[r_idx]
                 for a in cluster_list[c_idx]:
@@ -246,7 +246,7 @@ def main(argv: list[str] | None = None) -> None:
     from sklearn.decomposition import PCA
     from sklearn.metrics import f1_score, precision_score, recall_score
 
-    records = [json.loads(l) for l in labels_jsonl.read_text(encoding="utf-8").splitlines() if l.strip()]
+    records = [json.loads(line) for line in labels_jsonl.read_text(encoding="utf-8").splitlines() if line.strip()]
     tr_recs = [r for r in records if r["split"] == "train"]
     ev_recs = [r for r in records if r["split"] == "eval"]
     tr_j = {r["journal"] for r in tr_recs}
@@ -273,9 +273,9 @@ def main(argv: list[str] | None = None) -> None:
         if not pdf_p:
             continue
         blocks = [
-            json.loads(l)
-            for l in (ocr_root / key / "structure" / "blocks.structured.jsonl").read_text(encoding="utf-8").splitlines()
-            if l.strip()
+            json.loads(line)
+            for line in (ocr_root / key / "structure" / "blocks.structured.jsonl").read_text(encoding="utf-8").splitlines()
+            if line.strip()
         ]
         pblocks = [
             b
@@ -393,7 +393,7 @@ def main(argv: list[str] | None = None) -> None:
         tr_m, ev_m = splits == "train", splits == "eval"
         y_tr, y_ev = np.array(d["y"], dtype=np.int64)[tr_m], np.array(d["y"], dtype=np.int64)[ev_m]
         v3_ev = np.array(d["v3"], dtype=np.int64)[ev_m]
-        meta_ev = [m for m, ok in zip(d["meta"], ev_m) if ok]
+        meta_ev = [m for m, ok in zip(d["meta"], ev_m, strict=True) if ok]
 
         Xg_tr, Xg_ev = np.vstack(d["Xg"])[tr_m], np.vstack(d["Xg"])[ev_m]
         Xs_tr, Xs_ev = np.vstack(d["Xs"])[tr_m], np.vstack(d["Xs"])[ev_m]
@@ -404,7 +404,13 @@ def main(argv: list[str] | None = None) -> None:
         Xc_tr = np.hstack([Xc_tr_raw[:, :2], pca.transform(Xc_tr_raw[:, 2:])])
         Xc_ev = np.hstack([Xc_ev_raw[:, :2], pca.transform(Xc_ev_raw[:, 2:])])
 
-        def train_predict(Xtr: np.ndarray, Xev: np.ndarray, balanced: bool = False):
+        def train_predict(
+            Xtr: np.ndarray,
+            Xev: np.ndarray,
+            balanced: bool = False,
+            _y_tr: np.ndarray = y_tr,
+            _y_ev: np.ndarray = y_ev,
+        ):
             clf = lgb.LGBMClassifier(
                 n_estimators=120,
                 max_depth=5,
@@ -418,7 +424,7 @@ def main(argv: list[str] | None = None) -> None:
                 verbosity=-1,
                 n_jobs=1,
             )
-            clf.fit(Xtr, y_tr)
+            clf.fit(Xtr, _y_tr)
             probs = clf.predict_proba(Xev)[:, 1]
             preds = (probs >= 0.50).astype(np.int64)
             kb = len(clf.booster_.model_to_string().encode("utf-8")) / 1024.0
@@ -426,9 +432,9 @@ def main(argv: list[str] | None = None) -> None:
                 probs,
                 preds,
                 {
-                    "f1": round(float(f1_score(y_ev, preds, zero_division=0)), 4),
-                    "prec": round(float(precision_score(y_ev, preds, zero_division=0)), 4),
-                    "rec": round(float(recall_score(y_ev, preds, zero_division=0)), 4),
+                    "f1": round(float(f1_score(_y_ev, preds, zero_division=0)), 4),
+                    "prec": round(float(precision_score(_y_ev, preds, zero_division=0)), 4),
+                    "rec": round(float(recall_score(_y_ev, preds, zero_division=0)), 4),
                     "kb": round(kb, 1),
                 },
             )
@@ -447,7 +453,7 @@ def main(argv: list[str] | None = None) -> None:
         )
 
         if tname == "same_figure":
-            for m, p in zip(meta_ev, probs_H):
+            for m, p in zip(meta_ev, probs_H, strict=True):
                 hybrid_sf_probs_by_page[(m["key"], m["page"])][(str(m["id_i"]), str(m["id_j"]))] = float(p)
 
         res_HG = None

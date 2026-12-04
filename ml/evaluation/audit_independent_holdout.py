@@ -64,7 +64,7 @@ def scan_holdout_pool(
         n_caps_by_pg: Counter[int] = Counter()
         has_roman = False
         try:
-            with open(blk_p, "r", encoding="utf-8") as fh:
+            with open(blk_p, encoding="utf-8") as fh:
                 for line in fh:
                     if not line.strip():
                         continue
@@ -260,8 +260,8 @@ def analyze_blind_spots(res: dict[str, Any]) -> dict[str, Any]:
     rendered = res["rendered"]
 
     unmatched_legs = [
-        {"page": l.get("page"), "block_id": l.get("block_id"), "text": str(l.get("text") or "")[:90]}
-        for l in (figs.get("unmatched_legends") or [])
+        {"page": leg.get("page"), "block_id": leg.get("block_id"), "text": str(leg.get("text") or "")[:90]}
+        for leg in (figs.get("unmatched_legends") or [])
     ]
     unmatched_asts = [
         {"page": a.get("page"), "block_id": a.get("block_id")}
@@ -301,7 +301,7 @@ def analyze_blind_spots(res: dict[str, Any]) -> dict[str, Any]:
     heading_events = getattr(rendered, "heading_events", []) or []
     heading_levels = [h.get("level") for h in heading_events]
     max_level_jump = 0
-    for a, b in zip(heading_levels, heading_levels[1:]):
+    for a, b in zip(heading_levels, heading_levels[1:], strict=False):
         if a and b and (b - a) > max_level_jump:
             max_level_jump = b - a
     opening_chars = 0
@@ -343,7 +343,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Run stratified independent holdout stress audit (off vs hybrid)."
     )
-    add_common_data_args(parser, include_pdf_root=True, include_db=True, include_host_repo=True)
+    add_common_data_args(parser, include_pdf_root=True, include_db=True)
     parser.add_argument(
         "--out-json",
         type=Path,
@@ -363,7 +363,7 @@ def main(argv: list[str] | None = None) -> None:
     args = build_arg_parser().parse_args(argv)
     ocr_root = require_dir(args.vault_ocr_dir, "OCR vault")
     out_json = args.out_json or (args.output_dir / "independent_holdout_audit.json")
-    rt = load_pipeline_runtime(args.host_repo)
+    rt = load_pipeline_runtime()
     db_map = build_pdf_map(args.db_path)
 
     excluded = load_excluded_keys(

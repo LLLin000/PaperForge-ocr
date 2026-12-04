@@ -157,7 +157,7 @@ def main(argv: list[str] | None = None) -> None:
 
         blocks: list[dict[str, Any]] = []
         max_page = page_count
-        with open(blocks_path, "r", encoding="utf-8") as fh:
+        with open(blocks_path, encoding="utf-8") as fh:
             for line in fh:
                 line = line.strip()
                 if not line:
@@ -194,25 +194,40 @@ def main(argv: list[str] | None = None) -> None:
                 paper_body_chars += len(text)
                 indexed_body_chars_total += len(text)
 
-            def _flag(dtype: str) -> None:
+            def _flag(
+                dtype: str,
+                *,
+                _key: str = key,
+                _health: str = health,
+                _paper_defects: Counter[str] = paper_defects,
+                _pg: int = pg,
+                _max_page: int = max_page,
+                _b: dict[str, Any] = b,
+                _seed: str = seed,
+                _role: str = role,
+                _rsrc: str = rsrc,
+                _idx_def: bool = idx_def,
+                _conf: Any = conf,
+                _text: str = text,
+            ) -> None:
                 defect_counts[dtype] += 1
-                defect_papers[dtype].add(key)
-                defect_by_health[health][dtype] += 1
-                paper_defects[dtype] += 1
+                defect_papers[dtype].add(_key)
+                defect_by_health[_health][dtype] += 1
+                _paper_defects[dtype] += 1
                 if len(defect_samples[dtype]) < 8:
                     defect_samples[dtype].append(
                         {
-                            "key": key,
-                            "page": pg,
-                            "max_page": max_page,
-                            "block_id": b.get("block_id"),
-                            "seed_role": seed,
-                            "role": role,
-                            "role_source": rsrc,
-                            "index_default": idx_def,
-                            "conf": conf,
-                            "health": health,
-                            "text": text[:160],
+                            "key": _key,
+                            "page": _pg,
+                            "max_page": _max_page,
+                            "block_id": _b.get("block_id"),
+                            "seed_role": _seed,
+                            "role": _role,
+                            "role_source": _rsrc,
+                            "index_default": _idx_def,
+                            "conf": _conf,
+                            "health": _health,
+                            "text": _text[:160],
                         }
                     )
 

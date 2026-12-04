@@ -65,7 +65,6 @@ def add_common_data_args(
     include_pdf_root: bool = False,
     include_db: bool = False,
     include_models: bool = False,
-    include_host_repo: bool = False,
 ) -> None:
     """Attach standard `PFOCR_*`-backed CLI path flags to an ArgumentParser."""
     defaults = resolve_default_paths()
@@ -113,13 +112,6 @@ def add_common_data_args(
             type=Path,
             default=defaults["models_dir"],
             help="Target model bundle directory (env: PFOCR_MODELS_DIR).",
-        )
-    if include_host_repo:
-        parser.add_argument(
-            "--host-repo",
-            type=Path,
-            default=_env_path("PFOCR_HOST_REPO"),
-            help="Optional path to a runtime repo containing `paperforge` or `paperforge_ocr` (env: PFOCR_HOST_REPO).",
         )
 
 
@@ -220,7 +212,7 @@ def render_page_rgb(
     target_w: int | None = None,
     target_h: int | None = None,
     dpi: float = 150.0,
-) -> "np.ndarray":
+) -> np.ndarray:
     """Render a 1-indexed PDF page to an RGB uint8 NumPy array via Apache-2.0/BSD `pypdfium2`."""
     import numpy as np
     import pypdfium2 as pdfium
@@ -243,21 +235,15 @@ def render_page_rgb(
         doc.close()
 
 
-def extract_page_drawings_pdfium(pdf_path: Path, page_num: int) -> tuple[list[dict[str, Any]], float, float]:
-    """Extract vector line/rect drawings and page dimensions via `pypdfium2`."""
+def extract_page_vector_layout_pdfium(pdf_path: Path, page_num: int):
+    """Extract normalized `PageVectorLayout` for a 1-indexed page via `PdfiumBackend`."""
+    ensure_repo_on_syspath()
     from paperforge_ocr.pdf.pdfium import PdfiumBackend
 
     backend = PdfiumBackend()
     doc = backend.open(pdf_path)
     try:
-        w_pt, h_pt = doc.page_size(page_num)
-        vlayout = doc.extract_page_vectors(page_num)
-        drawings: list[dict[str, Any]] = []
-        for rule in vlayout.rules:
-            drawings.append({"rect": rule.bbox.as_tuple(), "type": "rule"})
-        for rect in vlayout.rects:
-            drawings.append({"rect": rect.bbox.as_tuple(), "type": "rect"})
-        return drawings, float(w_pt), float(h_pt)
+        return doc.extract_page_vectors(page_num - 1)
     finally:
         doc.close()
 
@@ -305,15 +291,11 @@ def parse_spotlight_keys(cli_keys: str | None) -> list[str]:
     return [k.strip() for k in raw.split(",") if k.strip()]
 
 
-def ensure_repo_on_syspath(host_repo: Path | None = None) -> None:
-    """Add `src/` and an optional host runtime repo to `sys.path` for pipeline imports."""
+def ensure_repo_on_syspath() -> None:
+    """Add `src/` to `sys.path` for standalone `paperforge_ocr` imports."""
     src_dir = str(REPO_ROOT / "src")
     if src_dir not in sys.path:
         sys.path.insert(0, src_dir)
-    if host_repo is not None:
-        hr = str(host_repo.resolve())
-        if hr not in sys.path:
-            sys.path.insert(0, hr)
 
 
 def load_seed_blocks(ocr_root: Path, key: str) -> list[dict[str, Any]]:
@@ -341,53 +323,25 @@ def load_seed_blocks(ocr_root: Path, key: str) -> list[dict[str, Any]]:
     return rows
 
 
-def load_pipeline_runtime(host_repo: Path | None = None) -> dict[str, Any]:
-    """Import OCR pipeline stage functions from `paperforge_ocr` or `--host-repo`."""
-    ensure_repo_on_syspath(host_repo)
-    try:
-        from paperforge_ocr.arbiter import create_ocr_arbiter  # type: ignore[import-not-found]
-        from paperforge_ocr.export import render_fulltext_markdown  # type: ignore[import-not-found]
-        from paperforge_ocr.layout import (  # type: ignore[import-not-found]
-            DocumentStructure,
-            post_match_normalize,
-            pre_match_normalize,
-        )
-        from paperforge_ocr.association import (  # type: ignore[import-not-found]
-            commit_object_roles,
-            run_association_stage,
-        )
+def load_pipeline_runtime() -> dict[str, Any]:
+    """Import standalone `paperforge_ocr` pipeline stage functions."""
+    ensure_repo_on_syspath()
+    from paperforge_ocr.arbiter import create_ocr_arbiter
+    from paperforge_ocr.association import commit_object_roles, run_association_stage
+    from paperforge_ocr.export import build_structure_tree, render_fulltext_markdown
+    from paperforge_ocr.semantics import (
+        DocumentStructure,
+        post_match_normalize,
+        pre_match_normalize,
+    )
 
-        return {
-            "create_ocr_arbiter": create_ocr_arbiter,
-            "DocumentStructure": DocumentStructure,
-            "pre_match_normalize": pre_match_normalize,
-            "run_association_stage": run_association_stage,
-            "post_match_normalize": post_match_normalize,
-            "commit_object_roles": commit_object_roles,
-            "render_fulltext_markdown": render_fulltext_markdown,
-            "build_structure_tree": None,
-        }
-    except ImportError:
-        if host_repo is None:
-            raise ImportError(
-                "Standalone `paperforge_ocr` pipeline stages (arbiter/layout/association/export) "
-                "are not yet installed, and `--host-repo` was not provided."
-            )
-        from paperforge.retrieval.structure_tree import build_structure_tree
-        from paperforge.worker.ocr_arbiter import create_ocr_arbiter
-        from paperforge.worker.ocr_document import DocumentStructure
-        from paperforge.worker.ocr_object_stage import commit_object_roles, run_association_stage
-        from paperforge.worker.ocr_post_match_normalize import post_match_normalize
-        from paperforge.worker.ocr_pre_match_normalize import pre_match_normalize
-        from paperforge.worker.ocr_render import render_fulltext_markdown
-
-        return {
-            "create_ocr_arbiter": create_ocr_arbiter,
-            "DocumentStructure": DocumentStructure,
-            "pre_match_normalize": pre_match_normalize,
-            "run_association_stage": run_association_stage,
-            "post_match_normalize": post_match_normalize,
-            "commit_object_roles": commit_object_roles,
-            "render_fulltext_markdown": render_fulltext_markdown,
-            "build_structure_tree": build_structure_tree,
-        }
+    return {
+        "create_ocr_arbiter": create_ocr_arbiter,
+        "DocumentStructure": DocumentStructure,
+        "pre_match_normalize": pre_match_normalize,
+        "run_association_stage": run_association_stage,
+        "post_match_normalize": post_match_normalize,
+        "commit_object_roles": commit_object_roles,
+        "render_fulltext_markdown": render_fulltext_markdown,
+        "build_structure_tree": build_structure_tree,
+    }

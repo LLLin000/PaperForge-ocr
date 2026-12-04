@@ -74,11 +74,11 @@ def make_unbiased_som_jpeg(
     from PIL import Image, ImageDraw, ImageFont
 
     blocks = [
-        json.loads(l)
-        for l in (ocr_root / paper_key / "structure" / "blocks.structured.jsonl")
+        json.loads(line)
+        for line in (ocr_root / paper_key / "structure" / "blocks.structured.jsonl")
         .read_text(encoding="utf-8")
         .splitlines()
-        if l.strip()
+        if line.strip()
     ]
     pblocks = [
         b

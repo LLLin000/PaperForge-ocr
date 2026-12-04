@@ -35,7 +35,7 @@ from common import (  # noqa: E402
     add_common_data_args,
     build_pdf_map,
     ensure_repo_on_syspath,
-    extract_page_drawings_pdfium,
+    extract_page_vector_layout_pdfium,
     render_page_rgb,
     require_dir,
     resolve_pdf_path,
@@ -43,9 +43,9 @@ from common import (  # noqa: E402
 
 
 def numpy_roi_align_mean(
-    feat_chw: "np.ndarray",
+    feat_chw: np.ndarray,
     boxes_norm: list[tuple[float, float, float, float]],
-) -> "np.ndarray":
+) -> np.ndarray:
     """Pure-NumPy bilinear RoIAlign (2x2 spatial grid averaged -> (N, C)) matching torchvision aligned=True."""
     import numpy as np
 
@@ -89,21 +89,21 @@ def numpy_roi_align_mean(
 
 def pack_mlp_arrays(
     prefix: str,
-    scaler: "StandardScaler",
-    mlp: "MLPClassifier",
-    store: dict[str, "np.ndarray"],
+    scaler: StandardScaler,
+    mlp: MLPClassifier,
+    store: dict[str, np.ndarray],
 ) -> None:
     import numpy as np
 
     store[f"{prefix}__mean"] = scaler.mean_.astype(np.float32)
     store[f"{prefix}__scale"] = scaler.scale_.astype(np.float32)
-    for i, (w, b) in enumerate(zip(mlp.coefs_, mlp.intercepts_)):
+    for i, (w, b) in enumerate(zip(mlp.coefs_, mlp.intercepts_, strict=True)):
         store[f"{prefix}__w{i}"] = w.astype(np.float32)
         store[f"{prefix}__b{i}"] = b.astype(np.float32)
     store[f"{prefix}__n_layers"] = np.array([len(mlp.coefs_)], dtype=np.int32)
 
 
-def numpy_mlp_predict_proba(prefix: str, store: dict[str, "np.ndarray"], X: "np.ndarray") -> "np.ndarray":
+def numpy_mlp_predict_proba(prefix: str, store: dict[str, np.ndarray], X: np.ndarray) -> np.ndarray:
     """Exact pure-NumPy inference for exported StandardScaler + ReLU MLPClassifier."""
     import numpy as np
 
@@ -122,7 +122,7 @@ def numpy_mlp_predict_proba(prefix: str, store: dict[str, "np.ndarray"], X: "np.
     return ex / np.sum(ex, axis=1, keepdims=True)
 
 
-def pack_lgbm_arrays(prefix: str, clf: "lgb.LGBMClassifier", store: dict[str, "np.ndarray"]) -> None:
+def pack_lgbm_arrays(prefix: str, clf: lgb.LGBMClassifier, store: dict[str, np.ndarray]) -> None:
     """Serialize a binary LightGBM ensemble into compact flat NumPy arrays."""
     import numpy as np
 
@@ -167,7 +167,7 @@ def pack_lgbm_arrays(prefix: str, clf: "lgb.LGBMClassifier", store: dict[str, "n
     store[f"{prefix}__val"] = np.array(val_list, dtype=np.float64)
 
 
-def numpy_lgbm_predict_proba(prefix: str, store: dict[str, "np.ndarray"], X: "np.ndarray") -> "np.ndarray":
+def numpy_lgbm_predict_proba(prefix: str, store: dict[str, np.ndarray], X: np.ndarray) -> np.ndarray:
     """Vectorized pure-NumPy binary GBDT inference (zero lightgbm runtime dependency)."""
     import numpy as np
 
@@ -207,62 +207,34 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def _load_feature_extractors(host_repo: Path | None):
-    """Import Seam 1-4 feature extractors from `paperforge_ocr` or `--host-repo`."""
-    ensure_repo_on_syspath(host_repo)
-    try:
-        from paperforge_ocr.arbiter.features import (  # type: ignore[import-not-found]
-            extract_asset_geom_features,
-            extract_pair_geom_features,
-            extract_seam1_block_features,
-            extract_table_asset_geom_features,
-        )
-        from paperforge_ocr.evidence.blueprint import (  # type: ignore[import-not-found]
-            build_document_blueprint,
-            build_page_vector_layout_from_drawings,
-            infer_page_dims,
-            norm_box as bp_norm_box,
-        )
+def _load_feature_extractors():
+    """Import Seam 1-4 feature extractors directly from `paperforge_ocr`."""
+    ensure_repo_on_syspath()
+    from paperforge_ocr.arbiter.hybrid import (
+        extract_asset_geom_features,
+        extract_pair_geom_features,
+        extract_seam1_block_features,
+        extract_table_asset_geom_features,
+    )
+    from paperforge_ocr.evidence.blueprint import (
+        _infer_page_dims as infer_page_dims,
+    )
+    from paperforge_ocr.evidence.blueprint import (
+        build_document_blueprint,
+    )
+    from paperforge_ocr.evidence.blueprint import (
+        norm_box as bp_norm_box,
+    )
 
-        return (
-            extract_asset_geom_features,
-            extract_pair_geom_features,
-            extract_seam1_block_features,
-            extract_table_asset_geom_features,
-            build_document_blueprint,
-            build_page_vector_layout_from_drawings,
-            infer_page_dims,
-            bp_norm_box,
-        )
-    except ImportError:
-        if host_repo is None:
-            raise ImportError(
-                "Standalone `paperforge_ocr.arbiter` feature extractors are not yet available; "
-                "pass `--host-repo` to use a legacy host checkout."
-            )
-        from paperforge.worker.ocr_arbiter import (
-            extract_asset_geom_features,
-            extract_pair_geom_features,
-            extract_seam1_block_features,
-            extract_table_asset_geom_features,
-        )
-        from paperforge.worker.ocr_blueprint import (
-            build_document_blueprint,
-            build_page_vector_layout_from_drawings,
-            infer_page_dims,
-            norm_box as bp_norm_box,
-        )
-
-        return (
-            extract_asset_geom_features,
-            extract_pair_geom_features,
-            extract_seam1_block_features,
-            extract_table_asset_geom_features,
-            build_document_blueprint,
-            build_page_vector_layout_from_drawings,
-            infer_page_dims,
-            bp_norm_box,
-        )
+    return (
+        extract_asset_geom_features,
+        extract_pair_geom_features,
+        extract_seam1_block_features,
+        extract_table_asset_geom_features,
+        build_document_blueprint,
+        infer_page_dims,
+        bp_norm_box,
+    )
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -274,7 +246,6 @@ def build_arg_parser() -> argparse.ArgumentParser:
         include_pdf_root=True,
         include_db=True,
         include_models=True,
-        include_host_repo=True,
     )
     parser.add_argument(
         "--split-file",
@@ -310,17 +281,16 @@ def main(argv: list[str] | None = None) -> None:
     import lightgbm as lgb
     import numpy as np
     import onnxruntime as ort
+    import phase_e1_e2_benchmark as e1
     import torch
     import torchvision.models as tv_models
+    import train_eval_hybrid_neuro_symbolic as hy
+    import train_eval_student_ab as te
     from sklearn.decomposition import PCA, TruncatedSVD
     from sklearn.feature_extraction.text import TfidfVectorizer
     from sklearn.metrics import f1_score, precision_score, recall_score
     from sklearn.neural_network import MLPClassifier
     from sklearn.preprocessing import StandardScaler
-
-    import phase_e1_e2_benchmark as e1
-    import train_eval_hybrid_neuro_symbolic as hy
-    import train_eval_student_ab as te
 
     (
         extract_asset_geom_features,
@@ -328,10 +298,9 @@ def main(argv: list[str] | None = None) -> None:
         extract_seam1_block_features,
         extract_table_asset_geom_features,
         build_document_blueprint,
-        build_page_vector_layout_from_drawings,
         infer_page_dims,
         bp_norm_box,
-    ) = _load_feature_extractors(args.host_repo)
+    ) = _load_feature_extractors()
 
     models_dir.mkdir(parents=True, exist_ok=True)
     store: dict[str, np.ndarray] = {}
@@ -417,7 +386,7 @@ def main(argv: list[str] | None = None) -> None:
     }
     print(f"[2/3] Seam 1 Block Role Arbiter -> Macro-F1={role_f1:.4f} (parity diff={max_diff_r:.2e})")
 
-    records = [json.loads(l) for l in labels_jsonl.read_text(encoding="utf-8").splitlines() if l.strip()]
+    records = [json.loads(line) for line in labels_jsonl.read_text(encoding="utf-8").splitlines() if line.strip()]
     pdf_map = build_pdf_map(args.db_path)
 
     tasks = ("same_figure", "inner_text", "caption_match")
@@ -435,9 +404,9 @@ def main(argv: list[str] | None = None) -> None:
         if not pdf_p:
             continue
         blocks = [
-            json.loads(l)
-            for l in (ocr_root / key / "structure" / "blocks.structured.jsonl").read_text(encoding="utf-8").splitlines()
-            if l.strip()
+            json.loads(line)
+            for line in (ocr_root / key / "structure" / "blocks.structured.jsonl").read_text(encoding="utf-8").splitlines()
+            if line.strip()
         ]
         if key not in paper_bp_cache:
             paper_bp_cache[key] = build_document_blueprint(blocks)
@@ -571,7 +540,7 @@ def main(argv: list[str] | None = None) -> None:
         tr_m, ev_m = splits == "train", splits == "eval"
         y_tr, y_ev = np.array(d["y"], dtype=np.int64)[tr_m], np.array(d["y"], dtype=np.int64)[ev_m]
         v3_ev = np.array(d["v3"], dtype=np.int64)[ev_m]
-        meta_ev = [m for m, ok in zip(d["meta"], ev_m) if ok]
+        meta_ev = [m for m, ok in zip(d["meta"], ev_m, strict=True) if ok]
         Xg_tr, Xg_ev = np.vstack(d["Xg"])[tr_m], np.vstack(d["Xg"])[ev_m]
         Xc_tr_raw, Xc_ev_raw = np.vstack(d["Xc"])[tr_m], np.vstack(d["Xc"])[ev_m]
 
@@ -708,11 +677,10 @@ def main(argv: list[str] | None = None) -> None:
                     continue
                 try:
                     img_rgb = render_page_rgb(pdf_p, pg, target_w=384, target_h=512)
-                    drws, pw_pt, ph_pt = extract_page_drawings_pdfium(pdf_p, pg)
+                    vl = extract_page_vector_layout_pdfium(pdf_p, pg)
                 except Exception:
                     continue
                 feat_chw, _ = run_onnx_page(img_rgb)
-                vl = build_page_vector_layout_from_drawings(pg, drws, pw_pt, ph_pt)
                 fpw, fph = infer_page_dims(pblks)
                 boxes = [bp_norm_box(b, fpw, fph) for b, _ in items]
                 vecs = numpy_roi_align_mean(feat_chw, boxes)

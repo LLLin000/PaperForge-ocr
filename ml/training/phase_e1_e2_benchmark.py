@@ -285,7 +285,7 @@ def build_phase_e1_split(
     return split
 
 
-def extract_paper_features(key: str, ocr_root: Path) -> tuple["np.ndarray", list[str], list[dict[str, Any]]]:
+def extract_paper_features(key: str, ocr_root: Path) -> tuple[np.ndarray, list[str], list[dict[str, Any]]]:
     """Extract 46 geometric, typographic, and lexical features per block (zero post-rule leakage)."""
     import numpy as np
 
@@ -522,7 +522,7 @@ def main(argv: list[str] | None = None) -> None:
     y_raw = np.array([raw_label_to_class_baseline(m["raw_label"]) for m in meta_ev])
     results["raw_provider_baseline"] = {
         "macro_f1": round(float(f1_score(y_ev, y_raw, average="macro")), 4),
-        "per_class_f1": {c: round(float(v), 4) for c, v in zip(CLASSES, f1_score(y_ev, y_raw, average=None))},
+        "per_class_f1": {c: round(float(v), 4) for c, v in zip(CLASSES, f1_score(y_ev, y_raw, average=None), strict=True)},
         "weight_kb": 0.0,
         "ms_per_paper": 0.0,
     }
@@ -537,7 +537,7 @@ def main(argv: list[str] | None = None) -> None:
     ms_lr = (time.perf_counter() - t_i) * 1000.0 / max(1, split["eval_count"])
     results["logistic_structured"] = {
         "macro_f1": round(float(f1_score(y_ev, p_lr, average="macro")), 4),
-        "per_class_f1": {c: round(float(v), 4) for c, v in zip(CLASSES, f1_score(y_ev, p_lr, average=None))},
+        "per_class_f1": {c: round(float(v), 4) for c, v in zip(CLASSES, f1_score(y_ev, p_lr, average=None), strict=True)},
         "weight_kb": round(len(pickle.dumps((scaler, lr))) / 1024.0, 1),
         "ms_per_paper": round(ms_lr, 2),
     }
@@ -561,7 +561,7 @@ def main(argv: list[str] | None = None) -> None:
     ms_gbm = (time.perf_counter() - t_i) * 1000.0 / max(1, split["eval_count"])
     results["lightgbm_structured"] = {
         "macro_f1": round(float(f1_score(y_ev, p_gbm, average="macro")), 4),
-        "per_class_f1": {c: round(float(v), 4) for c, v in zip(CLASSES, f1_score(y_ev, p_gbm, average=None))},
+        "per_class_f1": {c: round(float(v), 4) for c, v in zip(CLASSES, f1_score(y_ev, p_gbm, average=None), strict=True)},
         "weight_kb": round(len(pickle.dumps(gbm)) / 1024.0, 1),
         "ms_per_paper": round(ms_gbm, 2),
     }
@@ -573,7 +573,7 @@ def main(argv: list[str] | None = None) -> None:
     ms_mlp = (time.perf_counter() - t_i) * 1000.0 / max(1, split["eval_count"])
     results["mlp_structured"] = {
         "macro_f1": round(float(f1_score(y_ev, p_mlp, average="macro")), 4),
-        "per_class_f1": {c: round(float(v), 4) for c, v in zip(CLASSES, f1_score(y_ev, p_mlp, average=None))},
+        "per_class_f1": {c: round(float(v), 4) for c, v in zip(CLASSES, f1_score(y_ev, p_mlp, average=None), strict=True)},
         "weight_kb": round(len(pickle.dumps((scaler, mlp))) / 1024.0, 1),
         "ms_per_paper": round(ms_mlp, 2),
     }
@@ -581,7 +581,6 @@ def main(argv: list[str] | None = None) -> None:
     tfidf = TfidfVectorizer(max_features=4000, ngram_range=(1, 2), sublinear_tf=True, min_df=3)
     svd = TruncatedSVD(n_components=32, random_state=42)
     T_tr = svd.fit_transform(tfidf.fit_transform(txt_tr)).astype(np.float32)
-    T_ev = svd.transform(tfidf.transform(txt_ev)).astype(np.float32)
     X_tr_lex = np.hstack([X_tr, T_tr])
     gbm_lex = lgb.LGBMClassifier(
         n_estimators=180,
@@ -603,7 +602,7 @@ def main(argv: list[str] | None = None) -> None:
     ms_lex = (time.perf_counter() - t_i) * 1000.0 / max(1, split["eval_count"])
     results["lightgbm_plus_lexical_svd32"] = {
         "macro_f1": round(float(f1_score(y_ev, p_lex, average="macro")), 4),
-        "per_class_f1": {c: round(float(v), 4) for c, v in zip(CLASSES, f1_score(y_ev, p_lex, average=None))},
+        "per_class_f1": {c: round(float(v), 4) for c, v in zip(CLASSES, f1_score(y_ev, p_lex, average=None), strict=True)},
         "weight_kb": round(len(pickle.dumps((tfidf, svd, gbm_lex))) / 1024.0, 1),
         "ms_per_paper": round(ms_lex, 2),
     }

@@ -250,7 +250,7 @@ def main(argv: list[str] | None = None) -> None:
         ev_snips = [t[:160] for t in txt_ev_l]
 
         sample_3_keys = {p["key"] for p in split["eval"][:3]}
-        cpu_sample_snips = [t for t, m in zip(ev_snips, meta_ev_l) if m["key"] in sample_3_keys]
+        cpu_sample_snips = [t for t, m in zip(ev_snips, meta_ev_l, strict=True) if m["key"] in sample_3_keys]
         t_cpu0 = time.perf_counter()
         _ = st_cpu.encode(cpu_sample_snips, batch_size=64, normalize_embeddings=True, show_progress_bar=False)
         cpu_ms_per_paper = (time.perf_counter() - t_cpu0) * 1000.0 / max(1, len(sample_3_keys))

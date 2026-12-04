@@ -75,7 +75,7 @@ def pair_geom_features(
     all_page_blocks: list[dict[str, Any]],
     asset_indices: list[int],
     j_idx: int,
-) -> "np.ndarray":
+) -> np.ndarray:
     import numpy as np
 
     ax0, ay0, ax1, ay1 = norm_box(bi)
@@ -162,7 +162,7 @@ def pair_geom_features(
     )
 
 
-def fast_pixel_probes(img_rgb: "np.ndarray", bi: dict[str, Any], bj: dict[str, Any]) -> "np.ndarray":
+def fast_pixel_probes(img_rgb: np.ndarray, bi: dict[str, Any], bj: dict[str, Any]) -> np.ndarray:
     """Zero-weight fast NumPy visual probes (~0.1ms/pair) on a rendered page image."""
     import numpy as np
 
@@ -229,10 +229,10 @@ def fast_pixel_probes(img_rgb: "np.ndarray", bi: dict[str, Any], bj: dict[str, A
 
 def extract_cnn_page_features(
     model: Any,
-    img_rgb: "np.ndarray",
+    img_rgb: np.ndarray,
     boxes_norm: list[tuple[float, float, float, float]],
     device: str,
-) -> tuple["np.ndarray", float]:
+) -> tuple[np.ndarray, float]:
     """Run one MobileNetV3-Small[:10] forward pass and RoIAlign(2x2) over normalized boxes."""
     import numpy as np
     import torch
@@ -347,7 +347,7 @@ def main(argv: list[str] | None = None) -> None:
     from sklearn.decomposition import PCA
     from sklearn.metrics import f1_score, precision_score, recall_score
 
-    records = [json.loads(l) for l in labels_jsonl.read_text(encoding="utf-8").splitlines() if l.strip()]
+    records = [json.loads(line) for line in labels_jsonl.read_text(encoding="utf-8").splitlines() if line.strip()]
     tr_recs = [r for r in records if r["split"] == "train"]
     ev_recs = [r for r in records if r["split"] == "eval"]
     tr_j = {r["journal"] for r in tr_recs}
@@ -387,9 +387,9 @@ def main(argv: list[str] | None = None) -> None:
         if not pdf_p:
             continue
         blocks = [
-            json.loads(l)
-            for l in (ocr_root / key / "structure" / "blocks.structured.jsonl").read_text(encoding="utf-8").splitlines()
-            if l.strip()
+            json.loads(line)
+            for line in (ocr_root / key / "structure" / "blocks.structured.jsonl").read_text(encoding="utf-8").splitlines()
+            if line.strip()
         ]
         pblocks = [
             b
@@ -514,7 +514,12 @@ def main(argv: list[str] | None = None) -> None:
         Xc_tr = np.hstack([Xc_tr_raw[:, :2], pca.transform(Xc_tr_raw[:, 2:])])
         Xc_ev = np.hstack([Xc_ev_raw[:, :2], pca.transform(Xc_ev_raw[:, 2:])])
 
-        def fit_eval(Xtr: np.ndarray, Xev: np.ndarray) -> dict[str, Any]:
+        def fit_eval(
+            Xtr: np.ndarray,
+            Xev: np.ndarray,
+            _y_tr: np.ndarray = y_tr,
+            _y_ev: np.ndarray = y_ev,
+        ) -> dict[str, Any]:
             clf = lgb.LGBMClassifier(
                 n_estimators=100,
                 max_depth=5,
@@ -526,14 +531,14 @@ def main(argv: list[str] | None = None) -> None:
                 verbosity=-1,
                 n_jobs=1,
             )
-            clf.fit(Xtr, y_tr)
+            clf.fit(Xtr, _y_tr)
             probs = clf.predict_proba(Xev)[:, 1]
             preds = (probs >= 0.5).astype(np.int64)
             kb = len(clf.booster_.model_to_string().encode("utf-8")) / 1024.0
             return {
-                "f1": round(float(f1_score(y_ev, preds, zero_division=0)), 4),
-                "prec": round(float(precision_score(y_ev, preds, zero_division=0)), 4),
-                "rec": round(float(recall_score(y_ev, preds, zero_division=0)), 4),
+                "f1": round(float(f1_score(_y_ev, preds, zero_division=0)), 4),
+                "prec": round(float(precision_score(_y_ev, preds, zero_division=0)), 4),
+                "rec": round(float(recall_score(_y_ev, preds, zero_division=0)), 4),
                 "kb": round(kb, 1),
             }
 

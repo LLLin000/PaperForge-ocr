@@ -21,7 +21,7 @@ Optional extras used by specific scripts:
 
 ## 2. Environment Variables & CLI Flags
 
-All scripts accept standard CLI flags (`--vault-ocr-dir`, `--pdf-root`, `--db-path`, `--data-dir`, `--output-dir`, `--models-dir`, `--host-repo`) with `PFOCR_*` environment defaults:
+All scripts accept standard CLI flags (`--vault-ocr-dir`, `--pdf-root`, `--db-path`, `--data-dir`, `--output-dir`, `--models-dir`) with `PFOCR_*` environment defaults:
 
 | Env Variable | CLI Flag | Purpose | Default |
 |---|---|---|---|
@@ -32,7 +32,6 @@ All scripts accept standard CLI flags (`--vault-ocr-dir`, `--pdf-root`, `--db-pa
 | `PFOCR_DATA_DIR` | `--data-dir` | Private split manifests and teacher JSONL directory | `ml/data/` |
 | `PFOCR_OUTPUT_DIR` | `--output-dir` | Benchmark, audit, and preview output directory | `ml/outputs/` |
 | `PFOCR_MODELS_DIR` | `--models-dir` | Export destination for ONNX/NPZ/manifest bundle | `src/paperforge_ocr/arbiter/models/` |
-| `PFOCR_HOST_REPO` | `--host-repo` | Optional legacy host repo for pre-Phase-4 runtime checks | Unset |
 
 ## 3. Directory Layout
 
@@ -48,7 +47,8 @@ ml/
 │   ├── phase_e1_e2_benchmark.py    # 80-paper journal-disjoint split + Seam 1 baseline benchmark
 │   ├── phase_e2_pareto_and_neural.py # Size/latency/F1 Pareto + optional BGE-small hybrid benchmark
 │   ├── train_eval_student_ab.py    # Student A (geom) / A+ (pixel probes) / B (MobileNetV3 RoI)
-│   └── train_eval_hybrid_neuro_symbolic.py # Hybrid (Rules + Student B + Hungarian assignment)
+│   ├── train_eval_hybrid_neuro_symbolic.py # Hybrid (Rules + Student B + Hungarian assignment)
+│   └── eval_retrain_seam1.py       # De-polluted Seam 1 (_RE_BIO ablation) retrain & eval benchmark
 └── evaluation/
     ├── phase_e0_census.py          # Vault-wide structural & defect propagation census
     ├── verify_arbiter_real_vault.py # E2E replay comparing mode=off / shadow / hybrid
@@ -67,6 +67,7 @@ export PFOCR_DB_PATH=/path/to/vault/.paperforge/indexes/paperforge.db
 python ml/evaluation/phase_e0_census.py
 python ml/training/phase_e1_e2_benchmark.py
 python ml/training/phase_e2_pareto_and_neural.py --skip-bge
+python ml/training/eval_retrain_seam1.py --out-json docs/ml_retrain_eval.json
 ```
 
 ### B. Set-of-Mark (SoM) Complex Page Sampling & Teacher Distillation (Seams 2–4)

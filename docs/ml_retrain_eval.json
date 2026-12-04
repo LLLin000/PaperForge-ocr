@@ -1,0 +1,160 @@
+{
+  "schema_version": "1.0",
+  "experiment": "phase5c_seam1_role_depollution_eval",
+  "shipped_bundle_version": "2026.12.01-v1",
+  "shipped_npz_sha256": "2ed5218d13a69f01c36921be05a26eb6c993d57c384a563cdd06eb12cf4c6562",
+  "re_bio_feature_index": 44,
+  "corpus_summary": {
+    "train_papers": 50,
+    "eval_papers": 30,
+    "train_journals": 50,
+    "eval_journals": 22,
+    "journal_overlap": 0,
+    "train_blocks": 15003,
+    "eval_blocks": 11197,
+    "re_bio_positive_train_blocks": 10,
+    "re_bio_positive_eval_blocks": 8,
+    "train_class_support": {
+      "body": 2825,
+      "heading": 896,
+      "figure_caption": 523,
+      "table_caption": 131,
+      "reference": 4890,
+      "other": 5738
+    },
+    "eval_class_support": {
+      "body": 2216,
+      "heading": 650,
+      "figure_caption": 312,
+      "table_caption": 60,
+      "reference": 3663,
+      "other": 4296
+    },
+    "feature_extraction_seconds": 20.858,
+    "tfidf_svd_fit_seconds": 5.087,
+    "tfidf_vocab_size": 2000
+  },
+  "models": {
+    "raw_provider_baseline": {
+      "macro_f1": 0.7468,
+      "weighted_f1": 0.9282,
+      "accuracy": 0.928,
+      "per_class_f1": {
+        "body": 0.8944,
+        "heading": 0.9767,
+        "figure_caption": 0.7037,
+        "table_caption": 0.0,
+        "reference": 0.9988,
+        "other": 0.9073
+      },
+      "flips_vs_shipped": 835,
+      "agreement_vs_shipped": 0.925426
+    },
+    "shipped_2026_12_01_v1_baseline": {
+      "macro_f1": 0.9532,
+      "weighted_f1": 0.9765,
+      "accuracy": 0.9766,
+      "per_class_f1": {
+        "body": 0.9714,
+        "heading": 0.9755,
+        "figure_caption": 0.8983,
+        "table_caption": 0.9091,
+        "reference": 0.9927,
+        "other": 0.972
+      },
+      "flips_vs_shipped": 0,
+      "agreement_vs_shipped": 1.0,
+      "struct_dim": 52,
+      "total_dim": 84,
+      "eval_ms_total": 1290.85,
+      "eval_ms_per_paper": 43.03
+    },
+    "shipped_2026_12_01_v1_zeroed_re_bio": {
+      "macro_f1": 0.9529,
+      "weighted_f1": 0.976,
+      "accuracy": 0.9762,
+      "per_class_f1": {
+        "body": 0.97,
+        "heading": 0.9755,
+        "figure_caption": 0.8983,
+        "table_caption": 0.9091,
+        "reference": 0.9925,
+        "other": 0.9716
+      },
+      "flips_vs_shipped": 7,
+      "agreement_vs_shipped": 0.999375,
+      "struct_dim": 52,
+      "total_dim": 84,
+      "max_prob_diff_vs_baseline": 0.952273
+    },
+    "retrained_baseline_52dim": {
+      "macro_f1": 0.9628,
+      "weighted_f1": 0.9821,
+      "accuracy": 0.9822,
+      "per_class_f1": {
+        "body": 0.9768,
+        "heading": 0.9725,
+        "figure_caption": 0.9075,
+        "table_caption": 0.9431,
+        "reference": 0.9982,
+        "other": 0.9785
+      },
+      "flips_vs_shipped": 151,
+      "agreement_vs_shipped": 0.986514,
+      "struct_dim": 52,
+      "total_dim": 84,
+      "n_iter": 19,
+      "train_seconds": 3.454,
+      "eval_ms_total": 23.29,
+      "eval_ms_per_paper": 0.78,
+      "numpy_parity_max_diff": 0.0,
+      "mlp_weights_kb": 30.81
+    },
+    "retrained_depolluted_zeroed_52dim": {
+      "macro_f1": 0.9624,
+      "weighted_f1": 0.9817,
+      "accuracy": 0.9818,
+      "per_class_f1": {
+        "body": 0.9761,
+        "heading": 0.9732,
+        "figure_caption": 0.906,
+        "table_caption": 0.9431,
+        "reference": 0.9977,
+        "other": 0.9782
+      },
+      "flips_vs_shipped": 158,
+      "agreement_vs_shipped": 0.985889,
+      "struct_dim": 52,
+      "total_dim": 84,
+      "n_iter": 19,
+      "train_seconds": 3.371,
+      "eval_ms_total": 18.83,
+      "eval_ms_per_paper": 0.63,
+      "numpy_parity_max_diff": 0.0,
+      "mlp_weights_kb": 30.81
+    },
+    "retrained_depolluted_dropped_51dim": {
+      "macro_f1": 0.9642,
+      "weighted_f1": 0.9812,
+      "accuracy": 0.9813,
+      "per_class_f1": {
+        "body": 0.9741,
+        "heading": 0.9756,
+        "figure_caption": 0.9019,
+        "table_caption": 0.958,
+        "reference": 0.9977,
+        "other": 0.9777
+      },
+      "flips_vs_shipped": 169,
+      "agreement_vs_shipped": 0.984907,
+      "struct_dim": 51,
+      "total_dim": 83,
+      "n_iter": 21,
+      "train_seconds": 3.602,
+      "eval_ms_total": 20.32,
+      "eval_ms_per_paper": 0.68,
+      "numpy_parity_max_diff": 0.0,
+      "mlp_weights_kb": 30.55
+    }
+  }
+}

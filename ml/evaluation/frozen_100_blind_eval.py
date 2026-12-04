@@ -126,7 +126,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Run strictly untouched frozen 100-paper blind evaluation."
     )
-    add_common_data_args(parser, include_pdf_root=True, include_db=True, include_host_repo=True)
+    add_common_data_args(parser, include_pdf_root=True, include_db=True)
     parser.add_argument(
         "--out-json",
         type=Path,
@@ -150,7 +150,7 @@ def main(argv: list[str] | None = None) -> None:
     args = build_arg_parser().parse_args(argv)
     ocr_root = require_dir(args.vault_ocr_dir, "OCR vault")
     out_json = args.out_json or (args.output_dir / "frozen_100_blind_eval.json")
-    rt = load_pipeline_runtime(args.host_repo)
+    rt = load_pipeline_runtime()
     db_map = build_pdf_map(args.db_path)
 
     excl = load_excluded_keys(
