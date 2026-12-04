@@ -1,0 +1,536 @@
+"""MinerU provider adapter normalizing content_list.json and middle.json into L1 RawDocument."""
+
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+import tempfile
+from collections import defaultdict
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import Any
+
+from paperforge_ocr.ir.geometry import BBox, CoordinateSpace
+from paperforge_ocr.ir.layers import RawBlock, RawDocument, RawPage
+from paperforge_ocr.providers.base import (
+    ExecutionMode,
+    OCRProvider,
+    ProviderCapabilities,
+    compute_raw_hash,
+)
+
+# Canonical mapping from MinerU block types -> PaperForge-ocr seed_roles raw_label vocabulary
+MINERU_LABEL_MAP: dict[str, str] = {
+    "text": "text",
+    "title": "paragraph_title",
+    "doc_title": "doc_title",
+    "image": "image",
+    "image_body": "image",
+    "image_caption": "figure_title",
+    "image_footnote": "footnote",
+    "table": "table",
+    "table_body": "table",
+    "table_caption": "table_title",
+    "table_footnote": "footnote",
+    "equation": "display_formula",
+    "interline_equation": "display_formula",
+    "header": "header",
+    "footer": "footer",
+    "page_number": "number",
+    "ref_text": "reference_content",
+    "reference": "reference_content",
+    "aside_text": "aside_text",
+    "page_footnote": "footnote",
+    "footnote": "footnote",
+    "discarded": "header",
+    "list": "text",
+    "index": "reference_content",
+}
+
+
+class MinerUProviderError(Exception):
+    """Raised when MinerU parsing or payload normalization fails."""
+
+
+def map_mineru_label(
+    mineru_type: str,
+    *,
+    text_level: int | None = None,
+    page: int = 1,
+    order_on_page: int = 0,
+) -> str:
+    """Map a MinerU block type into PaperForge-ocr canonical raw_label vocabulary."""
+    key = (mineru_type or "text").strip().lower()
+    if key == "title":
+        if text_level == 0 or (page == 1 and order_on_page == 0 and text_level in (None, 1)):
+            return "doc_title"
+        return "paragraph_title"
+    return MINERU_LABEL_MAP.get(key, "text")
+
+
+def _extract_lines_text(block: Mapping[str, Any]) -> str:
+    """Extract concatenated text/equation/table content from a MinerU middle.json block."""
+    if block.get("html"):
+        return str(block["html"])
+    if block.get("text"):
+        return str(block["text"])
+    if block.get("content"):
+        return str(block["content"])
+    lines = block.get("lines")
+    if not isinstance(lines, Sequence):
+        return ""
+    line_texts: list[str] = []
+    for line in lines:
+        if not isinstance(line, Mapping):
+            continue
+        spans = line.get("spans")
+        if not isinstance(spans, Sequence):
+            continue
+        parts: list[str] = []
+        for sp in spans:
+            if not isinstance(sp, Mapping):
+                continue
+            sp_type = str(sp.get("type") or "text").lower()
+            if sp_type == "table" and sp.get("html"):
+                parts.append(str(sp["html"]))
+            elif sp.get("content") is not None:
+                val = str(sp["content"])
+                if sp_type == "inline_equation" and val and not val.startswith("$"):
+                    val = f"${val}$"
+                elif sp_type == "interline_equation" and val and not val.startswith("$$"):
+                    val = f"$${val}$$"
+                parts.append(val)
+        joined = "".join(parts).strip()
+        if joined:
+            line_texts.append(joined)
+    return "\n".join(line_texts)
+
+
+def _coerce_caption_text(val: Any) -> str:
+    if val is None:
+        return ""
+    if isinstance(val, str):
+        return val.strip()
+    if isinstance(val, Sequence):
+        return " ".join(str(x).strip() for x in val if str(x).strip()).strip()
+    return str(val).strip()
+
+
+def _safe_bbox(coords: Any) -> list[float]:
+    if isinstance(coords, Sequence) and not isinstance(coords, (str, bytes)) and len(coords) >= 4:
+        x0, y0, x1, y1 = float(coords[0]), float(coords[1]), float(coords[2]), float(coords[3])
+        if x1 < x0:
+            x0, x1 = x1, x0
+        if y1 < y0:
+            y0, y1 = y1, y0
+        return [x0, y0, x1, y1]
+    return [0.0, 0.0, 0.0, 0.0]
+
+
+def _is_middle_json(payload: Any) -> bool:
+    return isinstance(payload, Mapping) and isinstance(payload.get("pdf_info"), Sequence)
+
+
+def _is_content_list_json(payload: Any) -> bool:
+    if isinstance(payload, Sequence) and not isinstance(payload, (str, bytes)):
+        if not payload:
+            return True
+        first = payload[0]
+        return isinstance(first, Mapping) and (
+            "page_idx" in first or "type" in first or "img_path" in first or "table_body" in first
+        )
+    return isinstance(payload, Mapping) and isinstance(payload.get("content_list"), Sequence)
+
+
+def _normalize_content_list(
+    items: Sequence[Mapping[str, Any]],
+    *,
+    doc_id: str,
+    provider_version: str,
+) -> RawDocument:
+    by_page: dict[int, list[Mapping[str, Any]]] = defaultdict(list)
+    max_x = 0.0
+    max_y = 0.0
+    explicit_page_sizes: dict[int, tuple[float, float]] = {}
+
+    for item in items:
+        if not isinstance(item, Mapping):
+            continue
+        pg = int(item.get("page_idx", 0) or 0) + 1
+        by_page[pg].append(item)
+        bb = _safe_bbox(item.get("bbox"))
+        max_x = max(max_x, bb[2])
+        max_y = max(max_y, bb[3])
+        ps = item.get("page_size")
+        if isinstance(ps, Sequence) and len(ps) >= 2 and float(ps[0]) > 0 and float(ps[1]) > 0:
+            explicit_page_sizes[pg] = (float(ps[0]), float(ps[1]))
+
+    # MinerU content_list.json uses [0, 1000] normalized coordinates by default
+    if max_x <= 1.0 and max_y <= 1.0 and max_x > 0.0:
+        default_pw, default_ph = 1.0, 1.0
+    elif max_x <= 1000.0 and max_y <= 1000.0:
+        default_pw, default_ph = 1000.0, 1000.0
+    else:
+        default_pw, default_ph = max(1000.0, max_x), max(1000.0, max_y)
+
+    pages: list[RawPage] = []
+    for pg in sorted(by_page):
+        pw, ph = explicit_page_sizes.get(pg, (default_pw, default_ph))
+        ir_blocks: list[RawBlock] = []
+        order_idx = 0
+
+        for item in by_page[pg]:
+            mtype = str(item.get("type") or "text").strip().lower()
+            text_level = item.get("text_level")
+            text_level_int = int(text_level) if text_level is not None else None
+            bb = _safe_bbox(item.get("bbox"))
+
+            def _make_block(
+                raw_label: str,
+                text: str,
+                coords: list[float],
+                extra: dict[str, Any] | None = None,
+                *,
+                _pg: int = pg,
+                _pw: float = pw,
+                _ph: float = ph,
+            ) -> RawBlock:
+                nonlocal order_idx
+                if _pw == 1.0 and _ph == 1.0 and max(coords) <= 1.0:
+                    norm_box = BBox.from_xyxy(coords, CoordinateSpace.PAGE_NORMALIZED).clamped()
+                    raw_box = None
+                else:
+                    raw_box = BBox.from_xyxy(coords, CoordinateSpace.PROVIDER)
+                    norm_box = raw_box.normalize(_pw, _ph, clamp=True)
+                bid = f"p{_pg}_b{order_idx}"
+                blk = RawBlock(
+                    block_id=bid,
+                    page=_pg,
+                    text=text,
+                    raw_label=raw_label,
+                    raw_order=order_idx,
+                    bbox=norm_box,
+                    raw_bbox=raw_box,
+                    extra=extra or {},
+                )
+                order_idx += 1
+                return blk
+
+            if mtype == "image":
+                img_extra: dict[str, Any] = {"mineru_type": mtype}
+                if item.get("img_path"):
+                    img_extra["img_path"] = str(item["img_path"])
+                ir_blocks.append(_make_block("image", "", bb, img_extra))
+                cap = _coerce_caption_text(item.get("img_caption"))
+                if cap:
+                    cap_y0 = min(ph, bb[3] + ph * 0.004)
+                    cap_y1 = min(ph, cap_y0 + ph * 0.03)
+                    ir_blocks.append(
+                        _make_block(
+                            "figure_title",
+                            cap,
+                            [bb[0], cap_y0, bb[2], max(cap_y0 + 1e-3, cap_y1)],
+                            {"mineru_type": "image_caption", "synthetic_from": "img_caption"},
+                        )
+                    )
+                foot = _coerce_caption_text(item.get("img_footnote"))
+                if foot:
+                    ir_blocks.append(
+                        _make_block(
+                            "footnote",
+                            foot,
+                            bb,
+                            {"mineru_type": "image_footnote", "synthetic_from": "img_footnote"},
+                        )
+                    )
+                continue
+
+            if mtype == "table":
+                t_cap = _coerce_caption_text(item.get("table_caption"))
+                if t_cap:
+                    cap_y1 = max(0.0, bb[1] - ph * 0.004)
+                    cap_y0 = max(0.0, cap_y1 - ph * 0.03)
+                    ir_blocks.append(
+                        _make_block(
+                            "table_title",
+                            t_cap,
+                            [bb[0], cap_y0, bb[2], max(cap_y0 + 1e-3, cap_y1)],
+                            {"mineru_type": "table_caption", "synthetic_from": "table_caption"},
+                        )
+                    )
+                tbl_body = str(item.get("table_body") or item.get("text") or "")
+                tbl_extra: dict[str, Any] = {"mineru_type": mtype}
+                if item.get("img_path"):
+                    tbl_extra["img_path"] = str(item["img_path"])
+                ir_blocks.append(_make_block("table", tbl_body, bb, tbl_extra))
+                t_foot = _coerce_caption_text(item.get("table_footnote"))
+                if t_foot:
+                    ir_blocks.append(
+                        _make_block(
+                            "footnote",
+                            t_foot,
+                            bb,
+                            {"mineru_type": "table_footnote", "synthetic_from": "table_footnote"},
+                        )
+                    )
+                continue
+
+            raw_label = map_mineru_label(
+                mtype,
+                text_level=text_level_int,
+                page=pg,
+                order_on_page=order_idx,
+            )
+            text = str(
+                item.get("text")
+                or item.get("table_body")
+                or _coerce_caption_text(item.get("img_caption"))
+                or _coerce_caption_text(item.get("table_caption"))
+                or ""
+            )
+            extra: dict[str, Any] = {"mineru_type": mtype}
+            if text_level_int is not None:
+                extra["text_level"] = text_level_int
+            if item.get("img_path"):
+                extra["img_path"] = str(item["img_path"])
+            ir_blocks.append(_make_block(raw_label, text, bb, extra))
+
+        pages.append(RawPage(page=pg, width=pw, height=ph, blocks=tuple(ir_blocks), rotation=0))
+
+    return RawDocument(
+        doc_id=doc_id,
+        provider_name="mineru",
+        provider_version=provider_version,
+        schema_version="2.0.0",
+        raw_hash=compute_raw_hash(pages),
+        pages=tuple(pages),
+        metadata={"source_format": "mineru_content_list"},
+    )
+
+
+def _flatten_middle_blocks(raw_blocks: Sequence[Any]) -> list[Mapping[str, Any]]:
+    """Flatten composite MinerU middle.json blocks (image/table/list sub-blocks) in reading order."""
+    flat: list[Mapping[str, Any]] = []
+    for blk in raw_blocks:
+        if not isinstance(blk, Mapping):
+            continue
+        sub_blocks = blk.get("blocks")
+        if isinstance(sub_blocks, Sequence) and not isinstance(sub_blocks, (str, bytes)) and sub_blocks:
+            flat.extend(_flatten_middle_blocks(sub_blocks))
+        else:
+            flat.append(blk)
+    return flat
+
+
+def _normalize_middle_json(
+    payload: Mapping[str, Any],
+    *,
+    doc_id: str,
+    provider_version: str,
+) -> RawDocument:
+    pdf_info = payload.get("pdf_info") or ()
+    pages: list[RawPage] = []
+
+    for idx, page_info in enumerate(pdf_info):
+        if not isinstance(page_info, Mapping):
+            continue
+        pg = int(page_info.get("page_idx", idx) or idx) + 1
+        ps = page_info.get("page_size")
+        if isinstance(ps, Sequence) and len(ps) >= 2 and float(ps[0]) > 0 and float(ps[1]) > 0:
+            pw, ph = float(ps[0]), float(ps[1])
+        else:
+            pw, ph = 595.0, 842.0
+
+        raw_list = page_info.get("para_blocks")
+        if not isinstance(raw_list, Sequence) or not raw_list:
+            raw_list = page_info.get("preproc_blocks") or ()
+        discarded = page_info.get("discarded_blocks") or ()
+
+        combined = _flatten_middle_blocks(list(raw_list) + list(discarded))
+        ir_blocks: list[RawBlock] = []
+        for order_idx, blk in enumerate(combined):
+            mtype = str(blk.get("type") or "text").strip().lower()
+            text_level = blk.get("level") if blk.get("level") is not None else blk.get("text_level")
+            text_level_int = int(text_level) if text_level is not None else None
+            raw_label = map_mineru_label(
+                mtype,
+                text_level=text_level_int,
+                page=pg,
+                order_on_page=order_idx,
+            )
+            bb = _safe_bbox(blk.get("bbox"))
+            raw_box = BBox.from_xyxy(bb, CoordinateSpace.PROVIDER)
+            norm_box = raw_box.normalize(pw, ph, clamp=True)
+            text = _extract_lines_text(blk)
+            extra: dict[str, Any] = {"mineru_type": mtype}
+            if text_level_int is not None:
+                extra["text_level"] = text_level_int
+            if blk.get("index") is not None:
+                extra["mineru_index"] = blk["index"]
+            ir_blocks.append(
+                RawBlock(
+                    block_id=f"p{pg}_b{order_idx}",
+                    page=pg,
+                    text=text,
+                    raw_label=raw_label,
+                    raw_order=order_idx,
+                    bbox=norm_box,
+                    raw_bbox=raw_box,
+                    extra=extra,
+                )
+            )
+
+        pages.append(RawPage(page=pg, width=pw, height=ph, blocks=tuple(ir_blocks), rotation=0))
+
+    version = str(payload.get("_version_name") or provider_version)
+    return RawDocument(
+        doc_id=doc_id,
+        provider_name="mineru",
+        provider_version=version,
+        schema_version="2.0.0",
+        raw_hash=compute_raw_hash(pages),
+        pages=tuple(pages),
+        metadata={"source_format": "mineru_middle_json"},
+    )
+
+
+def normalize_mineru_payload(
+    raw_payload: Any,
+    *,
+    doc_id: str,
+    provider_version: str = "2.0",
+) -> RawDocument:
+    """Normalize a MinerU ``content_list.json`` or ``middle.json`` payload into L1 RawDocument."""
+    if isinstance(raw_payload, RawDocument):
+        return raw_payload
+    if _is_middle_json(raw_payload):
+        return _normalize_middle_json(raw_payload, doc_id=doc_id, provider_version=provider_version)
+    if _is_content_list_json(raw_payload):
+        items = (
+            raw_payload["content_list"]
+            if isinstance(raw_payload, Mapping)
+            else raw_payload
+        )
+        return _normalize_content_list(items, doc_id=doc_id, provider_version=provider_version)
+    raise MinerUProviderError(
+        f"Unrecognized MinerU payload shape (expected content_list.json list or middle.json dict): {type(raw_payload)!r}"
+    )
+
+
+class MinerUProvider:
+    """MinerU OCR provider supporting pre-parsed content_list/middle JSON and local MinerU CLI."""
+
+    def __init__(
+        self,
+        *,
+        provider_version: str = "2.0",
+        execution_mode: ExecutionMode = ExecutionMode.PREPARSED_IMPORT,
+        mineru_cmd: str = "mineru",
+    ) -> None:
+        self._version = provider_version
+        self._mineru_cmd = mineru_cmd
+        self._capabilities = ProviderCapabilities(
+            provider_name="mineru",
+            provider_version=provider_version,
+            execution_mode=execution_mode,
+            coordinate_space=CoordinateSpace.PROVIDER,
+            supports_tables=True,
+            supports_formulas=True,
+            supports_reading_order=True,
+            max_batch_pages=0,
+        )
+
+    @property
+    def capabilities(self) -> ProviderCapabilities:
+        return self._capabilities
+
+    @property
+    def supported_execution_modes(self) -> tuple[ExecutionMode, ...]:
+        return (ExecutionMode.PREPARSED_IMPORT, ExecutionMode.SYNC_LOCAL)
+
+    def normalize_to_raw_observation(
+        self,
+        raw_payload: Any,
+        *,
+        doc_id: str,
+    ) -> RawDocument:
+        return normalize_mineru_payload(
+            raw_payload,
+            doc_id=doc_id,
+            provider_version=self._version,
+        )
+
+    def _find_mineru_json_in_dir(self, directory: Path) -> Path | None:
+        for pattern in ("*_content_list.json", "content_list.json", "*_middle.json", "middle.json"):
+            matches = sorted(directory.rglob(pattern))
+            if matches:
+                return matches[0]
+        return None
+
+    def _run_local_mineru(self, pdf_path: Path, *, doc_id: str) -> RawDocument:
+        exe = shutil.which(self._mineru_cmd) or shutil.which("magic-pdf")
+        if exe is None:
+            raise MinerUProviderError(
+                f"Local MinerU executable ({self._mineru_cmd!r} / 'magic-pdf') not found on PATH; "
+                "pass a pre-parsed content_list.json or middle.json instead."
+            )
+        with tempfile.TemporaryDirectory(prefix="pfocr_mineru_") as tmp_dir:
+            out_dir = Path(tmp_dir)
+            proc = subprocess.run(
+                [exe, "-p", str(pdf_path), "-o", str(out_dir)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if proc.returncode != 0:
+                raise MinerUProviderError(
+                    f"Local MinerU failed ({proc.returncode}): {proc.stderr[:300]}"
+                )
+            json_path = self._find_mineru_json_in_dir(out_dir)
+            if json_path is None:
+                raise MinerUProviderError(
+                    f"Local MinerU completed without emitting content_list.json or middle.json in {out_dir}"
+                )
+            payload = json.loads(json_path.read_text(encoding="utf-8"))
+            return self.normalize_to_raw_observation(payload, doc_id=doc_id)
+
+    def parse_document(
+        self,
+        source: str | Path | Mapping[str, Any] | Sequence[Mapping[str, Any]],
+        *,
+        doc_id: str | None = None,
+        **kwargs: Any,
+    ) -> RawDocument:
+        if isinstance(source, RawDocument):
+            return source
+        if isinstance(source, (Mapping, list, tuple)):
+            return self.normalize_to_raw_observation(source, doc_id=doc_id or "in_memory")
+
+        path = Path(source)
+        if path.is_dir():
+            resolved_id = doc_id or path.name
+            found = self._find_mineru_json_in_dir(path)
+            if found is None:
+                raise MinerUProviderError(
+                    f"No MinerU content_list.json or middle.json found in directory {path}"
+                )
+            payload = json.loads(found.read_text(encoding="utf-8"))
+            return self.normalize_to_raw_observation(payload, doc_id=resolved_id)
+
+        resolved_id = doc_id or (
+            path.parent.name
+            if path.name in ("content_list.json", "middle.json")
+            else path.stem
+        )
+        suffix = path.suffix.lower()
+        if suffix == ".json":
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            return self.normalize_to_raw_observation(payload, doc_id=resolved_id)
+        if suffix == ".pdf":
+            return self._run_local_mineru(path, doc_id=resolved_id)
+
+        raise MinerUProviderError(f"Unsupported MinerU input source: {source!r}")
+
+
+assert isinstance(MinerUProvider(), OCRProvider)
