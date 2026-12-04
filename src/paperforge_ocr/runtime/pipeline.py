@@ -1,0 +1,726 @@
+"""Single unified document derivation runtime (Principles A1, A2, A3, A6)."""
+
+from __future__ import annotations
+
+import contextlib
+import copy
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Literal
+
+from paperforge_ocr.arbiter import create_ocr_arbiter
+from paperforge_ocr.association import commit_object_roles, run_association_stage
+from paperforge_ocr.evidence import (
+    backfill_missing_text_from_pdf,
+    backfill_span_metadata_from_pdf,
+    extract_document_evidence,
+    extract_pdf_lines_normalized,
+)
+from paperforge_ocr.export import (
+    RenderOutput,
+    build_render_map,
+    build_role_index,
+    build_structure_tree,
+    extract_frontmatter_candidates,
+    render_fulltext_markdown,
+)
+from paperforge_ocr.ir.geometry import BBox, CoordinateSpace
+from paperforge_ocr.ir.layers import (
+    BlockRole,
+    ConsistencyReport,
+    DocumentEvidence,
+    HealthSummary,
+    MacroZone,
+    MarkdownExport,
+    OwnershipLedgerSnapshot,
+    PdfNativeHints,
+    RawDocument,
+    ResolvedBlock,
+    ResolvedDocument,
+    ResolvedFigure,
+    ResolvedTable,
+)
+from paperforge_ocr.ir.schema import to_dict
+from paperforge_ocr.layout import order_document_blocks
+from paperforge_ocr.materialization import extract_and_write_objects
+from paperforge_ocr.pdf import PdfDocumentHandle, get_pdf_backend
+from paperforge_ocr.providers import resolve_provider
+from paperforge_ocr.quality import (
+    audit_bundle_consistency,
+    build_ocr_health,
+    build_ocr_raw_integrity_health,
+    build_quality_indicators,
+    consistency_report_to_dict,
+    evaluate_readiness,
+    to_health_summary,
+)
+from paperforge_ocr.semantics import (
+    assign_seed_roles,
+    build_document_abstract_span,
+    collect_decisions,
+    evaluate_structural_gate,
+    post_match_normalize,
+    pre_match_normalize,
+    to_decision_records,
+)
+from paperforge_ocr.semantics.normalize import _sync_render_index_defaults
+from paperforge_ocr.storage import (
+    DocumentBundle,
+    compute_engine_config_hash,
+    compute_pdf_fingerprint,
+    compute_stage_fingerprints,
+    dump_canonical_json,
+    dump_canonical_jsonl,
+    write_text_atomic,
+)
+
+_ROLE_TO_IR_ENUM: dict[str, BlockRole] = {
+    **{r.value: r for r in BlockRole},
+    "table_html": BlockRole.TABLE_ASSET,
+    "display_formula": BlockRole.FORMULA,
+    "backmatter_boundary_heading": BlockRole.BACKMATTER_HEADING,
+    "tail_candidate_body": BlockRole.BODY_PARAGRAPH,
+    "structured_insert": BlockRole.BODY_PARAGRAPH,
+    "non_body_insert": BlockRole.BODY_PARAGRAPH,
+    "structured_insert_candidate": BlockRole.BODY_PARAGRAPH,
+    "figure_caption_candidate": BlockRole.FIGURE_CAPTION,
+    "table_caption_candidate": BlockRole.TABLE_CAPTION,
+    "backmatter_heading_candidate": BlockRole.BACKMATTER_HEADING,
+    "paper_title": BlockRole.FRONTMATTER_NOISE,
+    "authors": BlockRole.FRONTMATTER_NOISE,
+    "affiliation": BlockRole.FRONTMATTER_NOISE,
+    "email": BlockRole.FRONTMATTER_NOISE,
+    "correspondence": BlockRole.FRONTMATTER_NOISE,
+    "doi": BlockRole.FRONTMATTER_NOISE,
+    "noise": BlockRole.UNKNOWN,
+    "media_asset": BlockRole.UNKNOWN,
+    "author_bio_asset": BlockRole.UNKNOWN,
+    "formula_number": BlockRole.UNKNOWN,
+    "ocr_raw_error": BlockRole.UNKNOWN,
+    "ocr_text_missing": BlockRole.UNKNOWN,
+    "unknown_structural": BlockRole.UNKNOWN,
+}
+
+
+@dataclass(frozen=True, slots=True)
+class EngineOptions:
+    """Configuration options controlling ``derive_document`` execution."""
+
+    arbiter_mode: Literal["hybrid", "geom_only", "off"] = "hybrid"
+    uncaged_seam1: bool = True
+    pdf_backend: Literal["pdfium", "pymupdf"] = "pdfium"
+    materialize_assets: bool = True
+    export_markdown: bool = True
+
+
+@dataclass(frozen=True, slots=True)
+class BundleResult:
+    """Complete result returned by ``parse_document`` and ``derive_document``."""
+
+    doc_id: str
+    bundle_dir: Path
+    raw_document: RawDocument
+    resolved_document: ResolvedDocument
+    health: HealthSummary
+    consistency: ConsistencyReport
+    result_hash: str
+    manifest: Mapping[str, Any]
+    markdown_export: MarkdownExport | None = None
+    readiness: Mapping[str, Any] = field(default_factory=dict)
+    degradations: tuple[str, ...] = ()
+
+
+class _CagedArbiterProxy:
+    """Thin proxy forcing ``uncaged=False`` when ``EngineOptions.uncaged_seam1`` is False."""
+
+    def __init__(self, inner: Any) -> None:
+        self._inner = inner
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    def arbitrate_roles(
+        self,
+        structured_blocks: list[dict[str, Any]],
+        *,
+        uncaged: bool = True,
+        candidate_only: bool = False,
+    ) -> list[dict[str, Any]]:
+        _ = uncaged
+        return self._inner.arbitrate_roles(
+            structured_blocks,
+            uncaged=False,
+            candidate_only=candidate_only,
+        )
+
+
+def _map_role(role: str) -> BlockRole:
+    return _ROLE_TO_IR_ENUM.get(role, BlockRole.UNKNOWN)
+
+
+def _map_zone(zone: str) -> MacroZone:
+    key = (zone or "").strip().lower()
+    try:
+        return MacroZone(key)
+    except ValueError:
+        return MacroZone.UNKNOWN
+
+
+def _to_ir_bbox(raw_bb: Any) -> BBox | None:
+    if isinstance(raw_bb, BBox):
+        return raw_bb
+    if isinstance(raw_bb, (list, tuple)) and len(raw_bb) >= 4:
+        x0, y0, x1, y1 = float(raw_bb[0]), float(raw_bb[1]), float(raw_bb[2]), float(raw_bb[3])
+        if x1 < x0:
+            x0, x1 = x1, x0
+        if y1 < y0:
+            y0, y1 = y1, y0
+        space = (
+            CoordinateSpace.PAGE_NORMALIZED
+            if (0.0 <= x0 <= x1 <= 1.0 and 0.0 <= y0 <= y1 <= 1.0 and max(x1, y1) <= 1.0)
+            else CoordinateSpace.PROVIDER
+        )
+        return BBox(x0, y0, x1, y1, space)
+    return None
+
+
+def _raw_document_to_working_blocks(
+    raw_doc: RawDocument,
+    *,
+    pdf_page_dims: Mapping[int, tuple[float, float]] | None = None,
+) -> tuple[list[dict[str, Any]], dict[int, tuple[int, int]]]:
+    rows: list[dict[str, Any]] = []
+    dims_by_page: dict[int, tuple[int, int]] = {}
+
+    for rp in sorted(raw_doc.pages, key=lambda p: p.page):
+        if rp.width > 1.0 and rp.height > 1.0:
+            pw, ph = float(rp.width), float(rp.height)
+        elif pdf_page_dims and rp.page in pdf_page_dims:
+            pdf_w, pdf_h = pdf_page_dims[rp.page]
+            pw, ph = max(1.0, pdf_w * 2.0), max(1.0, pdf_h * 2.0)
+        else:
+            pw, ph = 1200.0, 1600.0
+
+        dims_by_page[rp.page] = (int(round(pw)), int(round(ph)))
+
+        for rb in rp.blocks:
+            if rb.raw_bbox is not None and rp.width > 1.0 and rp.height > 1.0:
+                bb = rb.raw_bbox.to_list()
+            else:
+                bb = rb.bbox.denormalize(CoordinateSpace.PROVIDER, pw, ph).to_list()
+            row: dict[str, Any] = {
+                "doc_id": raw_doc.doc_id,
+                "block_id": rb.block_id,
+                "page": rb.page,
+                "page_width": pw,
+                "page_height": ph,
+                "raw_label": rb.raw_label,
+                "block_label": rb.raw_label,
+                "raw_order": rb.raw_order,
+                "bbox": bb,
+                "text": rb.text,
+            }
+            if rb.confidence is not None:
+                row["confidence"] = rb.confidence
+            for k, v in rb.extra.items():
+                if k not in row:
+                    row[k] = copy.deepcopy(v)
+            rows.append(row)
+
+    return rows, dims_by_page
+
+
+def _sanitize_inventory_paths(figure_inventory: dict[str, Any], stage_dir: Path) -> None:
+    """Ensure no temporary staging directory paths leak into persisted inventory JSON."""
+    stage_prefix = str(stage_dir)
+    for res in figure_inventory.get("association_reservations") or ():
+        if not isinstance(res, dict):
+            continue
+        ev = res.get("delivery_evidence")
+        if not isinstance(ev, dict):
+            continue
+        for key in ("asset_path", "render_path"):
+            val = ev.get(key)
+            if isinstance(val, str) and stage_prefix in val:
+                with contextlib.suppress(ValueError):
+                    ev[key] = Path(val).relative_to(stage_dir).as_posix()
+
+
+def _build_resolved_document(
+    *,
+    doc_id: str,
+    final_rows: Sequence[Mapping[str, Any]],
+    figure_inventory: Mapping[str, Any],
+    table_inventory: Mapping[str, Any],
+) -> ResolvedDocument:
+    ir_blocks: list[ResolvedBlock] = []
+    for idx, row in enumerate(final_rows):
+        bb = _to_ir_bbox(row.get("bbox")) or BBox(0.0, 0.0, 0.0, 0.0, CoordinateSpace.PROVIDER)
+        role_str = str(row.get("role") or "unknown")
+        h_level: int | None = None
+        if role_str == "section_heading":
+            h_level = 1
+        elif role_str == "subsection_heading":
+            h_level = 2
+        elif role_str == "sub_subsection_heading":
+            h_level = 3
+        ir_blocks.append(
+            ResolvedBlock(
+                block_id=str(row.get("block_id") or f"b_{idx}"),
+                page=int(row.get("page") or 1),
+                text=str(row.get("text") or ""),
+                bbox=bb,
+                role=_map_role(role_str),
+                zone=_map_zone(str(row.get("zone") or "body")),
+                reading_order=idx,
+                owner_id=str(row["_object_owner_id"]) if row.get("_object_owner_id") else None,
+                owner_family=str(row["_object_owner_family"]) if row.get("_object_owner_family") else None,
+                association_reason=(
+                    str(row["_object_association_reason"]) if row.get("_object_association_reason") else None
+                ),
+                consumed=bool(row.get("_object_consumed", False)),
+                heading_level=h_level,
+                confidence=float(row.get("role_confidence") or 1.0),
+            )
+        )
+
+    ir_figures: list[ResolvedFigure] = []
+    for idx, fig in enumerate(figure_inventory.get("matched_figures") or ()):
+        if not isinstance(fig, Mapping):
+            continue
+        fid = str(fig.get("figure_id") or f"figure_{idx + 1:03d}")
+        fnum = fig.get("figure_number")
+        try:
+            fnum_int = int(fnum) if fnum is not None else None
+        except (TypeError, ValueError):
+            fnum_int = None
+        asset_ids = tuple(
+            str(a["block_id"])
+            for a in (fig.get("matched_assets") or ())
+            if isinstance(a, Mapping) and a.get("block_id") is not None
+        ) or tuple(str(x) for x in (fig.get("asset_block_ids") or ()))
+        ir_figures.append(
+            ResolvedFigure(
+                figure_id=fid,
+                figure_number=fnum_int,
+                page=int(fig.get("page") or 1),
+                legend_block_id=str(fig["legend_block_id"]) if fig.get("legend_block_id") is not None else None,
+                asset_block_ids=asset_ids,
+                inner_text_block_ids=tuple(str(x) for x in (fig.get("associated_text_block_ids") or ())),
+                caption_text=str(fig.get("text") or fig.get("caption_text") or ""),
+                crop_bbox=_to_ir_bbox(fig.get("cluster_bbox")),
+                image_path=f"assets/figures/{fid}.jpg" if asset_ids else None,
+                status=str(fig.get("association_status") or "matched"),
+                confidence=float(fig.get("confidence") or 1.0),
+            )
+        )
+
+    ir_tables: list[ResolvedTable] = []
+    for idx, tbl in enumerate(table_inventory.get("tables") or ()):
+        if not isinstance(tbl, Mapping):
+            continue
+        tid = str(tbl.get("table_id") or f"table_{idx + 1:03d}")
+        tnum = tbl.get("formal_table_number") or tbl.get("table_number")
+        try:
+            tnum_int = int(tnum) if tnum is not None else None
+        except (TypeError, ValueError):
+            tnum_int = None
+        abid = tbl.get("asset_block_id")
+        asset_ids = (str(abid),) if abid is not None and abid != "" else ()
+        ir_tables.append(
+            ResolvedTable(
+                table_id=tid,
+                table_number=tnum_int,
+                page=int(tbl.get("page") or 1),
+                caption_block_id=str(tbl["caption_block_id"]) if tbl.get("caption_block_id") is not None else None,
+                asset_block_ids=asset_ids,
+                caption_text=str(tbl.get("caption_text") or ""),
+                crop_bbox=_to_ir_bbox(tbl.get("render_bbox") or tbl.get("asset_bbox")),
+                html_content=str(tbl["assistive_text"]) if tbl.get("assistive_text") else None,
+                status=str(tbl.get("match_status") or "matched"),
+                confidence=float((tbl.get("match_score") or {}).get("score", 1.0))
+                if isinstance(tbl.get("match_score"), Mapping)
+                else 1.0,
+            )
+        )
+
+    fig_snap = figure_inventory.get("ledger_snapshot") or {}
+    tbl_snap = table_inventory.get("ledger_snapshot") or {}
+    merged_owners: dict[str, str] = {}
+    if isinstance(fig_snap, Mapping):
+        merged_owners.update({str(k): str(v) for k, v in (fig_snap.get("asset_owners") or {}).items()})
+    if isinstance(tbl_snap, Mapping):
+        merged_owners.update({str(k): str(v) for k, v in (tbl_snap.get("asset_owners") or {}).items()})
+
+    merged_groups: set[str] = set()
+    if isinstance(fig_snap, Mapping):
+        merged_groups.update(str(g) for g in (fig_snap.get("reserved_groups") or ()))
+    if isinstance(tbl_snap, Mapping):
+        merged_groups.update(str(g) for g in (tbl_snap.get("reserved_groups") or ()))
+
+    total_conflicts = int((fig_snap.get("conflict_count") or 0) if isinstance(fig_snap, Mapping) else 0) + int(
+        (tbl_snap.get("conflict_count") or 0) if isinstance(tbl_snap, Mapping) else 0
+    )
+
+    ledger = OwnershipLedgerSnapshot(
+        asset_owners=merged_owners,
+        reserved_groups=frozenset(merged_groups),
+        conflict_count=total_conflicts,
+    )
+
+    decisions = to_decision_records([dict(r) for r in final_rows])
+    return ResolvedDocument(
+        doc_id=doc_id,
+        schema_version="2.0.0",
+        blocks=tuple(ir_blocks),
+        figures=tuple(ir_figures),
+        tables=tuple(ir_tables),
+        decisions=decisions,
+        ledger=ledger,
+    )
+
+
+def _strip_transient_block_keys(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """Produce deterministic JSON-safe block dicts for ``blocks.structured.jsonl``."""
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        clean = {
+            k: v
+            for k, v in row.items()
+            if k not in {"_layout_source_index", "_ordered_original_index"}
+        }
+        out.append(clean)
+    return out
+
+
+def parse_document(
+    source: str | Path | Mapping[str, Any] | Sequence[Mapping[str, Any]],
+    bundle_dir: str | Path,
+    *,
+    doc_id: str | None = None,
+    pdf_path: str | Path | None = None,
+    provider: str = "preparsed",
+    provider_config: Mapping[str, Any] | None = None,
+    options: EngineOptions | None = None,
+) -> BundleResult:
+    """Acquire immutable L1 RawDocument from provider, persist raw/, and run ``derive_document()``."""
+    bundle = DocumentBundle(bundle_dir)
+    resolved_doc_id = doc_id or Path(bundle_dir).name
+    provider_obj = resolve_provider(provider, **dict(provider_config or {}))
+    raw_doc = provider_obj.parse_document(source, doc_id=resolved_doc_id)
+
+    source_meta: dict[str, Any] = {"provider": provider_obj.capabilities.provider_name}
+    if isinstance(source, (str, Path)):
+        source_meta["source_name"] = Path(source).name
+    bundle.write_raw_once(raw_doc, source_meta=source_meta)
+
+    return derive_document(bundle_dir, pdf_path=pdf_path, options=options)
+
+
+def derive_document(
+    bundle_dir: str | Path,
+    *,
+    pdf_path: str | Path | None = None,
+    options: EngineOptions | None = None,
+) -> BundleResult:
+    """Single unified derivation pipeline from immutable ``raw/`` to transactional ``DocumentBundle``."""
+    opts = options or EngineOptions()
+    bundle = DocumentBundle(bundle_dir)
+
+    # 1. Load immutable RawDocument (NEVER modifies raw/)
+    raw_doc = bundle.load_raw()
+
+    pdf_file = Path(pdf_path) if pdf_path is not None else None
+    has_pdf = bool(pdf_file is not None and pdf_file.is_file())
+    backend = get_pdf_backend(opts.pdf_backend)
+
+    doc_handle: PdfDocumentHandle | None = None
+    arbiter: Any = None
+    stage_dir: Path | None = None
+
+    try:
+        # 2. Open single PdfDocumentHandle & extract L2 Evidence
+        pdf_page_dims: dict[int, tuple[float, float]] = {}
+        page_evidences: tuple[Any, ...] = ()
+        native_hints = PdfNativeHints()
+        page_pdf_lines: dict[int, list[dict[str, Any]]] = {}
+
+        if has_pdf and pdf_file is not None:
+            doc_handle = backend.open(pdf_file)
+            for pno in range(doc_handle.page_count):
+                pdf_page_dims[pno + 1] = doc_handle.page_size(pno)
+            page_evidences = extract_document_evidence(raw_doc, doc_handle=doc_handle)
+            native_hints = doc_handle.extract_native_hints()
+            page_pdf_lines = extract_pdf_lines_normalized(pdf_file, doc_handle=doc_handle)
+
+        working_blocks, page_dims_by_page = _raw_document_to_working_blocks(
+            raw_doc,
+            pdf_page_dims=pdf_page_dims,
+        )
+
+        if has_pdf and pdf_file is not None and doc_handle is not None:
+            backfill_span_metadata_from_pdf(working_blocks, pdf_file, doc_handle=doc_handle)
+            backfill_missing_text_from_pdf(working_blocks, pdf_file, doc_handle=doc_handle)
+
+        # 3. Deterministic seed roles + fast XY-Cut++ layout ordering
+        seeded = assign_seed_roles(working_blocks)
+        ordered, _layout_candidates = order_document_blocks(seeded)
+
+        # 4. Arbiter initialization & pre_match_normalize
+        if opts.arbiter_mode == "off":
+            arbiter = create_ocr_arbiter(mode="off")
+        elif opts.arbiter_mode == "geom_only":
+            arbiter = create_ocr_arbiter(
+                mode="hybrid",
+                pdf_path=pdf_file if has_pdf else None,
+                pdf_backend=backend,
+                allow_onnx=False,
+            )
+        else:
+            arbiter = create_ocr_arbiter(
+                mode="hybrid",
+                pdf_path=pdf_file if has_pdf else None,
+                pdf_backend=backend,
+                allow_onnx=True,
+            )
+
+        if doc_handle is not None and hasattr(arbiter, "_pdf_doc"):
+            arbiter._pdf_doc = doc_handle
+
+        arbiter_for_seam1 = arbiter if opts.uncaged_seam1 else _CagedArbiterProxy(arbiter)
+        arbiter_identity = (
+            arbiter.runtime_identity()
+            if hasattr(arbiter, "runtime_identity")
+            else {"arbiter_mode": opts.arbiter_mode, "arbiter_bundle_version": "unknown", "arbiter_backend": "noop"}
+        )
+
+        live_rows, doc_struct = pre_match_normalize(ordered, arbiter=arbiter_for_seam1)
+
+        # 5. Object association (Figure 12-pass + Table 5-pass + Pairing + OwnershipLedger)
+        stage_res = run_association_stage(
+            live_rows,
+            page_pdf_lines_by_page=page_pdf_lines or None,
+            arbiter=arbiter,
+        )
+
+        # 6. Post-match claim reassertion + object role commit + Seam 4 inner_text writeback
+        final_rows, doc_struct = post_match_normalize(
+            live_rows,
+            stage_res.figures,
+            stage_res.tables,
+            document_structure=doc_struct,
+            arbiter=arbiter_for_seam1,
+        )
+        commit_object_roles(final_rows, stage_res.figures, stage_res.tables, arbiter=arbiter)
+        _sync_render_index_defaults(final_rows)
+
+        doc_struct.abstract_span = build_document_abstract_span(final_rows)
+        doc_struct.gate = evaluate_structural_gate(final_rows, abstract_span=doc_struct.abstract_span)
+
+        # Close PDF handle & arbiter cleanly before staging materialization
+        if hasattr(arbiter, "_pdf_doc") and arbiter._pdf_doc is doc_handle:
+            arbiter._pdf_doc = None
+        if hasattr(arbiter, "close"):
+            arbiter.close()
+        arbiter = None
+        if doc_handle is not None:
+            doc_handle.close()
+            doc_handle = None
+
+        # 7. Stage directory + Materialization
+        stage_dir = bundle.create_stage_dir()
+        provenance_data: dict[str, Any] | None = None
+        if opts.materialize_assets:
+            extract_and_write_objects(
+                pdf_file if has_pdf else None,
+                stage_res.figures,
+                stage_res.tables,
+                stage_dir / "assets",
+                stage_dir / "exports",
+                page_dimensions_by_page=page_dims_by_page,
+                structured_blocks=final_rows,
+                use_disk_page_cache=False,
+                pdf_backend=backend,
+            )
+            _sanitize_inventory_paths(stage_res.figures, stage_dir)
+            prov_path = stage_dir / "exports" / "materialization.provenance.json"
+            if prov_path.is_file():
+                import json
+
+                provenance_data = json.loads(prov_path.read_text(encoding="utf-8"))
+
+        # 8. Pure L5 Exports
+        frontmatter = extract_frontmatter_candidates(final_rows)
+        if opts.export_markdown:
+            render_out = render_fulltext_markdown(
+                structured_blocks=final_rows,
+                figure_inventory=stage_res.figures,
+                table_inventory=stage_res.tables,
+                page_count=len(raw_doc.pages),
+                document_structure=doc_struct,
+                reader_payload=stage_res.reader_payload,
+                frontmatter=frontmatter,
+                return_events=True,
+            )
+            assert isinstance(render_out, RenderOutput)
+            markdown_export: MarkdownExport | None = render_out.to_markdown_export(raw_doc.doc_id)
+        else:
+            render_out = RenderOutput(markdown="")
+            markdown_export = None
+
+        render_map = build_render_map(render_out)
+        role_index = build_role_index(final_rows, frontmatter, doc_id=raw_doc.doc_id)
+        structure_tree = build_structure_tree(
+            render_out.heading_events,
+            render_out.emitted_block_events,
+            final_rows,
+            doc_id=raw_doc.doc_id,
+        )
+
+        # 9. Quality (health, 6-indicator readiness, IR-native consistency audit)
+        health_dict = build_ocr_health(
+            page_count=len(raw_doc.pages),
+            raw_blocks_count=len(raw_doc.all_blocks),
+            structured_blocks=final_rows,
+            figure_inventory=stage_res.figures,
+            table_inventory=stage_res.tables,
+            doc_structure=doc_struct,
+            reader_payload=stage_res.reader_payload,
+            rendered_markdown=render_out.markdown,
+            arbiter_identity=arbiter_identity,
+            requested_arbiter_mode=opts.arbiter_mode,
+            has_pdf=has_pdf,
+            doc_id=raw_doc.doc_id,
+        )
+        health_dict["ocr_raw_integrity"] = build_ocr_raw_integrity_health(working_blocks)
+        health_summary = to_health_summary(health_dict, doc_id=raw_doc.doc_id)
+
+        indicators = build_quality_indicators(
+            health=health_dict,
+            figure_inventory=stage_res.figures,
+            table_inventory=stage_res.tables,
+            structured_blocks=final_rows,
+            resolved_metadata=frontmatter,
+            reader_payload=stage_res.reader_payload,
+            run_integrity={"output_fulltext_chars": len(render_out.markdown)},
+        )
+        readiness_eval = evaluate_readiness(indicators)
+        readiness_payload = {**indicators, **readiness_eval}
+
+        # Write staged artifacts
+        resolved_doc = _build_resolved_document(
+            doc_id=raw_doc.doc_id,
+            final_rows=final_rows,
+            figure_inventory=stage_res.figures,
+            table_inventory=stage_res.tables,
+        )
+
+        doc_evidence = DocumentEvidence(
+            doc_id=raw_doc.doc_id,
+            pages=page_evidences,
+            native_hints=native_hints,
+        )
+        write_text_atomic(
+            stage_dir / "evidence" / "document_evidence.json",
+            dump_canonical_json(to_dict(doc_evidence)),
+        )
+
+        clean_rows = _strip_transient_block_keys(final_rows)
+        write_text_atomic(
+            stage_dir / "derived" / "resolved_document.json",
+            dump_canonical_json(to_dict(resolved_doc)),
+        )
+        write_text_atomic(
+            stage_dir / "derived" / "blocks.structured.jsonl",
+            dump_canonical_jsonl(clean_rows),
+        )
+        write_text_atomic(
+            stage_dir / "derived" / "figure_inventory.json",
+            dump_canonical_json(stage_res.figures),
+        )
+        write_text_atomic(
+            stage_dir / "derived" / "table_inventory.json",
+            dump_canonical_json(stage_res.tables),
+        )
+        write_text_atomic(
+            stage_dir / "derived" / "reader_figures.json",
+            dump_canonical_json(stage_res.reader_payload),
+        )
+        write_text_atomic(
+            stage_dir / "derived" / "decisions.jsonl",
+            dump_canonical_jsonl(collect_decisions(final_rows)),
+        )
+
+        write_text_atomic(stage_dir / "exports" / "fulltext.md", render_out.markdown)
+        write_text_atomic(stage_dir / "exports" / "render-map.json", dump_canonical_json(render_map))
+        write_text_atomic(stage_dir / "exports" / "role-index.json", dump_canonical_json(role_index))
+        write_text_atomic(stage_dir / "exports" / "structure-tree.json", dump_canonical_json(structure_tree))
+        write_text_atomic(stage_dir / "exports" / "frontmatter.json", dump_canonical_json(frontmatter))
+
+        consistency = audit_bundle_consistency(
+            stage_dir,
+            doc_id=raw_doc.doc_id,
+            structured_blocks=final_rows,
+            figure_inventory=stage_res.figures,
+            table_inventory=stage_res.tables,
+            render_map=render_map,
+            provenance=provenance_data,
+        )
+
+        write_text_atomic(stage_dir / "quality" / "health.json", dump_canonical_json(health_dict))
+        write_text_atomic(stage_dir / "quality" / "readiness.json", dump_canonical_json(readiness_payload))
+        write_text_atomic(
+            stage_dir / "quality" / "consistency.json",
+            dump_canonical_json(consistency_report_to_dict(consistency)),
+        )
+
+        # 10. Stage fingerprints & atomic DocumentBundle commit
+        fingerprints = compute_stage_fingerprints(
+            raw_hash=raw_doc.raw_hash,
+            pdf_fingerprint=compute_pdf_fingerprint(pdf_file if has_pdf else None),
+            engine_config_hash=compute_engine_config_hash(opts),
+            model_version=str(arbiter_identity.get("arbiter_bundle_version") or "none"),
+        )
+        manifest_extra = {
+            "doc_id": raw_doc.doc_id,
+            "provider_name": raw_doc.provider_name,
+            "provider_version": raw_doc.provider_version,
+            "page_count": len(raw_doc.pages),
+            "block_count": len(final_rows),
+            "arbiter_identity": arbiter_identity,
+            "fingerprints": fingerprints,
+            "degradations": list(health_summary.degradations),
+            "consistency_passed": consistency.passed,
+        }
+        result_hash, manifest = bundle.write_derived_atomic(stage_dir, manifest_extra=manifest_extra)
+        stage_dir = None
+
+        return BundleResult(
+            doc_id=raw_doc.doc_id,
+            bundle_dir=bundle.root,
+            raw_document=raw_doc,
+            resolved_document=resolved_doc,
+            health=health_summary,
+            consistency=consistency,
+            result_hash=result_hash,
+            manifest=manifest,
+            markdown_export=markdown_export,
+            readiness=readiness_payload,
+            degradations=health_summary.degradations,
+        )
+    finally:
+        if arbiter is not None:
+            with contextlib.suppress(Exception):
+                if hasattr(arbiter, "_pdf_doc") and arbiter._pdf_doc is doc_handle:
+                    arbiter._pdf_doc = None
+                if hasattr(arbiter, "close"):
+                    arbiter.close()
+        if doc_handle is not None:
+            with contextlib.suppress(Exception):
+                doc_handle.close()
+        if stage_dir is not None and stage_dir.exists():
+            import shutil
+
+            with contextlib.suppress(OSError):
+                shutil.rmtree(stage_dir)
