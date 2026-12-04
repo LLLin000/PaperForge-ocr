@@ -1,0 +1,353 @@
+"""PaddleOCR provider adapter: decoupled transport and L1 RawDocument normalization."""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Iterator, Mapping, Sequence
+from pathlib import Path
+from typing import Any
+
+from paperforge_ocr.ir.geometry import BBox, CoordinateSpace
+from paperforge_ocr.ir.layers import RawBlock, RawDocument, RawPage
+from paperforge_ocr.providers.base import (
+    ExecutionMode,
+    OCRProvider,
+    ProviderCapabilities,
+    ProviderStatus,
+    compute_raw_hash,
+)
+
+DEFAULT_JOB_URL = "https://paddleocr.aistudio-app.com/api/v2/ocr/jobs"
+
+
+class PaddleOCRProviderError(Exception):
+    """Provider-level failure (transport / rejection / schema)."""
+
+
+def normalize_provider_state(state: str) -> ProviderStatus:
+    s = (state or "").strip().lower()
+    if s in ("pending", "queued", "waiting"):
+        return ProviderStatus.QUEUED
+    if s == "running":
+        return ProviderStatus.RUNNING
+    if s == "done":
+        return ProviderStatus.DONE
+    if s in ("error", "failed"):
+        return ProviderStatus.FAILED
+    return ProviderStatus.UNKNOWN
+
+
+def extract_paddleocr_result_url(job_payload: Mapping[str, Any]) -> str | None:
+    if not isinstance(job_payload, Mapping):
+        return None
+    result_url = job_payload.get("resultUrl")
+    if not isinstance(result_url, Mapping):
+        return None
+    json_url = result_url.get("jsonUrl")
+    return str(json_url) if json_url else None
+
+
+def iter_paddleocr_page_results(raw_payload: Any) -> Iterator[dict[str, Any]]:
+    """Yield per-page PaddleOCR layout results from dict or batched list payloads."""
+    if isinstance(raw_payload, Mapping):
+        if "layoutParsingResults" in raw_payload:
+            for page_res in raw_payload.get("layoutParsingResults") or ():
+                if isinstance(page_res, Mapping):
+                    yield dict(page_res)
+            return
+        for nested_key in ("result", "data"):
+            nested = raw_payload.get(nested_key)
+            if isinstance(nested, Mapping) and "layoutParsingResults" in nested:
+                for page_res in nested.get("layoutParsingResults") or ():
+                    if isinstance(page_res, Mapping):
+                        yield dict(page_res)
+                return
+        if "prunedResult" in raw_payload:
+            yield dict(raw_payload)
+        return
+
+    if isinstance(raw_payload, Sequence) and not isinstance(raw_payload, (str, bytes)):
+        for item in raw_payload:
+            if not isinstance(item, Mapping):
+                continue
+            if "layoutParsingResults" in item or "result" in item or "data" in item or "prunedResult" in item:
+                yield from iter_paddleocr_page_results(item)
+
+
+def _infer_page_dims_from_blocks(
+    blocks: Sequence[Mapping[str, Any]], width: float, height: float
+) -> tuple[float, float]:
+    if width > 0.0 and height > 0.0:
+        return (width, height)
+    max_x = max((float(b["block_bbox"][2]) for b in blocks if len(b.get("block_bbox") or ()) >= 4), default=0.0)
+    max_y = max((float(b["block_bbox"][3]) for b in blocks if len(b.get("block_bbox") or ()) >= 4), default=0.0)
+    return (max(1.0, max_x) if max_x > 1.0 else 1200.0, max(1.0, max_y) if max_y > 1.0 else 1600.0)
+
+
+def normalize_paddleocr_payload(
+    raw_payload: Any,
+    *,
+    doc_id: str,
+    provider_name: str = "paddleocr",
+    provider_version: str = "1.6",
+) -> RawDocument:
+    """Normalize any PaddleOCR layoutParsingResults payload into immutable L1 RawDocument."""
+    raw_pages: list[RawPage] = []
+    for page_num, page_res in enumerate(iter_paddleocr_page_results(raw_payload), start=1):
+        pruned = page_res.get("prunedResult") or {}
+        if not isinstance(pruned, Mapping):
+            pruned = {}
+        raw_blocks_list = pruned.get("parsing_res_list") or []
+        pw = float(pruned.get("width") or 0.0)
+        ph = float(pruned.get("height") or 0.0)
+        pw, ph = _infer_page_dims_from_blocks(raw_blocks_list, pw, ph)
+
+        ir_blocks: list[RawBlock] = []
+        for idx, blk in enumerate(raw_blocks_list):
+            if not isinstance(blk, Mapping):
+                continue
+            raw_bid = blk.get("block_id")
+            block_id = f"p{page_num}_b{idx}" if raw_bid is None else str(raw_bid)
+            # Ensure block_id uniqueness per page if duplicate raw IDs exist
+            if raw_bid is not None and not str(raw_bid).startswith(f"p{page_num}_"):
+                block_id = f"p{page_num}_b{raw_bid}"
+
+            raw_order_val = blk.get("block_order")
+            raw_order = int(raw_order_val) if raw_order_val is not None else idx
+
+            bb_coords = blk.get("block_bbox") or blk.get("bbox") or [0.0, 0.0, 0.0, 0.0]
+            if len(bb_coords) < 4:
+                bb_coords = [0.0, 0.0, 0.0, 0.0]
+            raw_box = BBox.from_xyxy(bb_coords, CoordinateSpace.PROVIDER)
+            norm_box = raw_box.normalize(pw, ph, clamp=True)
+
+            text = blk.get("block_content")
+            if text is None:
+                text = blk.get("text", "")
+            if isinstance(text, list):
+                text = ""
+
+            extra: dict[str, Any] = {}
+            if blk.get("group_id") is not None:
+                extra["group_id"] = blk["group_id"]
+            if raw_bid is not None:
+                extra["provider_block_id"] = raw_bid
+            if blk.get("block_polygon_points") is not None:
+                extra["polygon"] = blk["block_polygon_points"]
+
+            conf = blk.get("confidence") or blk.get("score")
+            ir_blocks.append(
+                RawBlock(
+                    block_id=block_id,
+                    page=page_num,
+                    text=str(text or ""),
+                    raw_label=str(blk.get("block_label") or blk.get("raw_label") or "unknown"),
+                    raw_order=raw_order,
+                    bbox=norm_box,
+                    raw_bbox=raw_box,
+                    confidence=float(conf) if conf is not None else None,
+                    extra=extra,
+                )
+            )
+
+        raw_pages.append(
+            RawPage(
+                page=page_num,
+                width=pw,
+                height=ph,
+                blocks=tuple(ir_blocks),
+                rotation=0,
+            )
+        )
+
+    raw_hash = compute_raw_hash(raw_pages)
+    return RawDocument(
+        doc_id=doc_id,
+        provider_name=provider_name,
+        provider_version=provider_version,
+        schema_version="2.0.0",
+        raw_hash=raw_hash,
+        pages=tuple(raw_pages),
+    )
+
+
+class PaddleOCRTransport:
+    """Optional HTTP transport client for PaddleOCR AI Studio async jobs API."""
+
+    def __init__(
+        self,
+        token: str,
+        job_url: str = DEFAULT_JOB_URL,
+        model: str = "PaddleOCR-VL-1.6",
+        optional_payload: dict[str, Any] | None = None,
+        timeout: int = 120,
+    ) -> None:
+        self._token = token
+        self._job_url = job_url.rstrip("/")
+        self._model = model
+        self._optional_payload = optional_payload or {}
+        self._timeout = timeout
+        self._session: Any = None
+
+    def _get_session(self) -> Any:
+        if self._session is None:
+            import requests
+
+            self._session = requests.Session()
+        return self._session
+
+    def _headers(self) -> dict[str, str]:
+        return {"Authorization": f"bearer {self._token}"}
+
+    def submit(self, pdf_path: str | Path, batch_id: str | None = None) -> str:
+        session = self._get_session()
+        with open(pdf_path, "rb") as fh:
+            data: dict[str, str] = {"model": self._model}
+            if self._optional_payload:
+                data["optionalPayload"] = json.dumps(self._optional_payload)
+            if batch_id:
+                data["batchId"] = batch_id
+            resp = session.post(
+                self._job_url,
+                headers=self._headers(),
+                data=data,
+                files={"file": fh},
+                timeout=self._timeout,
+            )
+        if resp.status_code not in (200, 201):
+            raise PaddleOCRProviderError(
+                f"upload rejected ({resp.status_code}): {resp.text[:300]}"
+            )
+        try:
+            return str(resp.json()["data"]["jobId"])
+        except (ValueError, KeyError) as exc:
+            raise PaddleOCRProviderError(f"upload response missing jobId: {resp.text[:200]}") from exc
+
+    def get_job_status(self, job_id: str) -> tuple[ProviderStatus, dict[str, Any]]:
+        resp = self._get_session().get(
+            f"{self._job_url}/{job_id}", headers=self._headers(), timeout=self._timeout
+        )
+        if resp.status_code != 200:
+            raise PaddleOCRProviderError(
+                f"job status failed ({resp.status_code}): {resp.text[:200]}"
+            )
+        payload = resp.json().get("data", {})
+        return normalize_provider_state(str(payload.get("state", ""))), payload
+
+    def fetch_result(self, result_url: str) -> list[dict[str, Any]]:
+        resp = self._get_session().get(result_url, timeout=self._timeout)
+        resp.raise_for_status()
+        return [json.loads(line) for line in resp.text.splitlines() if line.strip()]
+
+
+class PaddleOCRProvider:
+    """PaddleOCR provider implementing OCRProvider protocol."""
+
+    def __init__(
+        self,
+        *,
+        token: str | None = None,
+        job_url: str = DEFAULT_JOB_URL,
+        model: str = "PaddleOCR-VL-1.6",
+        optional_payload: dict[str, Any] | None = None,
+        timeout: int = 120,
+    ) -> None:
+        self._model = model
+        self._transport = (
+            PaddleOCRTransport(
+                token=token,
+                job_url=job_url,
+                model=model,
+                optional_payload=optional_payload,
+                timeout=timeout,
+            )
+            if token
+            else None
+        )
+        self._capabilities = ProviderCapabilities(
+            provider_name="paddleocr",
+            provider_version=model,
+            execution_mode=ExecutionMode.ASYNC_REMOTE,
+            coordinate_space=CoordinateSpace.PROVIDER,
+            supports_tables=True,
+            supports_formulas=True,
+            supports_reading_order=True,
+            max_batch_pages=100,
+        )
+
+    @property
+    def capabilities(self) -> ProviderCapabilities:
+        return self._capabilities
+
+    @property
+    def transport(self) -> PaddleOCRTransport | None:
+        return self._transport
+
+    def normalize_to_raw_observation(
+        self,
+        raw_payload: Any,
+        *,
+        doc_id: str,
+    ) -> RawDocument:
+        return normalize_paddleocr_payload(
+            raw_payload,
+            doc_id=doc_id,
+            provider_name="paddleocr",
+            provider_version=self._model,
+        )
+
+    def parse_document(
+        self,
+        source: str | Path | Mapping[str, Any] | Sequence[Mapping[str, Any]],
+        *,
+        doc_id: str | None = None,
+        poll_interval_s: float = 3.0,
+        max_wait_s: float = 300.0,
+        **kwargs: Any,
+    ) -> RawDocument:
+        if isinstance(source, (Mapping, list, tuple)):
+            resolved_id = doc_id or "in_memory"
+            return self.normalize_to_raw_observation(source, doc_id=resolved_id)
+
+        path = Path(source)
+        resolved_id = doc_id or path.stem
+        suffix = path.suffix.lower()
+        if suffix == ".json":
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            return self.normalize_to_raw_observation(payload, doc_id=resolved_id)
+        if suffix == ".jsonl":
+            payload = [
+                json.loads(line)
+                for line in path.read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            return self.normalize_to_raw_observation(payload, doc_id=resolved_id)
+
+        if suffix == ".pdf":
+            if self._transport is None:
+                raise PaddleOCRProviderError(
+                    "PaddleOCRProvider requires an API token to submit a PDF remotely; "
+                    "pass a pre-parsed ocr_payload.json or configure token="
+                )
+            import time
+
+            job_id = self._transport.submit(path, batch_id=kwargs.get("batch_id"))
+            deadline = time.monotonic() + max_wait_s
+            while True:
+                status, job_payload = self._transport.get_job_status(job_id)
+                if status == ProviderStatus.DONE:
+                    url = extract_paddleocr_result_url(job_payload)
+                    if not url:
+                        raise PaddleOCRProviderError("Job finished without resultUrl.jsonUrl")
+                    result = self._transport.fetch_result(url)
+                    return self.normalize_to_raw_observation(result, doc_id=resolved_id)
+                if status == ProviderStatus.FAILED:
+                    raise PaddleOCRProviderError(f"Remote PaddleOCR job {job_id} failed")
+                if time.monotonic() >= deadline:
+                    raise PaddleOCRProviderError(f"Timed out waiting for job {job_id}")
+                time.sleep(poll_interval_s)
+
+        raise PaddleOCRProviderError(f"Unsupported PaddleOCR input source: {source!r}")
+
+
+assert isinstance(PaddleOCRProvider(), OCRProvider)
