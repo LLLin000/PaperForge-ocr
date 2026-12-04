@@ -1,0 +1,228 @@
+"""Phase 5 Track A tests for MinerUProvider (content_list.json + middle.json + E2E pipeline)."""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from paperforge_ocr.ir.layers import RawDocument
+from paperforge_ocr.providers import list_providers, resolve_provider
+from paperforge_ocr.providers.mineru import MinerUProvider, map_mineru_label
+from paperforge_ocr.runtime import EngineOptions, derive_document, parse_document
+
+
+def _sample_content_list() -> list[dict[str, Any]]:
+    return [
+        {
+            "type": "title",
+            "text": "Multicenter Validation of Automated Chest CT Triage",
+            "text_level": 1,
+            "bbox": [80, 60, 920, 120],
+            "page_idx": 0,
+        },
+        {
+            "type": "text",
+            "text": "Abstract",
+            "bbox": [80, 140, 240, 175],
+            "page_idx": 0,
+        },
+        {
+            "type": "text",
+            "text": "We retrospectively evaluated 1,240 consecutive thoracic CT examinations across three hospitals.",
+            "bbox": [80, 185, 920, 270],
+            "page_idx": 0,
+        },
+        {
+            "type": "title",
+            "text": "1. Introduction",
+            "text_level": 2,
+            "bbox": [80, 290, 420, 325],
+            "page_idx": 0,
+        },
+        {
+            "type": "text",
+            "text": "Early detection of pulmonary embolism reduces mortality when triage delays are minimized.",
+            "bbox": [80, 335, 920, 420],
+            "page_idx": 0,
+        },
+        {
+            "type": "image",
+            "img_path": "images/fig1.jpg",
+            "img_caption": ["Figure 1. Consolidated study cohort flow diagram."],
+            "img_footnote": ["Adapted from STARD reporting standards."],
+            "bbox": [120, 440, 880, 680],
+            "page_idx": 0,
+        },
+        {
+            "type": "table",
+            "table_caption": ["Table 1. Patient baseline characteristics across cohorts."],
+            "table_body": "<table><tr><th>Cohort</th><th>N</th></tr><tr><td>Internal</td><td>840</td></tr></table>",
+            "table_footnote": ["Data are counts."],
+            "bbox": [100, 100, 900, 340],
+            "page_idx": 1,
+        },
+        {
+            "type": "equation",
+            "text": "F_1 = 2 * TP / (2 * TP + FP + FN)",
+            "bbox": [200, 380, 800, 430],
+            "page_idx": 1,
+        },
+        {
+            "type": "header",
+            "text": "Journal of Thoracic Imaging 2025",
+            "bbox": [80, 20, 500, 45],
+            "page_idx": 1,
+        },
+        {
+            "type": "page_number",
+            "text": "2",
+            "bbox": [880, 950, 920, 975],
+            "page_idx": 1,
+        },
+        {
+            "type": "title",
+            "text": "References",
+            "text_level": 2,
+            "bbox": [80, 500, 300, 535],
+            "page_idx": 1,
+        },
+        {
+            "type": "ref_text",
+            "text": "1. Smith A et al. Radiology AI. 2024;6(2):e230112.",
+            "bbox": [80, 550, 920, 595],
+            "page_idx": 1,
+        },
+    ]
+
+
+def _sample_middle_json() -> dict[str, Any]:
+    return {
+        "pdf_info": [
+            {
+                "page_idx": 0,
+                "page_size": [612.0, 792.0],
+                "para_blocks": [
+                    {
+                        "type": "title",
+                        "text_level": 0,
+                        "bbox": [60, 50, 550, 95],
+                        "lines": [{"spans": [{"type": "text", "content": "Automated Pulmonary Nodule Scoring"}]}],
+                    },
+                    {
+                        "type": "text",
+                        "bbox": [60, 115, 550, 190],
+                        "lines": [{"spans": [{"type": "text", "content": "Sensitivity reached 0.94 on external validation."}]}],
+                    },
+                    {
+                        "type": "image",
+                        "bbox": [80, 220, 520, 450],
+                        "blocks": [
+                            {"type": "image_body", "bbox": [90, 225, 510, 405], "lines": []},
+                            {
+                                "type": "image_caption",
+                                "bbox": [90, 410, 510, 445],
+                                "lines": [{"spans": [{"type": "text", "content": "Figure 1. ROC curves."}]}],
+                            },
+                        ],
+                    },
+                    {
+                        "type": "table",
+                        "bbox": [80, 480, 520, 680],
+                        "blocks": [
+                            {
+                                "type": "table_caption",
+                                "bbox": [85, 482, 515, 510],
+                                "lines": [{"spans": [{"type": "text", "content": "Table 1. Summary metrics."}]}],
+                            },
+                            {
+                                "type": "table_body",
+                                "bbox": [85, 515, 515, 670],
+                                "lines": [{"spans": [{"type": "table", "html": "<table><tr><td>AUC</td><td>0.94</td></tr></table>"}]}],
+                            },
+                        ],
+                    },
+                ],
+                "discarded_blocks": [
+                    {
+                        "type": "footer",
+                        "bbox": [60, 740, 550, 770],
+                        "lines": [{"spans": [{"type": "text", "content": "Copyright 2025"}]}],
+                    }
+                ],
+            }
+        ]
+    }
+
+
+def test_mineru_provider_registered_and_label_mapping() -> None:
+    providers = set(list_providers())
+    assert "mineru" in providers
+    assert isinstance(resolve_provider("mineru"), MinerUProvider)
+    assert isinstance(resolve_provider("magic-pdf"), MinerUProvider)
+
+    assert map_mineru_label("title", text_level=1, page=1, order_on_page=0) == "doc_title"
+    assert map_mineru_label("title", text_level=2, page=1, order_on_page=2) == "paragraph_title"
+    assert map_mineru_label("image_caption") == "figure_title"
+    assert map_mineru_label("table_caption") == "table_title"
+    assert map_mineru_label("ref_text") == "reference_content"
+    assert map_mineru_label("equation") == "display_formula"
+
+
+def test_mineru_normalizes_content_list_and_middle_json_deterministically(tmp_path: Path) -> None:
+    prov = MinerUProvider()
+    cl_path = tmp_path / "sample_content_list.json"
+    cl_path.write_text(json.dumps(_sample_content_list()), encoding="utf-8")
+
+    raw_from_file = prov.parse_document(cl_path, doc_id="mineru_cl_doc")
+    raw_from_mem = prov.parse_document(_sample_content_list(), doc_id="mineru_cl_doc")
+
+    assert isinstance(raw_from_file, RawDocument)
+    assert raw_from_file.provider_name == "mineru"
+    assert len(raw_from_file.pages) == 2
+    assert raw_from_file.raw_hash == raw_from_mem.raw_hash
+    labels = {b.raw_label for b in raw_from_file.all_blocks}
+    assert {"doc_title", "paragraph_title", "image", "figure_title", "table", "table_title", "display_formula", "reference_content"}.issubset(labels)
+
+    mid_doc = prov.parse_document(_sample_middle_json(), doc_id="mineru_mid_doc")
+    assert isinstance(mid_doc, RawDocument)
+    assert len(mid_doc.pages) == 1
+    assert (mid_doc.pages[0].width, mid_doc.pages[0].height) == (612.0, 792.0)
+    mid_labels = [b.raw_label for b in mid_doc.all_blocks]
+    assert "doc_title" in mid_labels
+    assert "figure_title" in mid_labels
+    assert "table_title" in mid_labels
+    assert "footer" in mid_labels
+
+
+def test_mineru_full_pipeline_e2e_with_pymupdf_blocked(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setitem(sys.modules, "fitz", None)
+    monkeypatch.setitem(sys.modules, "pymupdf", None)
+
+    cl_path = tmp_path / "paper_content_list.json"
+    cl_path.write_text(json.dumps(_sample_content_list()), encoding="utf-8")
+
+    bundle_dir = tmp_path / "mineru_bundle"
+    opts = EngineOptions(arbiter_mode="hybrid", pdf_backend="pdfium")
+    res1 = parse_document(cl_path, bundle_dir, doc_id="mineru_e2e", provider="mineru", options=opts)
+    assert res1.consistency.passed is True, res1.consistency.errors
+
+    fulltext = (bundle_dir / "exports" / "fulltext.md").read_text(encoding="utf-8")
+    assert "Multicenter Validation of Automated Chest CT Triage" in fulltext
+    assert "Figure 1." in fulltext
+    assert "Table 1." in fulltext
+    assert "![[" not in fulltext
+
+    fig_inv = json.loads((bundle_dir / "derived" / "figure_inventory.json").read_text(encoding="utf-8"))
+    tbl_inv = json.loads((bundle_dir / "derived" / "table_inventory.json").read_text(encoding="utf-8"))
+    assert len(fig_inv.get("matched_figures") or []) >= 1
+    assert len(tbl_inv.get("tables") or []) >= 1
+
+    res2 = derive_document(bundle_dir, options=opts)
+    assert res2.result_hash == res1.result_hash
