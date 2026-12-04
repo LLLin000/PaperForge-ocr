@@ -269,6 +269,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Reuse existing `mobilenetv3_small_s16.onnx` in `--models-dir` without re-exporting.",
     )
+    parser.add_argument(
+        "--preserve-npz",
+        type=Path,
+        default=None,
+        help="Optional baseline `ocr_arbiter_heads.npz` from which `--preserve-heads` arrays are kept verbatim.",
+    )
+    parser.add_argument(
+        "--preserve-heads",
+        default="",
+        help="Comma-separated pair heads to preserve from `--preserve-npz` (e.g. `inner_text`).",
+    )
     return parser
 
 
@@ -550,6 +561,14 @@ def main(argv: list[str] | None = None) -> None:
         f"(p95={metrics['onnx_cpu_p95_ms_per_page']}ms)"
     )
 
+    preserve_heads = {h.strip() for h in str(args.preserve_heads or "").split(",") if h.strip()}
+    preserve_store: dict[str, np.ndarray] = {}
+    if preserve_heads:
+        if args.preserve_npz is None or not args.preserve_npz.is_file():
+            raise FileNotFoundError(f"--preserve-npz file not found: {args.preserve_npz}")
+        with np.load(str(args.preserve_npz), allow_pickle=False) as arc:
+            preserve_store = {k: arc[k] for k in arc.files}
+
     for tname in tasks:
         d = data[tname]
         splits = np.array(d["split"])
@@ -560,49 +579,69 @@ def main(argv: list[str] | None = None) -> None:
         Xg_tr, Xg_ev = np.vstack(d["Xg"])[tr_m], np.vstack(d["Xg"])[ev_m]
         Xc_tr_raw, Xc_ev_raw = np.vstack(d["Xc"])[tr_m], np.vstack(d["Xc"])[ev_m]
 
-        pca = PCA(n_components=20, random_state=42).fit(Xc_tr_raw[:, 2:])
-        store[f"{tname}__pca_mean"] = pca.mean_.astype(np.float32)
-        store[f"{tname}__pca_components"] = pca.components_.astype(np.float32)
+        if tname in preserve_heads:
+            copied = 0
+            for k, arr in preserve_store.items():
+                if k.startswith(f"{tname}__") or k.startswith(f"{tname}_geom__") or k.startswith(f"{tname}_vis__"):
+                    store[k] = arr
+                    copied += 1
+            if copied == 0:
+                raise KeyError(f"No keys found for preserved head `{tname}` in {args.preserve_npz}")
+            if int(store[f"{tname}__geom_dim"][0]) != Xg_ev.shape[1]:
+                raise ValueError(
+                    f"Preserved `{tname}` geom_dim={int(store[f'{tname}__geom_dim'][0])} != {Xg_ev.shape[1]}"
+                )
+            pca_proj_ev = (Xc_ev_raw[:, 2:] - store[f"{tname}__pca_mean"]) @ store[f"{tname}__pca_components"].T
+            Xc_ev = np.hstack([Xc_ev_raw[:, :2], pca_proj_ev]).astype(np.float32)
+            X_v_ev = np.hstack([Xg_ev, Xc_ev])
+            p_g = numpy_lgbm_predict_proba(f"{tname}_geom", store, Xg_ev)
+            p_v = numpy_lgbm_predict_proba(f"{tname}_vis", store, X_v_ev)
+            diff_g = 0.0
+            diff_v = 0.0
+        else:
+            pca = PCA(n_components=20, random_state=42).fit(Xc_tr_raw[:, 2:])
+            store[f"{tname}__pca_mean"] = pca.mean_.astype(np.float32)
+            store[f"{tname}__pca_components"] = pca.components_.astype(np.float32)
 
-        Xc_tr = np.hstack([Xc_tr_raw[:, :2], pca.transform(Xc_tr_raw[:, 2:])]).astype(np.float32)
-        Xc_ev = np.hstack([Xc_ev_raw[:, :2], pca.transform(Xc_ev_raw[:, 2:])]).astype(np.float32)
+            Xc_tr = np.hstack([Xc_tr_raw[:, :2], pca.transform(Xc_tr_raw[:, 2:])]).astype(np.float32)
+            Xc_ev = np.hstack([Xc_ev_raw[:, :2], pca.transform(Xc_ev_raw[:, 2:])]).astype(np.float32)
 
-        store[f"{tname}__geom_dim"] = np.array([Xg_tr.shape[1]], dtype=np.int32)
-        gbdt_g = lgb.LGBMClassifier(
-            n_estimators=150,
-            max_depth=5,
-            num_leaves=15,
-            learning_rate=0.05,
-            min_child_samples=12,
-            subsample=0.85,
-            colsample_bytree=0.85,
-            random_state=42,
-            verbosity=-1,
-            n_jobs=1,
-        ).fit(Xg_tr, y_tr)
-        pack_lgbm_arrays(f"{tname}_geom", gbdt_g, store)
-        p_g = numpy_lgbm_predict_proba(f"{tname}_geom", store, Xg_ev)
-        diff_g = float(np.max(np.abs(p_g - gbdt_g.predict_proba(Xg_ev)[:, 1])))
-        assert diff_g < 1e-4, f"{tname}_geom numpy parity drift: {diff_g}"
+            store[f"{tname}__geom_dim"] = np.array([Xg_tr.shape[1]], dtype=np.int32)
+            gbdt_g = lgb.LGBMClassifier(
+                n_estimators=150,
+                max_depth=5,
+                num_leaves=15,
+                learning_rate=0.05,
+                min_child_samples=12,
+                subsample=0.85,
+                colsample_bytree=0.85,
+                random_state=42,
+                verbosity=-1,
+                n_jobs=1,
+            ).fit(Xg_tr, y_tr)
+            pack_lgbm_arrays(f"{tname}_geom", gbdt_g, store)
+            p_g = numpy_lgbm_predict_proba(f"{tname}_geom", store, Xg_ev)
+            diff_g = float(np.max(np.abs(p_g - gbdt_g.predict_proba(Xg_ev)[:, 1])))
+            assert diff_g < 1e-4, f"{tname}_geom numpy parity drift: {diff_g}"
 
-        X_v_tr = np.hstack([Xg_tr, Xc_tr])
-        X_v_ev = np.hstack([Xg_ev, Xc_ev])
-        gbdt_v = lgb.LGBMClassifier(
-            n_estimators=150,
-            max_depth=5,
-            num_leaves=15,
-            learning_rate=0.05,
-            min_child_samples=12,
-            subsample=0.85,
-            colsample_bytree=0.85,
-            random_state=42,
-            verbosity=-1,
-            n_jobs=1,
-        ).fit(X_v_tr, y_tr)
-        pack_lgbm_arrays(f"{tname}_vis", gbdt_v, store)
-        p_v = numpy_lgbm_predict_proba(f"{tname}_vis", store, X_v_ev)
-        diff_v = float(np.max(np.abs(p_v - gbdt_v.predict_proba(X_v_ev)[:, 1])))
-        assert diff_v < 1e-4, f"{tname}_vis numpy parity drift: {diff_v}"
+            X_v_tr = np.hstack([Xg_tr, Xc_tr])
+            X_v_ev = np.hstack([Xg_ev, Xc_ev])
+            gbdt_v = lgb.LGBMClassifier(
+                n_estimators=150,
+                max_depth=5,
+                num_leaves=15,
+                learning_rate=0.05,
+                min_child_samples=12,
+                subsample=0.85,
+                colsample_bytree=0.85,
+                random_state=42,
+                verbosity=-1,
+                n_jobs=1,
+            ).fit(X_v_tr, y_tr)
+            pack_lgbm_arrays(f"{tname}_vis", gbdt_v, store)
+            p_v = numpy_lgbm_predict_proba(f"{tname}_vis", store, X_v_ev)
+            diff_v = float(np.max(np.abs(p_v - gbdt_v.predict_proba(X_v_ev)[:, 1])))
+            assert diff_v < 1e-4, f"{tname}_vis numpy parity drift: {diff_v}"
 
         v3_f1 = float(f1_score(y_ev, v3_ev, zero_division=0))
         g_f1 = float(f1_score(y_ev, (p_g >= 0.5).astype(int), zero_division=0))
@@ -611,8 +650,8 @@ def main(argv: list[str] | None = None) -> None:
         lf_f1 = float(f1_score(y_ev, lf_pred, zero_division=0))
 
         t_metric: dict[str, Any] = {
-            "geom_dim": int(Xg_tr.shape[1]),
-            "vis_dim": int(X_v_tr.shape[1]),
+            "geom_dim": int(Xg_ev.shape[1]),
+            "vis_dim": int(X_v_ev.shape[1]),
             "v3_f1": round(v3_f1, 4),
             "geom_gbdt_f1": round(g_f1, 4),
             "vis_gbdt_f1": round(v_f1, 4),
@@ -621,6 +660,8 @@ def main(argv: list[str] | None = None) -> None:
             "late_fusion_04_06_f1": round(lf_f1, 4),
             "numpy_parity_max_diff": round(max(diff_g, diff_v), 6),
         }
+        if tname in preserve_heads:
+            t_metric["preserved_from_base"] = True
         if tname == "caption_match":
             mf = np.array([m["n_figs"] >= 2 for m in meta_ev])
             t_metric["multifig_v3_f1"] = round(float(f1_score(y_ev[mf], v3_ev[mf], zero_division=0)), 4)
