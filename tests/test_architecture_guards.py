@@ -90,6 +90,26 @@ def test_no_personal_paths_or_secrets_in_src_and_ml() -> None:
     assert not violations, "\n".join(violations)
 
 
+def test_no_obsidian_wikilinks_or_legacy_dropped_modules_in_src() -> None:
+    violations: list[str] = []
+    banned_tokens = (
+        "residual_author_bio_pass",
+        "prune_figure_inventory_after_bio",
+        "build_figure_inventory_legacy",
+        "build_table_inventory_legacy",
+        "rescue_roles_with_document_context",
+    )
+    for py_file in _iter_src_py_files():
+        rel = py_file.relative_to(SRC_PKG).as_posix()
+        text = py_file.read_text(encoding="utf-8")
+        if rel.startswith("materialization/") and "![[" in text:
+            violations.append(f"{rel}: Obsidian wikilink '![[' forbidden in materialization/")
+        for tok in banned_tokens:
+            if tok in text:
+                violations.append(f"{rel}: forbidden legacy token {tok!r}")
+    assert not violations, "\n".join(violations)
+
+
 def test_arbiter_model_bundle_checksums() -> None:
     models_dir = SRC_PKG / "arbiter" / "models"
     manifest_path = models_dir / "manifest.json"

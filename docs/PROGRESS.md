@@ -15,3 +15,15 @@
 - Implemented `src/paperforge_ocr/ir/geometry.py` (`CoordinateSpace`, `CoordinateSpaceError`, immutable `BBox` with explicit space enforcement, normalize/denormalize, IoU/intersection/union, flip_y, and rotation helpers).
 - Implemented `src/paperforge_ocr/ir/layers.py` (`@dataclass(frozen=True, slots=True)` across L1 Observation, L2 Evidence, L3 Candidate, L4 Decision, and L5 Projection with zero mutable dict/list passthrough).
 - Implemented `src/paperforge_ocr/ir/schema.py` (`to_dict`, `from_dict`, `export_ir_schemas()` Draft 2020-12 schemas for 27 IR models).
+
+## 2026-12-04 — Phase 2: ML-First Semantics & Fast Layout Engine (Verified & Complete)
+- Implemented `src/paperforge_ocr/layout/` (`ordering.py` built on `xy_cut_plus_order` at `0.041–0.213 ms/pg` + container-atomic heading-first grouping, `split_merged_heading_blocks`, `merge_box_content`; `diagnostics.py` read-only layout conflict checks; legacy `worker/layout/*` dropped).
+- Implemented `src/paperforge_ocr/semantics/` (`seed_roles.py`, non-destructive `gates.py`, `decisions.py`, `normalize.py` with zero `ocr_bio`/`ocr_families`/`ocr_profiles`/`ocr_tail_settlement`/`ocr_document`).
+- Implemented `src/paperforge_ocr/arbiter/hybrid.py` (routed 100% through `PdfBackend`/`PdfiumBackend`, clean `DocumentBlueprint` on seed blocks, ML-First `uncaged=True` `seam1_role` arbitration with Pass 1A deterministic guardrails, and all 5 ONNX+NumPy batch scorers).
+- Verified AB eval (`benchmarks/ab_phase2_eval.py`): `6FGDBFQN` improved `51/64 -> 59/64`; `ml_norm = 1.716–5.644 ms/pg`.
+
+## 2026-12-04 — Phase 3: Figure/Table Association, Ownership & Materialization (Verified & Complete)
+- Implemented `src/paperforge_ocr/association/` (`_helpers.py`, `pairing/`, `figures/`, `tables/`, `stage.py`, `writeback.py`) dropping 100% of `build_figure_inventory_legacy`, `build_table_inventory_legacy`, biomedical `axis_words`, `"37-like"` hacks, and `ocr_bio` calls.
+- Fixed production Bug #1 (`CrossPageCompletenessPass` + `_finalize_figure_identities` now run before `FinalAccountingPass`) and Bug #2 (`LegendBundlePass`, `GroupSequentialPass`, and `ClassicSequentialPass` enforce `ledger.can_claim_group(...)`), plus adjacent-page `asset_page` handling in `write_back_table_roles`.
+- Implemented `src/paperforge_ocr/materialization/` (`objects.py`, `table_format.py`, `math_text.py`) using `PdfBackend` (`PdfiumBackend` default), deterministic `inner_text` crop bbox expansion, and `.staging/` + `.materialization-journal.json` crash recovery with zero Obsidian `![[...]]` or `../../` paths.
+- Verified by `@verifier`: **74/74 pytest passed in 27.22s**, `ruff check src tests benchmarks` clean (0 errors). Ready for Phase 4 (`runtime-export`).
