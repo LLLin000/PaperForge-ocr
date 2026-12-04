@@ -13,6 +13,8 @@ from paperforge_ocr.arbiter import (
     NoOpArbiter,
     OCRArbiter,
     create_ocr_arbiter,
+    extract_asset_geom_features,
+    extract_seam1_block_features,
 )
 from paperforge_ocr.ir import PageVectorLayout
 
@@ -101,6 +103,12 @@ def test_arbiter_factory_noop_and_pdfium_vision_batch_scorers(
         ]
         bp = arbiter.prepare_document(p1_blocks)
         assert bp.total_pages == 1
+        x_seam1, _, _ = extract_seam1_block_features(p1_blocks, bp)
+        assert x_seam1.shape == (len(p1_blocks), 51)
+        x_empty, _, _ = extract_seam1_block_features(p1_blocks, bp, indices=[])
+        assert x_empty.shape == (0, 51)
+        x_asset = extract_asset_geom_features(p1_blocks[0], p1_blocks, total_pages=1)
+        assert x_asset.shape == (14,)
         vlayout = arbiter.get_page_vector_layout(1)
         assert isinstance(vlayout, PageVectorLayout)
 

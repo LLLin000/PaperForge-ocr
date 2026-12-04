@@ -86,12 +86,6 @@ _RE_BIB = re.compile(
     r"(?:\bet\s+al\.|\bdoi\s*:|\b(?:19|20)\d{2}\s*[;:,]\s*\d+|\[\d+\]\s+[A-Z]|\d{4};\s*\d+\(\d+\))",
     re.I,
 )
-# Strictly frozen 5-line feature bit (#41 / #11) for 2026.12.01-v1 weight compatibility until Phase 5 retrain.
-_RE_BIO = re.compile(
-    r"\b(?:received\s+(?:his|her|the)\s+(?:b\.?s\.?|m\.?s\.?|ph\.?d)|"
-    r"obtained\s+(?:his|her)\s+ph\.?d|professor\s+of|research\s+interests?\s+include)\b",
-    re.I,
-)
 _RE_CJK = re.compile(r"[\u4e00-\u9fff]")
 _RE_PANEL_LETTER = re.compile(r"^\s*\(?[a-zA-Z]\)?\.?\s*$")
 _RE_AXIS_UNIT = re.compile(
@@ -496,13 +490,13 @@ def extract_seam1_block_features(
     blueprint: BlueprintAnalysis | None = None,
     indices: list[int] | None = None,
 ) -> tuple[Any, list[str], list[dict[str, Any]]]:
-    """Extract 52-dim block features (local + PDF native style + Blueprint)."""
+    """Extract 51-dim block features (local + PDF native style + Blueprint)."""
     import numpy as np
 
     bp = blueprint if blueprint is not None else build_document_blueprint(structured_blocks)
     target_indices = list(range(len(structured_blocks))) if indices is None else list(indices)
     if not target_indices:
-        return np.zeros((0, 52), dtype=np.float32), [], []
+        return np.zeros((0, 51), dtype=np.float32), [], []
 
     max_page = max(1, bp.total_pages)
     by_page: dict[int, list[int]] = defaultdict(list)
@@ -617,7 +611,6 @@ def extract_seam1_block_features(
                 1.0 if _RE_ROMAN_HEAD.match(text) else 0.0,
                 1.0 if _RE_STD_HEAD.match(text) else 0.0,
                 float(min(4, len(_RE_BIB.findall(text)))),
-                1.0 if _RE_BIO.search(text) else 0.0,
                 1.0 if _RE_CJK.search(text) else 0.0,
                 is_colored,
                 matches_body,
@@ -636,7 +629,7 @@ def extract_asset_geom_features(
     page_blocks: list[dict[str, Any]],
     total_pages: int = 1,
 ) -> Any:
-    """Extract 15-dim geometry/context features for Asset Visual Semantic head."""
+    """Extract 14-dim geometry/context features for Asset Visual Semantic head."""
     import numpy as np
 
     fpw, fph = infer_page_dims(page_blocks or [asset])
@@ -648,7 +641,6 @@ def extract_asset_geom_features(
     mp = max(1, total_pages, pg)
 
     n_page_assets = 0
-    near_bio = 0.0
     near_fig_cap = 0.0
     min_cap_dist = 2.0
     for ob in page_blocks:
@@ -660,8 +652,6 @@ def extract_asset_geom_features(
             continue
         ox0, oy0, ox1, oy1 = norm_box(ob, fpw, fph)
         d = math.hypot(max(0.0, max(x0, ox0) - min(x1, ox1)), max(0.0, max(y0, oy0) - min(y1, oy1)))
-        if _RE_BIO.search(otxt) and d <= 0.18:
-            near_bio = 1.0
         if RE_FIG_CAP.match(otxt):
             min_cap_dist = min(min_cap_dist, d)
             if d <= 0.25:
@@ -673,7 +663,6 @@ def extract_asset_geom_features(
             pg / float(mp),
             1.0 if pg == 1 else 0.0,
             1.0 if pg >= max(2, mp - 1) else 0.0,
-            near_bio,
             near_fig_cap,
             min(2.0, min_cap_dist),
             float(n_page_assets),
@@ -1366,7 +1355,7 @@ class HybridOCRArbiter:
                 continue
 
             toc_role = bp.toc_heading_level_by_key.get(key)
-            if toc_role is not None and not _RE_NON_HEADING_GUARD.search(txt) and not _RE_BIO.search(txt):
+            if toc_role is not None and not _RE_NON_HEADING_GUARD.search(txt):
                 if RE_H3_NUM.match(txt):
                     resolved_toc_role = "sub_subsection_heading"
                 elif RE_H2_NUM.match(txt):
@@ -1444,7 +1433,6 @@ class HybridOCRArbiter:
                 and 4 <= len(txt) <= 115
                 and not txt.endswith(".")
                 and not _RE_NON_HEADING_GUARD.search(txt)
-                and not _RE_BIO.search(txt)
                 and (RE_H2_NUM.match(txt) or RE_H3_NUM.match(txt) or _RE_ROMAN_HEAD.match(txt))
                 and st["has_style"]
                 and bp.has_body_style

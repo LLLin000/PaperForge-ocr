@@ -146,7 +146,6 @@ def main() -> None:
     from sklearn.preprocessing import StandardScaler
 
     from paperforge_ocr.arbiter.hybrid import (
-        _RE_BIO,
         _numpy_mlp_predict_proba,
         _tfidf_svd_transform,
         extract_seam1_block_features,
@@ -192,19 +191,14 @@ def main() -> None:
     )
     feat_extract_s = time.perf_counter() - t_feat0
 
-    assert X_tr.shape[1] == 52 and X_ev.shape[1] == 52, f"Expected 52-dim features, got {X_tr.shape[1]}"
-    bio_check_ev = np.array([1.0 if _RE_BIO.search(t) else 0.0 for t in txt_ev], dtype=np.float32)
-    assert np.allclose(X_ev[:, RE_BIO_FEATURE_INDEX], bio_check_ev), (
-        f"Feature column {RE_BIO_FEATURE_INDEX} does not match _RE_BIO!"
-    )
-
-    bio_pos_tr = int(np.sum(X_tr[:, RE_BIO_FEATURE_INDEX] > 0.5))
-    bio_pos_ev = int(np.sum(X_ev[:, RE_BIO_FEATURE_INDEX] > 0.5))
+    assert X_tr.shape[1] == 51 and X_ev.shape[1] == 51, f"Expected 51-dim de-polluted features, got {X_tr.shape[1]}"
+    bio_pos_tr = sum(1 for t in txt_tr if e1.RE_BIO.search(t))
+    bio_pos_ev = sum(1 for t in txt_ev if e1.RE_BIO.search(t))
 
     # 1. Raw provider floor
     y_raw = np.array([e1.raw_label_to_class_baseline(rl) for rl in raw_ev], dtype=np.int64)
 
-    # 2. Shipped 2026.12.01-v1 Seam 1 Role MLP
+    # 2. Shipped Seam 1 Role MLP
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     with np.load(npz_path, allow_pickle=False) as npz_data:
         shipped_store = {k: npz_data[k] for k in npz_data.files}
@@ -218,19 +212,15 @@ def main() -> None:
         shipped_store["seam1_idf"],
         shipped_store["seam1_svd_components"],
     )
+    shipped_struct_dim = int(shipped_store["seam1_role__mean"].shape[0]) - int(shipped_store["seam1_svd_components"].shape[0])
+    X_ev_shipped = X_ev
+    if shipped_struct_dim == 52:
+        X_ev_shipped = np.insert(X_ev, RE_BIO_FEATURE_INDEX, 0.0, axis=1)
     probs_shipped_base = _numpy_mlp_predict_proba(
-        "seam1_role", shipped_store, np.hstack([X_ev, X_lex_shipped])
+        "seam1_role", shipped_store, np.hstack([X_ev_shipped, X_lex_shipped])
     )
     shipped_eval_ms = (time.perf_counter() - t_s0) * 1000.0
     pred_shipped_base = np.argmax(probs_shipped_base, axis=1)
-
-    X_ev_zero = X_ev.copy()
-    X_ev_zero[:, RE_BIO_FEATURE_INDEX] = 0.0
-    probs_shipped_zero = _numpy_mlp_predict_proba(
-        "seam1_role", shipped_store, np.hstack([X_ev_zero, X_lex_shipped])
-    )
-    pred_shipped_zero = np.argmax(probs_shipped_zero, axis=1)
-    shipped_zero_max_prob_diff = float(np.max(np.abs(probs_shipped_base - probs_shipped_zero)))
 
     # 3. Retrain TF-IDF + SVD(32) on train split (matching export_arbiter_bundle.py recipe)
     t_lex0 = time.perf_counter()
@@ -282,11 +272,6 @@ def main() -> None:
             },
         )
 
-    X_tr_zero = X_tr.copy()
-    X_tr_zero[:, RE_BIO_FEATURE_INDEX] = 0.0
-    X_tr_drop = np.delete(X_tr, RE_BIO_FEATURE_INDEX, axis=1)
-    X_ev_drop = np.delete(X_ev, RE_BIO_FEATURE_INDEX, axis=1)
-
     ev_support = Counter(int(v) for v in y_ev.tolist())
     tr_support = Counter(int(v) for v in y_tr.tolist())
 
@@ -295,7 +280,6 @@ def main() -> None:
         "experiment": "phase5c_seam1_role_depollution_eval",
         "shipped_bundle_version": str(manifest.get("bundle_version") or "unknown"),
         "shipped_npz_sha256": hashlib.sha256(npz_path.read_bytes()).hexdigest(),
-        "re_bio_feature_index": RE_BIO_FEATURE_INDEX,
         "corpus_summary": {
             "train_papers": n_tr_papers,
             "eval_papers": n_ev_papers,
@@ -304,8 +288,8 @@ def main() -> None:
             "journal_overlap": len(tr_journals & ev_journals),
             "train_blocks": int(len(y_tr)),
             "eval_blocks": int(len(y_ev)),
-            "re_bio_positive_train_blocks": bio_pos_tr,
-            "re_bio_positive_eval_blocks": bio_pos_ev,
+            "re_bio_regex_matches_train_blocks": bio_pos_tr,
+            "re_bio_regex_matches_eval_blocks": bio_pos_ev,
             "train_class_support": {cls: int(tr_support.get(i, 0)) for i, cls in enumerate(classes)},
             "eval_class_support": {cls: int(ev_support.get(i, 0)) for i, cls in enumerate(classes)},
             "feature_extraction_seconds": round(feat_extract_s, 3),
@@ -319,32 +303,19 @@ def main() -> None:
                 classes,
                 baseline_pred=pred_shipped_base,
             ),
-            "shipped_2026_12_01_v1_baseline": _score_predictions(
+            "shipped_bundle": _score_predictions(
                 y_ev,
                 pred_shipped_base,
                 classes,
                 baseline_pred=pred_shipped_base,
                 extra={
-                    "struct_dim": 52,
-                    "total_dim": 84,
+                    "struct_dim": shipped_struct_dim,
+                    "total_dim": shipped_struct_dim + int(shipped_store["seam1_svd_components"].shape[0]),
                     "eval_ms_total": round(shipped_eval_ms, 2),
                     "eval_ms_per_paper": round(shipped_eval_ms / max(1, n_ev_papers), 2),
                 },
             ),
-            "shipped_2026_12_01_v1_zeroed_re_bio": _score_predictions(
-                y_ev,
-                pred_shipped_zero,
-                classes,
-                baseline_pred=pred_shipped_base,
-                extra={
-                    "struct_dim": 52,
-                    "total_dim": 84,
-                    "max_prob_diff_vs_baseline": round(shipped_zero_max_prob_diff, 6),
-                },
-            ),
-            "retrained_baseline_52dim": _fit_and_eval("retrained_baseline", X_tr, X_ev),
-            "retrained_depolluted_zeroed_52dim": _fit_and_eval("retrained_zeroed", X_tr_zero, X_ev_zero),
-            "retrained_depolluted_dropped_51dim": _fit_and_eval("retrained_dropped", X_tr_drop, X_ev_drop),
+            "retrained_depolluted_51dim": _fit_and_eval("retrained_dropped", X_tr, X_ev),
         },
     }
 

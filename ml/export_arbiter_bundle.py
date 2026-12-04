@@ -261,8 +261,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--bundle-version",
-        default="2026.12.01-v1",
+        default="2026.12.05-v2-depolluted",
         help="Bundle version string written into `manifest.json`.",
+    )
+    parser.add_argument(
+        "--keep-onnx",
+        action="store_true",
+        help="Reuse existing `mobilenetv3_small_s16.onnx` in `--models-dir` without re-exporting.",
     )
     return parser
 
@@ -307,19 +312,23 @@ def main(argv: list[str] | None = None) -> None:
     metrics: dict[str, Any] = {}
 
     onnx_path = models_dir / "mobilenetv3_small_s16.onnx"
-    trunc = tv_models.mobilenet_v3_small(weights=tv_models.MobileNet_V3_Small_Weights.DEFAULT).features[:10].eval()
-    dummy = torch.randn(1, 3, 512, 384)
-    torch.onnx.export(
-        trunc,
-        dummy,
-        str(onnx_path),
-        opset_version=17,
-        input_names=["image"],
-        output_names=["feat"],
-        dynamo=False,
-    )
-    onnx_kb = onnx_path.stat().st_size / 1024.0
-    print(f"[1/3] Exported ONNX backbone -> {onnx_path.name} ({onnx_kb:.1f} KB)")
+    if args.keep_onnx and onnx_path.is_file():
+        onnx_kb = onnx_path.stat().st_size / 1024.0
+        print(f"[1/3] Reusing existing ONNX backbone -> {onnx_path.name} ({onnx_kb:.1f} KB)")
+    else:
+        trunc = tv_models.mobilenet_v3_small(weights=tv_models.MobileNet_V3_Small_Weights.DEFAULT).features[:10].eval()
+        dummy = torch.randn(1, 3, 512, 384)
+        torch.onnx.export(
+            trunc,
+            dummy,
+            str(onnx_path),
+            opset_version=17,
+            input_names=["image"],
+            output_names=["feat"],
+            dynamo=False,
+        )
+        onnx_kb = onnx_path.stat().st_size / 1024.0
+        print(f"[1/3] Exported ONNX backbone -> {onnx_path.name} ({onnx_kb:.1f} KB)")
 
     sess = ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
     mean_rgb = np.array([0.485, 0.456, 0.406], dtype=np.float32).reshape(1, 3, 1, 1)
@@ -369,6 +378,7 @@ def main(argv: list[str] | None = None) -> None:
     mlp_role.fit(sc_role.transform(X_role_tr), y_r_tr)
     pack_mlp_arrays("seam1_role", sc_role, mlp_role, store)
 
+    store["seam1_struct_dim"] = np.array([X_r_tr.shape[1]], dtype=np.int32)
     vocab_items = sorted(tfidf.vocabulary_.items(), key=lambda kv: kv[1])
     store["seam1_vocab_terms"] = np.array([k for k, _ in vocab_items], dtype=str)
     store["seam1_idf"] = tfidf.idf_.astype(np.float32)
@@ -380,11 +390,17 @@ def main(argv: list[str] | None = None) -> None:
     assert max_diff_r < 1e-4, f"Role MLP numpy parity drift: {max_diff_r}"
     role_f1 = float(f1_score(y_r_ev, np.argmax(p_role_np, axis=1), average="macro"))
     metrics["seam1_block_role"] = {
+        "struct_dim": int(X_r_tr.shape[1]),
+        "svd_dim": int(L_r_tr.shape[1]),
+        "total_dim": int(X_role_tr.shape[1]),
         "eval_macro_f1": round(role_f1, 4),
         "numpy_parity_max_diff": round(max_diff_r, 6),
         "classes": list(e1.CLASSES),
     }
-    print(f"[2/3] Seam 1 Block Role Arbiter -> Macro-F1={role_f1:.4f} (parity diff={max_diff_r:.2e})")
+    print(
+        f"[2/3] Seam 1 Block Role Arbiter ({X_r_tr.shape[1]}+{L_r_tr.shape[1]}={X_role_tr.shape[1]} dims) "
+        f"-> Macro-F1={role_f1:.4f} (parity diff={max_diff_r:.2e})"
+    )
 
     records = [json.loads(line) for line in labels_jsonl.read_text(encoding="utf-8").splitlines() if line.strip()]
     pdf_map = build_pdf_map(args.db_path)
@@ -566,7 +582,8 @@ def main(argv: list[str] | None = None) -> None:
         ).fit(Xg_tr, y_tr)
         pack_lgbm_arrays(f"{tname}_geom", gbdt_g, store)
         p_g = numpy_lgbm_predict_proba(f"{tname}_geom", store, Xg_ev)
-        assert float(np.max(np.abs(p_g - gbdt_g.predict_proba(Xg_ev)[:, 1]))) < 1e-4
+        diff_g = float(np.max(np.abs(p_g - gbdt_g.predict_proba(Xg_ev)[:, 1])))
+        assert diff_g < 1e-4, f"{tname}_geom numpy parity drift: {diff_g}"
 
         X_v_tr = np.hstack([Xg_tr, Xc_tr])
         X_v_ev = np.hstack([Xg_ev, Xc_ev])
@@ -584,7 +601,8 @@ def main(argv: list[str] | None = None) -> None:
         ).fit(X_v_tr, y_tr)
         pack_lgbm_arrays(f"{tname}_vis", gbdt_v, store)
         p_v = numpy_lgbm_predict_proba(f"{tname}_vis", store, X_v_ev)
-        assert float(np.max(np.abs(p_v - gbdt_v.predict_proba(X_v_ev)[:, 1]))) < 1e-4
+        diff_v = float(np.max(np.abs(p_v - gbdt_v.predict_proba(X_v_ev)[:, 1])))
+        assert diff_v < 1e-4, f"{tname}_vis numpy parity drift: {diff_v}"
 
         v3_f1 = float(f1_score(y_ev, v3_ev, zero_division=0))
         g_f1 = float(f1_score(y_ev, (p_g >= 0.5).astype(int), zero_division=0))
@@ -593,12 +611,15 @@ def main(argv: list[str] | None = None) -> None:
         lf_f1 = float(f1_score(y_ev, lf_pred, zero_division=0))
 
         t_metric: dict[str, Any] = {
+            "geom_dim": int(Xg_tr.shape[1]),
+            "vis_dim": int(X_v_tr.shape[1]),
             "v3_f1": round(v3_f1, 4),
             "geom_gbdt_f1": round(g_f1, 4),
             "vis_gbdt_f1": round(v_f1, 4),
             "vis_gbdt_prec": round(float(precision_score(y_ev, (p_v >= 0.5).astype(int), zero_division=0)), 4),
             "vis_gbdt_rec": round(float(recall_score(y_ev, (p_v >= 0.5).astype(int), zero_division=0)), 4),
             "late_fusion_04_06_f1": round(lf_f1, 4),
+            "numpy_parity_max_diff": round(max(diff_g, diff_v), 6),
         }
         if tname == "caption_match":
             mf = np.array([m["n_figs"] >= 2 for m in meta_ev])
@@ -618,13 +639,15 @@ def main(argv: list[str] | None = None) -> None:
     aXv_tr = np.hstack([aXg_tr, a_pca.transform(aXv_tr_raw).astype(np.float32)])
     aXv_ev = np.hstack([aXg_ev, a_pca.transform(aXv_ev_raw).astype(np.float32)])
 
+    store["asset_real_fig__geom_dim"] = np.array([aXg_tr.shape[1]], dtype=np.int32)
     gbdt_ag = lgb.LGBMClassifier(
         n_estimators=90, max_depth=4, num_leaves=11, learning_rate=0.05,
         min_child_samples=10, class_weight="balanced", random_state=42, verbosity=-1, n_jobs=1,
     ).fit(aXg_tr, ay_tr)
     pack_lgbm_arrays("asset_real_fig_geom", gbdt_ag, store)
     p_ag = numpy_lgbm_predict_proba("asset_real_fig_geom", store, aXg_ev)
-    assert float(np.max(np.abs(p_ag - gbdt_ag.predict_proba(aXg_ev)[:, 1]))) < 1e-4
+    diff_ag = float(np.max(np.abs(p_ag - gbdt_ag.predict_proba(aXg_ev)[:, 1])))
+    assert diff_ag < 1e-4, f"asset_real_fig_geom numpy parity drift: {diff_ag}"
 
     gbdt_av = lgb.LGBMClassifier(
         n_estimators=90, max_depth=4, num_leaves=11, learning_rate=0.05,
@@ -632,13 +655,17 @@ def main(argv: list[str] | None = None) -> None:
     ).fit(aXv_tr, ay_tr)
     pack_lgbm_arrays("asset_real_fig_vis", gbdt_av, store)
     p_av = numpy_lgbm_predict_proba("asset_real_fig_vis", store, aXv_ev)
-    assert float(np.max(np.abs(p_av - gbdt_av.predict_proba(aXv_ev)[:, 1]))) < 1e-4
+    diff_av = float(np.max(np.abs(p_av - gbdt_av.predict_proba(aXv_ev)[:, 1])))
+    assert diff_av < 1e-4, f"asset_real_fig_vis numpy parity drift: {diff_av}"
 
     metrics["asset_real_fig"] = {
+        "geom_dim": int(aXg_tr.shape[1]),
+        "vis_dim": int(aXv_tr.shape[1]),
         "geom_f1": round(float(f1_score(ay_ev, (p_ag >= 0.5).astype(int), zero_division=0)), 4),
         "vis_f1": round(float(f1_score(ay_ev, (p_av >= 0.5).astype(int), zero_division=0)), 4),
         "neg_chrome_recall_at_025": round(float(recall_score(1 - ay_ev, (p_av < 0.25).astype(int), zero_division=0)), 4),
         "neg_chrome_prec_at_025": round(float(precision_score(1 - ay_ev, (p_av < 0.25).astype(int), zero_division=0)), 4),
+        "numpy_parity_max_diff": round(max(diff_ag, diff_av), 6),
     }
 
     tbl_data: dict[str, list[Any]] = {"split": [], "Xg": [], "Xv": [], "y": []}
@@ -708,7 +735,8 @@ def main(argv: list[str] | None = None) -> None:
     ).fit(tXg_tr, ty_tr)
     pack_lgbm_arrays("asset_is_table_geom", gbdt_tg, store)
     p_tg = numpy_lgbm_predict_proba("asset_is_table_geom", store, tXg_ev)
-    assert float(np.max(np.abs(p_tg - gbdt_tg.predict_proba(tXg_ev)[:, 1]))) < 1e-4
+    diff_tg = float(np.max(np.abs(p_tg - gbdt_tg.predict_proba(tXg_ev)[:, 1])))
+    assert diff_tg < 1e-4, f"asset_is_table_geom numpy parity drift: {diff_tg}"
 
     gbdt_tv = lgb.LGBMClassifier(
         n_estimators=80, max_depth=4, num_leaves=11, learning_rate=0.05,
@@ -716,15 +744,19 @@ def main(argv: list[str] | None = None) -> None:
     ).fit(tXv_tr, ty_tr)
     pack_lgbm_arrays("asset_is_table_vis", gbdt_tv, store)
     p_tv = numpy_lgbm_predict_proba("asset_is_table_vis", store, tXv_ev)
-    assert float(np.max(np.abs(p_tv - gbdt_tv.predict_proba(tXv_ev)[:, 1]))) < 1e-4
+    diff_tv = float(np.max(np.abs(p_tv - gbdt_tv.predict_proba(tXv_ev)[:, 1])))
+    assert diff_tv < 1e-4, f"asset_is_table_vis numpy parity drift: {diff_tv}"
 
     metrics["asset_is_table"] = {
+        "geom_dim": int(tXg_tr.shape[1]),
+        "vis_dim": int(tXv_tr.shape[1]),
         "n_train": int(len(ty_tr)),
         "n_eval": int(len(ty_ev)),
         "geom_f1": round(float(f1_score(ty_ev, (p_tg >= 0.5).astype(int), zero_division=0)), 4),
         "vis_f1": round(float(f1_score(ty_ev, (p_tv >= 0.5).astype(int), zero_division=0)), 4),
         "vis_prec_at_072": round(float(precision_score(ty_ev, (p_tv >= 0.72).astype(int), zero_division=0)), 4),
         "vis_rec_at_072": round(float(recall_score(ty_ev, (p_tv >= 0.72).astype(int), zero_division=0)), 4),
+        "numpy_parity_max_diff": round(max(diff_tg, diff_tv), 6),
     }
 
     npz_path = models_dir / "ocr_arbiter_heads.npz"
@@ -746,6 +778,17 @@ def main(argv: list[str] | None = None) -> None:
             },
         },
         "total_size_kb": round(total_kb, 1),
+        "feature_dims": {
+            "seam1_role_struct": int(X_r_tr.shape[1]),
+            "seam1_role_svd": int(L_r_tr.shape[1]),
+            "seam1_role_total": int(X_role_tr.shape[1]),
+            "pair_geom": int(store["same_figure__geom_dim"][0]),
+            "pair_vis_total": int(metrics["same_figure"]["vis_dim"]),
+            "asset_real_fig_geom": int(aXg_tr.shape[1]),
+            "asset_real_fig_vis_total": int(aXv_tr.shape[1]),
+            "asset_is_table_geom": int(tXg_tr.shape[1]),
+            "asset_is_table_vis_total": int(tXv_tr.shape[1]),
+        },
         "training_corpus": {
             "role_train_papers": int(split_e1.get("train_count", 0)),
             "role_eval_unseen_journals": int(split_e1.get("eval_journals", 0)),

@@ -118,6 +118,8 @@ def test_no_obsidian_wikilinks_or_legacy_dropped_modules_in_src() -> None:
         "build_figure_inventory_legacy",
         "build_table_inventory_legacy",
         "rescue_roles_with_document_context",
+        "_RE_BIO",
+        "near_bio",
     )
     obsidian_tokens = ("![[", "[!NOTE]", "[!info]")
     for py_file in _iter_src_py_files():
@@ -142,6 +144,8 @@ def test_arbiter_model_bundle_checksums() -> None:
     manifest_path = models_dir / "manifest.json"
     assert manifest_path.is_file()
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert manifest.get("feature_dims", {}).get("seam1_role_struct") == 51
+    assert manifest.get("feature_dims", {}).get("asset_real_fig_geom") == 14
     files = manifest["files"]
     assert set(files.keys()) == {"mobilenetv3_small_s16.onnx", "ocr_arbiter_heads.npz"}
     for fname, meta in files.items():
