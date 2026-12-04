@@ -55,6 +55,7 @@ _LEAK_ROLES = frozenset(
         "structured_insert",
         "non_body_insert",
         "frontmatter_noise",
+        "figure_inner_text",
     }
 )
 
@@ -1476,7 +1477,11 @@ def tag_figure_contained_text(
             continue
 
         for block in page_blocks:
-            if block.get("_object_owner_family") == "author_bio" or block.get("_excluded_from_figure_inventory"):
+            if (
+                block.get("_object_owner_id")
+                or block.get("_object_owner_family") == "author_bio"
+                or block.get("_excluded_from_figure_inventory")
+            ):
                 continue
             role = str(block.get("role") or "")
             if role in {
@@ -1488,7 +1493,6 @@ def tag_figure_contained_text(
                 "figure_caption_candidate",
                 "table_html",
                 "table_asset",
-                "figure_inner_text",
             }:
                 continue
             bbox = block.get("bbox")
@@ -1496,15 +1500,18 @@ def tag_figure_contained_text(
                 continue
             for kind, fr, fid in figure_regions:
                 if _is_contained(bbox, fr):
-                    block["_figure_contained"] = True
-                    if role in _LEAK_ROLES:
-                        block["role"] = "figure_inner_text"
-                        if kind == "matched" and fid:
+                    if kind == "matched" and fid:
+                        block["_figure_contained"] = True
+                        if role in _LEAK_ROLES:
+                            block["role"] = "figure_inner_text"
                             block["_object_owner_id"] = fid
                             block["_object_owner_family"] = "figure"
                             block["_object_owner_role"] = "inner_text"
                             block["_object_association_reason"] = "contained"
-                    break
+                        break
+                    if role == "figure_inner_text":
+                        block["_figure_contained"] = True
+                        break
 
 
 def write_figure_inventory(dst: Path, inventory: dict[str, Any]) -> None:

@@ -158,6 +158,7 @@ def audit_bundle_consistency(
 
     seen_fig_ids: set[str] = set()
     fig_by_id: dict[str, Mapping[str, Any]] = {}
+    matched_figure_pages: set[int] = set()
     asset_owners: dict[tuple[int | None, str], set[str]] = {}
     for idx, fig in enumerate(matched_figures):
         fid = str(fig.get("figure_id") or f"figure_{idx + 1:03d}")
@@ -165,14 +166,18 @@ def audit_bundle_consistency(
             errors.append(f"duplicate_figure_id:{fid}")
         seen_fig_ids.add(fid)
         fig_by_id[fid] = fig
+        if fig.get("page") is not None:
+            matched_figure_pages.add(int(fig["page"]))
         for asset in fig.get("matched_assets") or ():
             if not isinstance(asset, Mapping):
                 continue
             bid = str(asset.get("block_id") or "")
             if bid:
                 pg = asset.get("page")
-                key = (int(pg) if pg is not None else None, bid)
-                asset_owners.setdefault(key, set()).add(fid)
+                pg_int = int(pg) if pg is not None else None
+                if pg_int is not None:
+                    matched_figure_pages.add(pg_int)
+                asset_owners.setdefault((pg_int, bid), set()).add(fid)
 
     seen_tbl_ids: set[str] = set()
     tbl_by_id: dict[str, Mapping[str, Any]] = {}
@@ -225,7 +230,18 @@ def audit_bundle_consistency(
         is_inner_text = role == "figure_inner_text" or owner_role == "inner_text"
         if is_inner_text:
             if not owner_id or not consumed:
-                errors.append(f"unowned_inner_text:p{pg}:{bid}")
+                # Seed-tagged panel labels on pages with NO matched figure cannot be attached
+                # to a matched figure; warn rather than failing the bundle unless partial ownership exists.
+                if (
+                    role == "figure_inner_text"
+                    and not owner_id
+                    and not owner_role
+                    and not consumed
+                    and pg not in matched_figure_pages
+                ):
+                    warnings.append(f"unmatched_page_panel_label:p{pg}:{bid}")
+                else:
+                    errors.append(f"unowned_inner_text:p{pg}:{bid}")
             if bkey is not None and bkey in emitted_keys:
                 errors.append(f"inner_text_leaked_to_export:p{pg}:{bid}")
             if owner_id and str(owner_id) in fig_by_id:

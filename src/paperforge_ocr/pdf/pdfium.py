@@ -177,7 +177,7 @@ class PdfiumDocumentHandle:
 
             for i in range(nchars):
                 ucode = int(pdfium_c.FPDFText_GetUnicode(tp, i))
-                if ucode <= 0:
+                if ucode <= 0 or 0xD800 <= ucode <= 0xDFFF or ucode > 0x10FFFF:
                     continue
                 ch = chr(ucode)
                 if ch in ("\r", "\n", "\x00"):

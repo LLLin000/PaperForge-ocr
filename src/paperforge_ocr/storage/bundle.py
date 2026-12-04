@@ -8,6 +8,7 @@ import json
 import os
 import shutil
 import tempfile
+import time
 import uuid
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -147,6 +148,23 @@ def compute_result_hash(
     return digest.hexdigest()
 
 
+def _replace_with_retry(src: Path, dst: Path, *, attempts: int = 10) -> None:
+    """Invoke ``os.replace`` with brief backoff for transient Windows AV/indexer locks."""
+    for idx in range(attempts):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if idx == attempts - 1:
+                raise
+            time.sleep(min(0.2, 0.01 * (1.5**idx)))
+        except OSError as exc:
+            if getattr(exc, "winerror", None) in (5, 32) and idx < attempts - 1:
+                time.sleep(min(0.2, 0.01 * (1.5**idx)))
+            else:
+                raise
+
+
 def _remove_path(path: Path) -> None:
     if path.is_dir() and not path.is_symlink():
         with contextlib.suppress(OSError):
@@ -179,7 +197,7 @@ def recover_bundle_journal(bundle_dir: Path) -> None:
                 _remove_path(target)
                 target.parent.mkdir(parents=True, exist_ok=True)
                 with contextlib.suppress(OSError):
-                    os.replace(backup, target)
+                    _replace_with_retry(backup, target)
     with contextlib.suppress(OSError):
         journal_path.unlink()
     if stage_root.name:
@@ -348,10 +366,10 @@ class DocumentBundle:
                 staged = stage_dir / name
                 backup = backup_root / name
                 if target.exists():
-                    os.replace(target, backup)
+                    _replace_with_retry(target, backup)
                     moved.append((target, backup))
                 if staged.exists():
-                    os.replace(staged, target)
+                    _replace_with_retry(staged, target)
             journal_payload["status"] = "committed"
             write_text_atomic(journal_path, dump_canonical_json(journal_payload))
         except Exception as exc:
@@ -360,7 +378,7 @@ class DocumentBundle:
                     if target.exists():
                         _remove_path(target)
                     if backup.exists():
-                        os.replace(backup, target)
+                        _replace_with_retry(backup, target)
             with contextlib.suppress(OSError):
                 journal_path.unlink()
             _remove_path(stage_dir)

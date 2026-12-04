@@ -49,6 +49,15 @@ _NON_RENDER_ROLES = frozenset(
 )
 
 _PREPROOF_RE = re.compile(r"^(?:journal\s+)?pre-?proof\b", re.I)
+_ROMAN_TBL_CAP_RE = re.compile(
+    r"^\s*(?:[Ss]upplementary\s+)?(?:[Tt]able|TABLE|[Tt][Bb][Ll]\.?|TBL\.?)\s+"
+    r"(?:[IVXLCDM]{1,6})(?=\s*[:.\-–—]|\s+[A-Z0-9]|\s*$)"
+)
+_ROMAN_TBL_BODY_VERB_RE = re.compile(
+    r"^\s*(?:[Tt]able|[Tt][Bb][Ll]\.?)\s+[IVXLCDM]{1,6}\s+"
+    r"(?:shows?|demonstrates?|illustrates?|presents?|summarizes?|depicts?|reveals?|compares?|indicates?|displays?|lists?|is\s+shown|was\s+used|can\s+be)\b",
+    re.I,
+)
 _PANEL_LABEL_RE = re.compile(r"^\(?[A-Za-z]\)?[\.:]?$")
 _FRONTIERS_FIG_RE = re.compile(r"^FIGURE\s+\d+[A-Za-z]?\s*\|\s+.+", re.I)
 _CAPTION_DELIM_RE = re.compile(r"^\s*(?:supplementary\s+|extended\s+data\s+)?(?:figure|fig\.?)\s*[sS]?\d+[a-z]?\s*[.:|—–-]", re.I)
@@ -98,7 +107,8 @@ def has_figure_prefix(text: str) -> bool:
 
 
 def has_table_prefix(text: str) -> bool:
-    return bool(RE_TBL_CAP.match(text.strip()))
+    s = text.strip()
+    return bool(RE_TBL_CAP.match(s) or _ROMAN_TBL_CAP_RE.match(s))
 
 
 def is_preproof_marker(text: str) -> bool:
@@ -291,7 +301,7 @@ def assign_seed_role(
         return RoleAssignment("figure_caption_candidate", 0.85, [f"figure caption candidate: {text[:50]}"])
 
     if has_table_prefix(text):
-        if RE_BODY_VERB_AFTER_FIG.match(text):
+        if RE_BODY_VERB_AFTER_FIG.match(text) or _ROMAN_TBL_BODY_VERB_RE.match(text):
             return RoleAssignment("body_paragraph", 0.82, [f"inline table mention: {text[:50]}"])
         return RoleAssignment("table_caption", 0.92, [f"table caption prefix: {text[:50]}"])
 

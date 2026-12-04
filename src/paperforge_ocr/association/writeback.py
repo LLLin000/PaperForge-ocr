@@ -30,7 +30,6 @@ _RE_PAGE_NUM_OR_MARKER = re.compile(
 _INNER_TEXT_SKIP_ROLES = frozenset(
     {
         "figure_asset",
-        "figure_inner_text",
         "media_asset",
         "table_html",
         "figure_caption",
@@ -147,7 +146,11 @@ def _side_adjacent_evidence(
         return 0.0, 0.0
     if str(block.get("role") or "") in PROTECTED_ROLES:
         return 0.0, 0.0
-    if str(block.get("raw_label") or "") != "text":
+    raw_label = str(block.get("raw_label") or "").lower()
+    if str(block.get("role") or "") == "figure_inner_text":
+        if raw_label not in ("text", "figure_title", "aside_text", "formula", ""):
+            return 0.0, 0.0
+    elif raw_label != "text":
         return 0.0, 0.0
     text = str(block.get("text") or "").strip()
     if not text or len(text.split()) > 80:
@@ -426,6 +429,9 @@ def apply_object_writebacks(
         for block in same_pg_blocks:
             if block.get("_object_writeback_phase") or not block.get("_figure_contained"):
                 continue
+            existing_owner = block.get("_object_owner_id")
+            if existing_owner and str(existing_owner) != figure_id:
+                continue
             bid = block.get("block_id")
             if bid is None:
                 continue
@@ -434,7 +440,11 @@ def apply_object_writebacks(
                 continue
             fx1, fy1, fx2, fy2 = region[:4]
             bx1, by1, bx2, by2 = bbox[:4]
-            if not (bx1 >= fx1 and by1 >= fy1 and bx2 <= fx2 and by2 <= fy2):
+            already_tagged = (
+                str(existing_owner or "") == figure_id
+                and block.get("_object_owner_role") == "inner_text"
+            )
+            if not already_tagged and not (bx1 >= fx1 and by1 >= fy1 and bx2 <= fx2 and by2 <= fy2):
                 continue
 
             if arb_active:
@@ -487,9 +497,12 @@ def apply_object_writebacks(
                 block, family="figure", owner_id=figure_id, owner_role="inner_text", reason="contained"
             )
             bid_str = str(bid)
-            fig.setdefault("consumed_block_ids", []).append(bid_str)
-            fig.setdefault("associated_text_block_ids", []).append(bid_str)
-            consumed_block_ids.setdefault(figure_id, []).append(bid_str)
+            if bid_str not in fig.setdefault("consumed_block_ids", []):
+                fig["consumed_block_ids"].append(bid_str)
+            if bid_str not in fig.setdefault("associated_text_block_ids", []):
+                fig["associated_text_block_ids"].append(bid_str)
+            if bid_str not in consumed_block_ids.setdefault(figure_id, []):
+                consumed_block_ids[figure_id].append(bid_str)
             claims.append(
                 {
                     "owner_family": "figure",
@@ -670,6 +683,206 @@ def apply_object_writebacks(
                 applied.append({"block_id": bid_str, "role": "figure_inner_text"})
             elif score > 0:
                 skipped.append({"block_id": str(bid), "score": score, "reason": "below_threshold"})
+
+    # --- Claim remaining unowned pre-tagged panel labels near matched figures on the same page ---
+    matched_by_page: dict[int, list[tuple[dict[str, Any], list[float]]]] = {}
+    for fig in figure_inventory.get("matched_figures", []):
+        fpg = _resolve_figure_asset_page(fig)
+        freg = fig.get("cluster_bbox") or fig.get("asset_bbox")
+        if not freg or len(freg) < 4:
+            abbs = [
+                a.get("bbox", [0, 0, 0, 0])
+                for a in (fig.get("matched_assets") or [])
+                if len(a.get("bbox") or []) >= 4
+            ]
+            if abbs:
+                freg = [
+                    min(b[0] for b in abbs),
+                    min(b[1] for b in abbs),
+                    max(b[2] for b in abbs),
+                    max(b[3] for b in abbs),
+                ]
+        if fpg and freg and len(freg) >= 4:
+            matched_by_page.setdefault(fpg, []).append((fig, [float(x) for x in freg[:4]]))
+
+    for fpg, fig_entries in matched_by_page.items():
+        same_page_blocks = page_blocks_by_page.get(fpg, [])
+        fpw, fph = infer_page_dims(same_page_blocks)
+        for block in same_page_blocks:
+            if (
+                block.get("_object_writeback_phase")
+                or block.get("_object_owner_id")
+                or str(block.get("role") or "") != "figure_inner_text"
+            ):
+                continue
+            bid = block.get("block_id")
+            bb = block.get("bbox") or []
+            if bid is None or len(bb) < 4:
+                continue
+            pw = float(block.get("page_width") or fpw)
+            ph = float(block.get("page_height") or fph)
+            x_lim = max(80.0, pw * 0.08) if pw > 10.0 else 0.08
+            y_lim = max(80.0, ph * 0.08) if ph > 10.0 else 0.08
+            bx0, by0, bx1, by1 = float(bb[0]), float(bb[1]), float(bb[2]), float(bb[3])
+
+            best_fig: dict[str, Any] | None = None
+            best_dist = float("inf")
+            for fig, freg in fig_entries:
+                fx0, fy0, fx1, fy1 = freg
+                xg = max(0.0, max(bx0 - fx1, fx0 - bx1))
+                yg = max(0.0, max(by0 - fy1, fy0 - by1))
+                if xg <= x_lim and yg <= y_lim:
+                    dist = xg + yg
+                    if dist < best_dist:
+                        best_dist = dist
+                        best_fig = fig
+            if best_fig is None:
+                continue
+            figure_id = str(best_fig.get("figure_id", ""))
+            _mark_owned(
+                block,
+                family="figure",
+                owner_id=figure_id,
+                owner_role="inner_text",
+                reason="panel_label_adjacent",
+            )
+            bid_str = str(bid)
+            if bid_str not in best_fig.setdefault("associated_text_block_ids", []):
+                best_fig["associated_text_block_ids"].append(bid_str)
+            if bid_str not in best_fig.setdefault("consumed_block_ids", []):
+                best_fig["consumed_block_ids"].append(bid_str)
+            if bid_str not in consumed_block_ids.setdefault(figure_id, []):
+                consumed_block_ids[figure_id].append(bid_str)
+            claims.append(
+                {
+                    "owner_family": "figure",
+                    "owner_id": figure_id,
+                    "owner_role": "inner_text",
+                    "association_reason": "panel_label_adjacent",
+                    "confidence": 0.85,
+                    "source_phase": "post_inventory",
+                    "source_block_ids": [bid_str],
+                }
+            )
+            applied.append({"block_id": bid_str, "role": "figure_inner_text"})
+
+    # --- Claim remaining unowned inner_text / contained blocks for unresolved figure clusters ---
+    clusters_by_page: dict[int, list[tuple[dict[str, Any], list[float]]]] = {}
+    for idx, cluster in enumerate(figure_inventory.get("unresolved_clusters", []) or ()):
+        if not isinstance(cluster, dict):
+            continue
+        cpg = resource_page(cluster) or 0
+        creg = cluster.get("crop_bbox") or cluster.get("cluster_bbox")
+        if cpg and isinstance(creg, list) and len(creg) >= 4:
+            cluster.setdefault("cluster_id", f"unresolved_cluster_{idx + 1:03d}")
+            clusters_by_page.setdefault(cpg, []).append((cluster, [float(x) for x in creg[:4]]))
+
+    for cpg, cluster_entries in clusters_by_page.items():
+        same_page_blocks = page_blocks_by_page.get(cpg, [])
+        fpw, fph = infer_page_dims(same_page_blocks)
+        for block in same_page_blocks:
+            if block.get("_object_writeback_phase") or block.get("_object_owner_id"):
+                continue
+            if str(block.get("role") or "") != "figure_inner_text" and not block.get("_figure_contained"):
+                continue
+            bid = block.get("block_id")
+            bb = block.get("bbox") or []
+            if bid is None or len(bb) < 4:
+                continue
+            pw = float(block.get("page_width") or fpw)
+            ph = float(block.get("page_height") or fph)
+            x_lim = max(80.0, pw * 0.08) if pw > 10.0 else 0.08
+            y_lim = max(80.0, ph * 0.08) if ph > 10.0 else 0.08
+            bx0, by0, bx1, by1 = float(bb[0]), float(bb[1]), float(bb[2]), float(bb[3])
+
+            best_cluster: dict[str, Any] | None = None
+            best_dist = float("inf")
+            for cluster, creg in cluster_entries:
+                cx0, cy0, cx1, cy1 = creg
+                xg = max(0.0, max(bx0 - cx1, cx0 - bx1))
+                yg = max(0.0, max(by0 - cy1, cy0 - by1))
+                if xg <= x_lim and yg <= y_lim:
+                    dist = xg + yg
+                    if dist < best_dist:
+                        best_dist = dist
+                        best_cluster = cluster
+            if best_cluster is None:
+                continue
+            cluster_id = str(best_cluster.get("cluster_id", ""))
+            block["role"] = "figure_inner_text"
+            _mark_owned(
+                block,
+                family="figure",
+                owner_id=cluster_id,
+                owner_role="inner_text",
+                reason="unresolved_cluster_inner_text",
+            )
+            bid_str = str(bid)
+            if bid_str not in best_cluster.setdefault("associated_text_block_ids", []):
+                best_cluster["associated_text_block_ids"].append(bid_str)
+            if bid_str not in best_cluster.setdefault("consumed_block_ids", []):
+                best_cluster["consumed_block_ids"].append(bid_str)
+            if bid_str not in consumed_block_ids.setdefault(cluster_id, []):
+                consumed_block_ids[cluster_id].append(bid_str)
+            base_cbox = best_cluster.get("crop_bbox") or best_cluster.get("cluster_bbox")
+            if isinstance(base_cbox, list) and len(base_cbox) >= 4:
+                expanded_cbox = [
+                    min(float(base_cbox[0]), bx0),
+                    min(float(base_cbox[1]), by0),
+                    max(float(base_cbox[2]), bx1),
+                    max(float(base_cbox[3]), by1),
+                ]
+                best_cluster["crop_bbox"] = expanded_cbox
+                best_cluster["cluster_bbox"] = expanded_cbox
+            claims.append(
+                {
+                    "owner_family": "figure",
+                    "owner_id": cluster_id,
+                    "owner_role": "inner_text",
+                    "association_reason": "unresolved_cluster_inner_text",
+                    "confidence": 0.80,
+                    "source_phase": "post_inventory",
+                    "source_block_ids": [bid_str],
+                }
+            )
+            applied.append({"block_id": bid_str, "role": "figure_inner_text"})
+
+    # --- Ensure figure crop_bbox expands to cover all claimed inner_text blocks ---
+    for fig in figure_inventory.get("matched_figures", []):
+        fid = str(fig.get("figure_id", ""))
+        fpg = _resolve_figure_asset_page(fig)
+        base_box = fig.get("crop_bbox") or fig.get("cluster_bbox") or fig.get("asset_bbox")
+        if not base_box or len(base_box) < 4:
+            abbs = [
+                a.get("bbox", [0, 0, 0, 0])
+                for a in (fig.get("matched_assets") or [])
+                if len(a.get("bbox") or []) >= 4
+            ]
+            if abbs:
+                base_box = [
+                    min(b[0] for b in abbs),
+                    min(b[1] for b in abbs),
+                    max(b[2] for b in abbs),
+                    max(b[3] for b in abbs),
+                ]
+        if not base_box or len(base_box) < 4:
+            continue
+        boxes_to_union = [[float(x) for x in base_box[:4]]]
+        for blk in page_blocks_by_page.get(fpg, []):
+            if (
+                str(blk.get("_object_owner_id") or "") == fid
+                and blk.get("_object_owner_family") == "figure"
+                and blk.get("_object_owner_role") == "inner_text"
+                and len(blk.get("bbox") or []) >= 4
+            ):
+                boxes_to_union.append([float(x) for x in blk["bbox"][:4]])
+        if len(boxes_to_union) > 1:
+            fig["crop_bbox"] = [
+                min(b[0] for b in boxes_to_union),
+                min(b[1] for b in boxes_to_union),
+                max(b[2] for b in boxes_to_union),
+                max(b[3] for b in boxes_to_union),
+            ]
 
     for fig in figure_inventory.get("matched_figures", []):
         fid = str(fig.get("figure_id", ""))

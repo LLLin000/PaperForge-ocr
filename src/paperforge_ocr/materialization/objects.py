@@ -16,6 +16,7 @@ import shutil
 import sys
 import tempfile
 import threading
+import time
 import uuid
 from collections.abc import Callable
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
@@ -1008,11 +1009,28 @@ def _recover_materialization_journal(paper_root: Path) -> None:
                 _remove_path(target)
                 target.parent.mkdir(parents=True, exist_ok=True)
                 with contextlib.suppress(OSError):
-                    backup.rename(target)
+                    _rename_with_retry(backup, target)
     with contextlib.suppress(OSError):
         journal_path.unlink()
     _remove_path(stage_root)
     _remove_path(backup_root)
+
+
+def _rename_with_retry(src: Path, dst: Path, *, attempts: int = 10, base_delay: float = 0.02) -> None:
+    """Rename ``src`` to ``dst`` with bounded backoff for transient Windows AV/indexer locks."""
+    for attempt in range(attempts):
+        try:
+            src.rename(dst)
+            return
+        except PermissionError:
+            if attempt + 1 >= attempts:
+                raise
+            time.sleep(min(0.2, base_delay * (1 << attempt)))
+        except OSError as exc:
+            if getattr(exc, "winerror", None) in (5, 32) and attempt + 1 < attempts:
+                time.sleep(min(0.2, base_delay * (1 << attempt)))
+                continue
+            raise
 
 
 def _commit_staged_objects(
@@ -1058,11 +1076,11 @@ def _commit_staged_objects(
             if target.exists() and target.is_dir() and managed_exts is not None:
                 _preserve_unmanaged(target, staged, managed_exts)
             if target.exists():
-                target.rename(backup)
+                _rename_with_retry(target, backup)
             moved.append((target, backup))
             if not staged.exists():
                 raise FileNotFoundError(f"staged artifact missing: {staged}")
-            staged.rename(target)
+            _rename_with_retry(staged, target)
         payload["status"] = "committed"
         _write_json_atomic(journal, payload)
     except Exception as exc:
@@ -1071,7 +1089,7 @@ def _commit_staged_objects(
                 if target.exists():
                     _remove_path(target)
                 if backup.exists():
-                    backup.rename(target)
+                    _rename_with_retry(backup, target)
         with contextlib.suppress(OSError):
             journal.unlink()
         _remove_path(stage_root)
