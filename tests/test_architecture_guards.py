@@ -90,6 +90,26 @@ def test_no_personal_paths_or_secrets_in_src_and_ml() -> None:
     assert not violations, "\n".join(violations)
 
 
+def _iter_non_docstring_string_literals(tree: ast.AST) -> list[str]:
+    """Return string constants excluding module/class/function docstrings."""
+    docstring_ids: set[int] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            if node.body and isinstance(node.body[0], ast.Expr):
+                val = node.body[0].value
+                if isinstance(val, ast.Constant) and isinstance(val.value, str):
+                    docstring_ids.add(id(val))
+    literals: list[str] = []
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Constant)
+            and isinstance(node.value, str)
+            and id(node) not in docstring_ids
+        ):
+            literals.append(node.value)
+    return literals
+
+
 def test_no_obsidian_wikilinks_or_legacy_dropped_modules_in_src() -> None:
     violations: list[str] = []
     banned_tokens = (
@@ -99,11 +119,18 @@ def test_no_obsidian_wikilinks_or_legacy_dropped_modules_in_src() -> None:
         "build_table_inventory_legacy",
         "rescue_roles_with_document_context",
     )
+    obsidian_tokens = ("![[", "[!NOTE]", "[!info]")
     for py_file in _iter_src_py_files():
         rel = py_file.relative_to(SRC_PKG).as_posix()
         text = py_file.read_text(encoding="utf-8")
-        if rel.startswith("materialization/") and "![[" in text:
-            violations.append(f"{rel}: Obsidian wikilink '![[' forbidden in materialization/")
+        if rel.startswith(("materialization/", "export/")):
+            tree = ast.parse(text, filename=str(py_file))
+            for lit in _iter_non_docstring_string_literals(tree):
+                for obs_tok in obsidian_tokens:
+                    if obs_tok in lit:
+                        violations.append(
+                            f"{rel}: Obsidian syntax {obs_tok!r} forbidden in materialization/export/"
+                        )
         for tok in banned_tokens:
             if tok in text:
                 violations.append(f"{rel}: forbidden legacy token {tok!r}")
