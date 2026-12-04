@@ -1,0 +1,15 @@
+# Private datasets, split manifests, teacher labels, and generated artifacts
+data/
+outputs/
+*.jsonl
+*_split.json
+*benchmark*.json
+*audit*.json
+*census*.json
+*.png
+*.jpg
+*.jpeg
+*.onnx
+*.npz
+__pycache__/
+*.pyc
