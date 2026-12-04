@@ -13,6 +13,7 @@ from typing import Any
 
 from paperforge_ocr import __version__
 from paperforge_ocr.arbiter import DEFAULT_MODELS_DIR
+from paperforge_ocr.compat import export_paperforge_v2
 from paperforge_ocr.ir import export_ir_schemas
 from paperforge_ocr.providers import list_providers, resolve_provider
 from paperforge_ocr.runtime import EngineOptions, derive_document, parse_document
@@ -206,6 +207,30 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
     return 0 if info.get("raw_exists") else 1
 
 
+def _cmd_export_v2(args: argparse.Namespace) -> int:
+    res = export_paperforge_v2(args.bundle, args.output)
+    payload = {
+        "doc_id": res.doc_id,
+        "bundle_dir": str(res.bundle_dir),
+        "target_dir": str(res.target_dir),
+        "bundle_result_hash": res.bundle_result_hash,
+        "v2_result_hash": res.v2_result_hash,
+        "figure_count": res.figure_count,
+        "table_count": res.table_count,
+        "asset_count": res.asset_count,
+        "paths": dict(res.paths),
+    }
+    if args.json:
+        _print_json(payload)
+    else:
+        print(
+            f"Exported V2 {res.doc_id} -> {res.target_dir} "
+            f"(v2_hash={res.v2_result_hash[:12]}, figures={res.figure_count}, "
+            f"tables={res.table_count}, assets={res.asset_count})"
+        )
+    return 0
+
+
 def _add_engine_flags(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--pdf", default=None, help="Optional source PDF path for spans/vectors/cropping.")
     parser.add_argument(
@@ -268,6 +293,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_schema = sub.add_parser("schema", help="Export 5-Layer IR JSON Schema.")
     p_schema.add_argument("--out", default=None, help="Optional output file path (stdout if omitted).")
     p_schema.set_defaults(func=_cmd_schema)
+
+    p_v2 = sub.add_parser("export-v2", help="Project a DocumentBundle to PaperForge V2 directory layout.")
+    p_v2.add_argument("bundle", help="Source DocumentBundle directory.")
+    p_v2.add_argument("--output", "-o", required=True, help="Target PaperForge V2 output directory.")
+    p_v2.add_argument("--json", action="store_true", help="Emit machine-readable JSON output.")
+    p_v2.set_defaults(func=_cmd_export_v2)
 
     return parser
 
