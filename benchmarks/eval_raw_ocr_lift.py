@@ -86,6 +86,18 @@ PROSE_COLUMN_ROLES = frozenset(
         "backmatter_body",
     }
 )
+SPANNING_BAND_ROLES = PROSE_COLUMN_ROLES | frozenset(
+    {
+        "figure_asset",
+        "figure_caption",
+        "table_asset",
+        "table_caption",
+        "table_html",
+        "media_asset",
+        "display_formula",
+        "formula",
+    }
+)
 RE_HEUR_FIG = re.compile(r"^\s*(?:supplementary\s+|extended\s+data\s+)?fig(?:ure|\.)?\s*[sS]?\d+", re.I)
 RE_HEUR_TBL = re.compile(r"^\s*(?:supplementary\s+)?(?:table|tbl\.?)\s*[sS]?\d+", re.I)
 
@@ -557,28 +569,37 @@ def _col_tag(b: dict[str, Any]) -> str:
 
 
 def _order_metrics_for_seq(seq: list[dict[str, Any]]) -> tuple[int, int, int, int]:
-    """Return (lr_transitions, backward_rl_jumps, same_col_transitions, y_inversions)."""
+    """Return (lr_transitions, backward_rl_jumps, same_col_transitions, y_inversions).
+
+    Spanning ``S`` blocks reset the active column state instead of being stripped
+    out, so a legitimate ``L -> R -> [Spanning Figure/Heading] -> L -> R`` band
+    transition is never miscounted as an ``R -> L`` backward jump.
+    """
     lr_trans = 0
     rl_jumps = 0
     same_col_trans = 0
     y_invs = 0
-    lr_seq: list[tuple[str, float]] = []
+    prev_col: str | None = None
+    prev_y: float | None = None
+
     for b in seq:
         c = _col_tag(b)
-        if c in ("L", "R"):
-            lr_seq.append((c, _norm_box(b)[1]))
-
-    for idx in range(len(lr_seq) - 1):
-        c1, y1 = lr_seq[idx]
-        c2, y2 = lr_seq[idx + 1]
-        if c1 != c2:
-            lr_trans += 1
-            if c1 == "R" and c2 == "L":
-                rl_jumps += 1
-        else:
-            same_col_trans += 1
-            if y2 + 0.015 < y1:
-                y_invs += 1
+        if c == "S":
+            prev_col = None
+            prev_y = None
+            continue
+        y = _norm_box(b)[1]
+        if prev_col is not None:
+            if c != prev_col:
+                lr_trans += 1
+                if prev_col == "R" and c == "L":
+                    rl_jumps += 1
+            else:
+                same_col_trans += 1
+                if prev_y is not None and y + 0.015 < prev_y:
+                    y_invs += 1
+        prev_col = c
+        prev_y = y
     return lr_trans, rl_jumps, same_col_trans, y_invs
 
 
@@ -624,18 +645,31 @@ def evaluate_b4_reading_order(
             cols = [_col_tag(b) for b in prose]
             is_multi = cols.count("L") >= 2 and cols.count("R") >= 2
 
-            raw_seq = sorted(
+            prose_ids = {str(b["block_id"]) for b in prose}
+            band_blocks = [
+                b
+                for b in pblocks
+                if str(b["block_id"]) in prose_ids
+                or (str(b.get("role") or "") in SPANNING_BAND_ROLES and _col_tag(b) == "S")
+            ]
+
+            raw_prose = sorted(
                 prose,
                 key=lambda b: (int(b["raw_order"]) if b.get("raw_order") is not None else 10**9, str(b["block_id"])),
             )
-            v2_seq = sorted(prose, key=lambda b: rank_map[(pg, str(b["block_id"]))])
-            reordered = [str(b["block_id"]) for b in raw_seq] != [str(b["block_id"]) for b in v2_seq]
+            v2_prose = sorted(prose, key=lambda b: rank_map[(pg, str(b["block_id"]))])
+            reordered = [str(b["block_id"]) for b in raw_prose] != [str(b["block_id"]) for b in v2_prose]
 
             if is_multi:
                 multi_pages += 1
                 total_multi_blocks += len(prose)
                 if reordered:
                     multi_reordered_pages += 1
+                raw_seq = sorted(
+                    band_blocks,
+                    key=lambda b: (int(b["raw_order"]) if b.get("raw_order") is not None else 10**9, str(b["block_id"])),
+                )
+                v2_seq = band_blocks
                 lt1, rj1, st1, yi1 = _order_metrics_for_seq(raw_seq)
                 lt2, rj2, st2, yi2 = _order_metrics_for_seq(v2_seq)
                 raw_lr_trans += lt1

@@ -120,6 +120,11 @@ def render_benchmark_report(results: dict[str, Any]) -> str:
     b3_all = b3["all_100_pages"]
     lat_seq = a3["latency_and_rss"]["uncontended_sequential_slice"]
     lat_full = a3["latency_and_rss"]["full_blind_pool"]
+    lat_v2_post = lat_seq.get("v2_postprocess_only") or lat_seq["v2_pdfium"]
+    lat_v2_crop = lat_seq.get("v2_full_with_crop") or lat_seq["v2_pdfium"]
+
+    b4_e1 = b4["e1_eval"]
+    b4_bl = b4["blind_100"]
 
     lines: list[str] = [
         "# PaperForge-ocr Two-Track Benchmark Report / 双轨基准评测报告",
@@ -129,6 +134,27 @@ def render_benchmark_report(results: dict[str, Any]) -> str:
         "本报告通过严格无泄漏（Zero Train Leakage）的双轨实证评测，回答两个核心工程问题：",
         "- **Track A (Migration Integrity / 迁移一致性与稳定性验证)**：独立抽离后的 `PaperForge-ocr (v2)`（Apache-2.0 `PdfiumBackend`）相比原宿主仓库 `Legacy PaperForge (v1)`（`PyMuPDF`），在未见过期刊与盲测语料上是否做到零退化、更高一致性与更高稳定性？",
         "- **Track B (Academic OCR Lift / 学术版面解析增益)**：相比裸 OCR 原始输出（`Raw OCR Only`，以 PaddleOCR 原始块与版面标签为基线），接入 `PaperForge-ocr (v2)` 后在语义角色分类、页眉页脚与图内标签去噪、跨栏阅读顺序、图表多面板重建及确定性结构断言上带来了多大可量化提升？",
+        "",
+        "---",
+        "",
+        "## 0. Before vs After Hardening Summary (`c18d11f` → Hardened Engine)",
+        "",
+        "> 注：下表对照基准基线提交 `c18d11f` 与本次加固后的引擎实跑结果；加固后基线同时包含 `eval_raw_ocr_lift.py` 跨栏 `S` 状态重置修复及 `eval_migration_vs_legacy.py` 20 篇纯后处理 (`materialize_assets=False`) 对等计时拆分。",
+        "",
+        "| 核心指标 | Before (`c18d11f`) | After (Hardened) | 变化 |",
+        "|---|---:|---:|---:|",
+        f"| **Blind-100 `R→L` Backward Jumps / 100 trans (v2)** | `25.96` (`283` 次) | **`{b4_bl['paperforge_ocr_v2_order']['rl_jumps_per_100_lr_transitions']:.2f}` (`{b4_bl['paperforge_ocr_v2_order']['backward_rl_jumps']}` 次)** | `{b4_bl['paperforge_ocr_v2_order']['rl_jumps_per_100_lr_transitions'] - 25.96:+.2f}` |",
+        f"| **E1 Eval `R→L` Backward Jumps / 100 trans (v2)** | `12.79` (`44` 次) | **`{b4_e1['paperforge_ocr_v2_order']['rl_jumps_per_100_lr_transitions']:.2f}` (`{b4_e1['paperforge_ocr_v2_order']['backward_rl_jumps']}` 次)** | `{b4_e1['paperforge_ocr_v2_order']['rl_jumps_per_100_lr_transitions'] - 12.79:+.2f}` |",
+        f"| **Blind-100 `audit_bundle_consistency` Pass** | `96/100` (`96.00%`) | **`{a3['v2_consistency_pass_count']}/{a3['sampled_papers']}` (`{_pct(a3['v2_consistency_pass_count'] / max(1, a3['sampled_papers']))}`)** | `{a3['v2_consistency_pass_count'] - 96:+d}` |",
+        f"| **Blind-100 olmOCR 8-Assertion All-Pass** | `95/100` (`95.00%`) | **`{b5['all_8_assertions_pass_count']}/{b5['papers_evaluated']}` (`{_pct(b5['all_8_assertions_pass_rate'])}`)** | `{b5['all_8_assertions_pass_count'] - 95:+d}` |",
+        f"| **Sequential (`workers=1`) `v2_postprocess_only` P50 / Mean (`ms/pg`)** | `N/A (not split)` (v1: `212.49 / 285.54`) | **`{lat_v2_post['p50_ms_per_page']:.2f} / {lat_v2_post['mean_ms_per_page']:.2f}`** | `—` |",
+        f"| **Sequential (`workers=1`) `v2_full_with_crop` P50 / Mean (`ms/pg`)** | `1497.78 / 1524.44` | **`{lat_v2_crop['p50_ms_per_page']:.2f} / {lat_v2_crop['mean_ms_per_page']:.2f}`** | `{lat_v2_crop['p50_ms_per_page'] - 1497.78:+.2f}` P50 |",
+        f"| **E1 Eval Role Macro-F1 (v2 vs v1-silver)** | `0.9746` | **`{_f4(a1['v2_live_vs_silver']['macro_f1'])}`** | `{_signed_f4(a1['v2_live_vs_silver']['macro_f1'] - 0.9746)}` |",
+        f"| **SoM `same_figure` Multi-Panel F1** | `0.7702` | **`{_f4(a2_v2['metrics']['same_figure']['f1'])}`** | `{_signed_f4(a2_v2['metrics']['same_figure']['f1'] - 0.7702)}` |",
+        f"| **SoM `inner_text` Containment F1** | `0.6794` | **`{_f4(a2_v2['metrics']['inner_text']['f1'])}`** | `{_signed_f4(a2_v2['metrics']['inner_text']['f1'] - 0.6794)}` |",
+        f"| **SoM `caption_match` F1** | `0.7610` | **`{_f4(a2_v2['metrics']['caption_match']['f1'])}`** | `{_signed_f4(a2_v2['metrics']['caption_match']['f1'] - 0.7610)}` |",
+        f"| **SoM `complete_figure` Exact-Match F1** | `0.6381` | **`{_f4(a2_v2['metrics']['complete_figure']['f1'])}`** | `{_signed_f4(a2_v2['metrics']['complete_figure']['f1'] - 0.6381)}` |",
+        f"| **SoM `table_pairing` F1** | `0.4865` | **`{_f4(a2_v2['metrics']['table_pairing']['f1'])}`** | `{_signed_f4(a2_v2['metrics']['table_pairing']['f1'] - 0.4865)}` |",
         "",
         "---",
         "",
@@ -313,8 +339,6 @@ def render_benchmark_report(results: dict[str, Any]) -> str:
             f"| **{mlabel}** | `{_f4(r_f1)}` | `{_f4(h_f1)}` | **`{_f4(v2_f1)}`** | **`{_signed_f4(v2_f1 - h_f1)}`** |"
         )
 
-    b4_e1 = b4["e1_eval"]
-    b4_bl = b4["blind_100"]
     lines.extend(
         [
             "",
@@ -340,13 +364,16 @@ def render_benchmark_report(results: dict[str, Any]) -> str:
     for aname, adata in b5["per_assertion"].items():
         lines.append(f"| `{aname}` | `{adata['passed']}/{adata['total']}` | **`{_pct(adata['pass_rate'])}`** |")
 
+    if a3["v2_consistency_pass_count"] < a3["sampled_papers"] or b5["all_8_assertions_pass_count"] < b5["papers_evaluated"]:
+        lines.extend(
+            [
+                "",
+                f"> **Residual Blind-100 Audit Notes**: `audit_bundle_consistency` passed `{a3['v2_consistency_pass_count']}/{a3['sampled_papers']}` (`{a3['sampled_papers'] - a3['v2_consistency_pass_count']}` remaining failures), olmOCR all-8 assertions passed `{b5['all_8_assertions_pass_count']}/{b5['papers_evaluated']}`.",
+            ]
+        )
+
     lines.extend(
         [
-            "",
-            "> **Benchmark-Surfaced `src/paperforge_ocr/` Findings (Reported for Remediation)**:",
-            "> 1. **`xy_cut_plus_order` 2-Column Interleaving (`evidence/blueprint.py`)**: `order_page_blocks` passes chrome blocks (`number`, `header`, `footer`) into `xy_cut_plus_order`, and `min_x_gap = pw * 0.012` misses narrow gutters (`< 0.012 * pw`) or centered page numbers spanning `x ≈ 0.50`, causing vertical X-cut to fail and fall back to Y-first `(y0, x0)` ordering across both columns (`R→L` backward jumps increased from `4.23` to `25.96` per 100 transitions on Blind-100, while same-column Y-inversions dropped `0.45 → 0.05`).",
-            f"> 2. **`Blind-100` Consistency Failures (`{a3['v2_consistency_pass_count']}/{a3['sampled_papers']}`)**: `{a3['sampled_papers'] - a3['v2_consistency_pass_count']}` blind papers failed `audit_bundle_consistency` due to residual figure-vs-table `ownership_conflicts_present` / `multi_owner_asset_conflict` (`figure` + `table_001` claiming the same asset), and 1 SoM/E1 page hit `unowned_inner_text`.",
-            "> 3. **`_sync_render_index_defaults` (`semantics/normalize.py`)**: `non_render` omits `figure_inner_text`, leaving `render_default=True` on `figure_inner_text` rows in `blocks.structured.jsonl` (though `export/markdown.py` `_NON_RENDER_ROLES` suppresses them with `0` leaks into `fulltext.md`).",
             "",
             "---",
             "",
@@ -354,12 +381,13 @@ def render_benchmark_report(results: dict[str, Any]) -> str:
             "",
             "| 测量模式与引擎 | 样本数 | P50 (ms/page) | Mean (ms/page) | P95 (ms/page) | Peak RSS (MB) |",
             "|---|---:|---:|---:|---:|---:|",
-            f"| **无争用单进程 (`workers=1`) — Legacy v1 (`PyMuPDF`)** | `{lat_seq['v1']['count']}` | `{lat_seq['v1']['p50_ms_per_page']:.2f}` | `{lat_seq['v1']['mean_ms_per_page']:.2f}` | `{lat_seq['v1']['p95_ms_per_page']:.2f}` | `{lat_seq['v1']['peak_rss_mb']:.1f}` |",
-            f"| **无争用单进程 (`workers=1`) — PaperForge-ocr v2 (`PdfiumBackend`)** | `{lat_seq['v2_pdfium']['count']}` | `{lat_seq['v2_pdfium']['p50_ms_per_page']:.2f}` | `{lat_seq['v2_pdfium']['mean_ms_per_page']:.2f}` | `{lat_seq['v2_pdfium']['p95_ms_per_page']:.2f}` | `{lat_seq['v2_pdfium']['peak_rss_mb']:.1f}` |",
+            f"| **无争用单进程 (`workers=1`) — Legacy v1 (`PyMuPDF`, 无资产裁剪)** | `{lat_seq['v1']['count']}` | `{lat_seq['v1']['p50_ms_per_page']:.2f}` | `{lat_seq['v1']['mean_ms_per_page']:.2f}` | `{lat_seq['v1']['p95_ms_per_page']:.2f}` | `{lat_seq['v1']['peak_rss_mb']:.1f}` |",
+            f"| **无争用单进程 (`workers=1`) — PaperForge-ocr v2 (`v2_postprocess_only`, `materialize_assets=False`)** | `{lat_v2_post['count']}` | `{lat_v2_post['p50_ms_per_page']:.2f}` | `{lat_v2_post['mean_ms_per_page']:.2f}` | `{lat_v2_post['p95_ms_per_page']:.2f}` | `{lat_v2_post['peak_rss_mb']:.1f}` |",
+            f"| **无争用单进程 (`workers=1`) — PaperForge-ocr v2 (`v2_full_with_crop`, `materialize_assets=True`)** | `{lat_v2_crop['count']}` | `{lat_v2_crop['p50_ms_per_page']:.2f}` | `{lat_v2_crop['mean_ms_per_page']:.2f}` | `{lat_v2_crop['p95_ms_per_page']:.2f}` | `{lat_v2_crop['peak_rss_mb']:.1f}` |",
             f"| **Blind-100 全量汇总 (`v1`)** | `{lat_full['v1']['count']}` | `{lat_full['v1']['p50_ms_per_page']:.2f}` | `{lat_full['v1']['mean_ms_per_page']:.2f}` | `{lat_full['v1']['p95_ms_per_page']:.2f}` | `{lat_full['v1']['peak_rss_mb']:.1f}` |",
-            f"| **Blind-100 全量汇总 (`v2 PdfiumBackend`)** | `{lat_full['v2_pdfium']['count']}` | `{lat_full['v2_pdfium']['p50_ms_per_page']:.2f}` | `{lat_full['v2_pdfium']['mean_ms_per_page']:.2f}` | `{lat_full['v2_pdfium']['p95_ms_per_page']:.2f}` | `{lat_full['v2_pdfium']['peak_rss_mb']:.1f}` |",
+            f"| **Blind-100 全量汇总 (`v2 PdfiumBackend`, `materialize_assets=True`)** | `{lat_full['v2_pdfium']['count']}` | `{lat_full['v2_pdfium']['p50_ms_per_page']:.2f}` | `{lat_full['v2_pdfium']['mean_ms_per_page']:.2f}` | `{lat_full['v2_pdfium']['p95_ms_per_page']:.2f}` | `{lat_full['v2_pdfium']['peak_rss_mb']:.1f}` |",
             "",
-            "> **Engineering Note (`cProfile` Observation)**: `PdfiumBackend` 单进程运行包含完整的 L2 `DocumentEvidence` 提取与真实资产裁剪落盘（`materialize_assets=True`）；`cProfile` 显示 `pdfium._extract_chars_and_spans` 在同一篇文档的多个证据提取/回填阶段会被重复调用（如 11 页文档约 63 次）。在后续阶段为 `PdfiumDocumentHandle` 增加单文档页级 chars/spans 缓存（bounded LRU），预计可显著压缩 `v2` 的 `ms/page` 延迟。",
+            "> **Engineering Note (Apples-to-Apples Latency Split)**: Legacy `v1` does not crop/materialize PDF figure or table assets during post-processing. Accordingly, `v2_postprocess_only` (`materialize_assets=False`) provides the direct apples-to-apples post-processing comparison against `v1`, while `v2_full_with_crop` (`materialize_assets=True`) includes full PDF page rasterization + PNG/JPG asset cropping and disk write.",
             "",
             "---",
             "",

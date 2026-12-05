@@ -661,7 +661,7 @@ def run_engine_batch(
         for s_idx, shard in enumerate(shards):
             if not shard:
                 continue
-            mpath = tmp_manifest_dir / f"manifest_{engine}_{s_idx}_{len(shard)}.json"
+            mpath = tmp_manifest_dir / f"manifest_{engine}_{out_dir.name}_{s_idx}_{len(shard)}.json"
             mpath.write_text(json.dumps(shard, ensure_ascii=False), encoding="utf-8")
             cmd = [sys.executable, str(script_path)]
             if engine == "v1":
@@ -1085,6 +1085,7 @@ def evaluate_blind_migration(
     timing_keys: set[str],
     v1_results: dict[str, dict[str, Any]],
     v2_results: dict[str, dict[str, Any]],
+    v2_nomat_results: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """A3: Stability, consistency, determinism, author_bio rescues, latency/RSS, and honest delta audit."""
     v1_ok = sum(1 for it in blind_items if v1_results.get(it["key"], {}).get("status") == "ok")
@@ -1128,10 +1129,12 @@ def evaluate_blind_migration(
 
     v1_timing_ms: list[float] = []
     v2_timing_ms: list[float] = []
+    v2_nomat_timing_ms: list[float] = []
     v1_all_ms: list[float] = []
     v2_all_ms: list[float] = []
     v1_timing_peak_rss = 0.0
     v2_timing_peak_rss = 0.0
+    v2_nomat_timing_peak_rss = 0.0
     v1_all_peak_rss = 0.0
     v2_all_peak_rss = 0.0
 
@@ -1164,6 +1167,15 @@ def evaluate_blind_migration(
                         "stratum": it["stratum"],
                         "errors": r2.get("consistency_errors", [])[:5],
                     }
+                )
+
+        if v2_nomat_results is not None and key in timing_keys:
+            r2_nm = v2_nomat_results.get(key, {})
+            if r2_nm.get("status") == "ok":
+                v2_nomat_timing_ms.append(float(r2_nm["ms_per_page"]))
+                v2_nomat_timing_peak_rss = max(
+                    v2_nomat_timing_peak_rss,
+                    float(r2_nm.get("process_peak_rss_mb") or 0.0),
                 )
 
         if r1.get("status") != "ok" or r2.get("status") != "ok":
@@ -1262,6 +1274,8 @@ def evaluate_blind_migration(
         "latency_and_rss": {
             "uncontended_sequential_slice": {
                 "v1": {**_latency_stats(v1_timing_ms), "peak_rss_mb": v1_timing_peak_rss},
+                "v2_postprocess_only": {**_latency_stats(v2_nomat_timing_ms), "peak_rss_mb": v2_nomat_timing_peak_rss},
+                "v2_full_with_crop": {**_latency_stats(v2_timing_ms), "peak_rss_mb": v2_timing_peak_rss},
                 "v2_pdfium": {**_latency_stats(v2_timing_ms), "peak_rss_mb": v2_timing_peak_rss},
             },
             "full_blind_pool": {
@@ -1384,6 +1398,10 @@ def run_track_a(
     ]
 
     timing_items = [it for it in blind_items if it["key"] in timing_keys]
+    timing_items_nomat = [
+        {**it, "materialize": False, "check_determinism": False}
+        for it in timing_items
+    ]
     non_timing_blind = [it for it in blind_items if it["key"] not in timing_keys]
     bulk_items_by_key: dict[str, dict[str, Any]] = {}
     for it in e1_items + som_items + non_timing_blind:
@@ -1398,10 +1416,12 @@ def run_track_a(
         c_root = cache_dir if cache_dir is not None else tmp_dir
         v1_cache = c_root / "v1"
         v2_cache = c_root / "v2"
+        v2_nomat_cache = c_root / "v2_timing_nomat"
 
         # 1. Uncontended sequential timing/RSS slice (workers=1)
         v1_res: dict[str, dict[str, Any]] = {}
         v2_res: dict[str, dict[str, Any]] = {}
+        v2_nomat_res: dict[str, dict[str, Any]] = {}
         if timing_items:
             v1_res.update(
                 run_engine_batch(
@@ -1409,6 +1429,16 @@ def run_track_a(
                     items=timing_items,
                     out_dir=v1_cache,
                     legacy_repo_dir=legacy_repo_dir,
+                    workers=1,
+                    tmp_manifest_dir=tmp_dir,
+                )
+            )
+            v2_nomat_res.update(
+                run_engine_batch(
+                    engine="v2",
+                    items=timing_items_nomat,
+                    out_dir=v2_nomat_cache,
+                    legacy_repo_dir=None,
                     workers=1,
                     tmp_manifest_dir=tmp_dir,
                 )
@@ -1463,6 +1493,7 @@ def run_track_a(
         timing_keys=timing_keys,
         v1_results=v1_res,
         v2_results=v2_res,
+        v2_nomat_results=v2_nomat_res,
     )
     fixtures_sec = _evaluate_fixtures_secondary(fixtures_dir)
 

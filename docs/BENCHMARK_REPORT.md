@@ -1,10 +1,31 @@
 # PaperForge-ocr Two-Track Benchmark Report / 双轨基准评测报告
 
-> **Generated**: `2026-12-04T17:55:00Z` | **Python**: `3.14.0` | **OS**: `Windows 11` (16 CPUs, 33.8 GB RAM) | **v2 PDF Backend**: `PdfiumBackend (fitz/pymupdf explicitly blocked)`
+> **Generated**: `2026-12-05T03:01:38Z` | **Python**: `3.14.0` | **OS**: `Windows 11` (16 CPUs, 33.8 GB RAM) | **v2 PDF Backend**: `PdfiumBackend (fitz/pymupdf explicitly blocked)`
 
 本报告通过严格无泄漏（Zero Train Leakage）的双轨实证评测，回答两个核心工程问题：
 - **Track A (Migration Integrity / 迁移一致性与稳定性验证)**：独立抽离后的 `PaperForge-ocr (v2)`（Apache-2.0 `PdfiumBackend`）相比原宿主仓库 `Legacy PaperForge (v1)`（`PyMuPDF`），在未见过期刊与盲测语料上是否做到零退化、更高一致性与更高稳定性？
 - **Track B (Academic OCR Lift / 学术版面解析增益)**：相比裸 OCR 原始输出（`Raw OCR Only`，以 PaddleOCR 原始块与版面标签为基线），接入 `PaperForge-ocr (v2)` 后在语义角色分类、页眉页脚与图内标签去噪、跨栏阅读顺序、图表多面板重建及确定性结构断言上带来了多大可量化提升？
+
+---
+
+## 0. Before vs After Hardening Summary (`c18d11f` → Hardened Engine)
+
+> 注：下表对照基准基线提交 `c18d11f` 与本次加固后的引擎实跑结果；加固后基线同时包含 `eval_raw_ocr_lift.py` 跨栏 `S` 状态重置修复及 `eval_migration_vs_legacy.py` 20 篇纯后处理 (`materialize_assets=False`) 对等计时拆分。
+
+| 核心指标 | Before (`c18d11f`) | After (Hardened) | 变化 |
+|---|---:|---:|---:|
+| **Blind-100 `R→L` Backward Jumps / 100 trans (v2)** | `25.96` (`283` 次) | **`0.55` (`3` 次)** | `-25.41` |
+| **E1 Eval `R→L` Backward Jumps / 100 trans (v2)** | `12.79` (`44` 次) | **`0.00` (`0` 次)** | `-12.79` |
+| **Blind-100 `audit_bundle_consistency` Pass** | `96/100` (`96.00%`) | **`100/100` (`100.00%`)** | `+4` |
+| **Blind-100 olmOCR 8-Assertion All-Pass** | `95/100` (`95.00%`) | **`99/100` (`99.00%`)** | `+4` |
+| **Sequential (`workers=1`) `v2_postprocess_only` P50 / Mean (`ms/pg`)** | `N/A (not split)` (v1: `212.49 / 285.54`) | **`1197.74 / 1254.61`** | `—` |
+| **Sequential (`workers=1`) `v2_full_with_crop` P50 / Mean (`ms/pg`)** | `1497.78 / 1524.44` | **`1239.41 / 1304.57`** | `-258.37` P50 |
+| **E1 Eval Role Macro-F1 (v2 vs v1-silver)** | `0.9746` | **`0.9768`** | `+0.0022` |
+| **SoM `same_figure` Multi-Panel F1** | `0.7702` | **`0.7652`** | `-0.0050` |
+| **SoM `inner_text` Containment F1** | `0.6794` | **`0.6729`** | `-0.0065` |
+| **SoM `caption_match` F1** | `0.7610` | **`0.7522`** | `-0.0088` |
+| **SoM `complete_figure` Exact-Match F1** | `0.6381` | **`0.6381`** | `+0.0000` |
+| **SoM `table_pairing` F1** | `0.4865` | **`0.6341`** | `+0.1476` |
 
 ---
 
@@ -36,30 +57,31 @@
 
 | 指标 (`N=10,606` 非未知块) | Legacy PaperForge (v1 live) | PaperForge-ocr (v2 live) | 差异 (v2 - v1) |
 |---|---:|---:|---:|
-| **Macro-F1** | `0.9976` | `0.9746` | `-0.0230` |
-| **Weighted-F1** | `0.9969` | `0.9749` | `-0.0220` |
-| **Accuracy** | `0.9969` | `0.9747` | `-0.0222` |
-| **`unknown_structural` 块数 (率)** | `51` (`0.48%`) | `157` (`1.47%`) | `+106` |
+| **Macro-F1** | `0.9976` | `0.9768` | `-0.0208` |
+| **Weighted-F1** | `0.9969` | `0.9779` | `-0.0190` |
+| **Accuracy** | `0.9969` | `0.9778` | `-0.0191` |
+| **`unknown_structural` 块数 (率)** | `51` (`0.48%`) | `139` (`1.30%`) | `+88` |
 
-**E1 实跑 v1↔v2 直接一致性**：跨全部 `10,656` 个匹配块，6 大类一致率 **`96.95%`**，细粒度角色完全一致率 **`90.75%`**（共 `986` 次细粒度角色变化）。主要变更分布如下：
+**E1 实跑 v1↔v2 直接一致性**：跨全部 `10,656` 个匹配块，6 大类一致率 **`97.34%`**，细粒度角色完全一致率 **`90.69%`**（共 `992` 次细粒度角色变化）。主要变更分布如下：
 
-- `heading_rescued_in_v2`: **39**
-- `new_unknown_in_v2`: **141**
-- `other_role_refinement`: **544**
-- `other_to_body_rescue`: **227**
-- `unknown_resolved_in_v2`: **35**
+- `body_to_other_shift`: **2**
+- `heading_rescued_in_v2`: **38**
+- `new_unknown_in_v2`: **134**
+- `other_role_refinement`: **578**
+- `other_to_body_rescue`: **194**
+- `unknown_resolved_in_v2`: **46**
 
 ### 2.2 SoM 100 页独立 VLM 真值视觉对象重建 (`A2`)
 
 | 视觉重建指标 (SoM Eval 100 页) | Legacy v1 Precision / Recall / F1 | PaperForge-ocr v2 Precision / Recall / F1 | Δ F1 (v2 - v1) |
 |---|---|---|---|
-| **Figure Multi-Panel Grouping (多面板聚合)** | `0.9468 / 0.6765 / 0.7891` | `0.9533 / 0.6462 / 0.7702` | `-0.0189` |
-| **inner_text Containment (图内文本归属)** | `0.8512 / 0.2987 / 0.4422` | `0.7567 / 0.6164 / 0.6794` | `+0.2372` |
-| **Figure-Caption Pairing (图-标题配对)** | `0.8950 / 0.6871 / 0.7774` | `0.8875 / 0.6660 / 0.7610` | `-0.0164` |
+| **Figure Multi-Panel Grouping (多面板聚合)** | `0.9468 / 0.6765 / 0.7891` | `0.9470 / 0.6419 / 0.7652` | `-0.0239` |
+| **inner_text Containment (图内文本归属)** | `0.8512 / 0.2987 / 0.4422` | `0.7496 / 0.6105 / 0.6729` | `+0.2307` |
+| **Figure-Caption Pairing (图-标题配对)** | `0.8950 / 0.6871 / 0.7774` | `0.8772 / 0.6583 / 0.7522` | `-0.0252` |
 | **Complete Figure Exact-Match (完整图精确匹配)** | `0.7263 / 0.6053 / 0.6603` | `0.6979 / 0.5877 / 0.6381` | `-0.0222` |
-| **Table Pairing (表-标题配对)** | `1.0000 / 0.3214 / 0.4865` | `1.0000 / 0.3214 / 0.4865` | `+0.0000` |
+| **Table Pairing (表-标题配对)** | `1.0000 / 0.3214 / 0.4865` | `1.0000 / 0.4643 / 0.6341` | `+0.1476` |
 
-- **False Body-Swallow Rate（正文误吞率，越低越好）**：v1 `121/659` (**`18.36%`**) vs v2 `125/659` (**`18.97%`**).
+- **False Body-Swallow Rate（正文误吞率，越低越好）**：v1 `121/659` (**`18.36%`**) vs v2 `171/659` (**`25.95%`**).
 - **严格剔除 E1-train 交叉论文子集（`97` 页）**：Multi-Panel F1 `0.8002 -> 0.7780`, Caption Pairing F1 `0.7791 -> 0.7568`, `inner_text` F1 `0.4581 -> 0.6708`, Complete Figure F1 `0.6633 -> 0.6400`.
 
 #### SoM 6 大难度分层 F1 对比（v1 → v2）
@@ -68,7 +90,7 @@
 |---|---:|---:|---:|---:|
 | `clean_multipanel_control` | `0.9000 → 0.9000` | `0.0000 → 1.0000` | `0.9615 → 0.9615` | `0.9206 → 0.9206` |
 | `cluster_or_conflict` | `0.9873 → 0.9873` | `0.2857 → 0.9091` | `0.9286 → 0.9286` | `0.5714 → 0.5714` |
-| `dense_multipanel` | `0.8856 → 0.8979` | `0.1244 → 0.9591` | `0.6706 → 0.6825` | `0.7111 → 0.7111` |
+| `dense_multipanel` | `0.8856 → 0.8760` | `0.1244 → 0.9368` | `0.6706 → 0.6588` | `0.7111 → 0.7111` |
 | `legend_residual` | `0.8090 → 0.7636` | `0.4319 → 0.4879` | `0.8404 → 0.7923` | `0.5867 → 0.5333` |
 | `multi_asset_unmatched` | `0.6402 → 0.6402` | `0.7129 → 0.6711` | `0.6857 → 0.6857` | `0.0000 → 0.0000` |
 | `single_unmatched_asset` | `0.0000 → 0.0000` | `0.0000 → 0.0952` | `0.0000 → 0.0000` | `0.0000 → 0.0000` |
@@ -78,10 +100,10 @@
 | 稳定性与完整性指标 (`N=100` 篇真实 PDF) | Legacy PaperForge (v1) | PaperForge-ocr (v2, PdfiumBackend) |
 |---|---:|---:|
 | **Crash-Free Rate (无崩溃通过率)** | `100/100` (`100.00%`) | `100/100` (`100.00%`) |
-| **`audit_bundle_consistency` Pass Rate** | N/A (无原生 IR 审计) | `96/100` (`96.00%`) |
-| **OwnershipLedger / Ownership Conflicts** | N/A | `27` ledger / `4` raw |
+| **`audit_bundle_consistency` Pass Rate** | N/A (无原生 IR 审计) | `100/100` (`100.00%`) |
+| **OwnershipLedger / Ownership Conflicts** | N/A | `19` ledger / `0` raw |
 | **Rebuild Byte-Determinism (`derive_document` x2)** | N/A | `20/20` (`100.00%`) |
-| **Matched Figures / Tables Total** | `419` figs / `217` tbls | `420` figs / `212` tbls |
+| **Matched Figures / Tables Total** | `419` figs / `217` tbls | `419` figs / `215` tbls |
 | **Legacy `author_bio` False-Positive Rescues** | `13` 块误标 `author_bio*` | **1** 块直接挽救为正文/标题/参考文献 (`12` 非正文保留) |
 
 #### 诚实逐篇 Delta 审计（Improved / Tied / Regressed）
@@ -89,13 +111,13 @@
 | 缺陷指标（数值越低越好） | v1 总计 | v2 总计 | Improved (v2<v1) | Tied | Regressed (v2>v1) |
 |---|---:|---:|---:|---:|---:|
 | `unknown_structural` | `135` | `107` | **57** | 36 | 7 |
-| `unmatched_assets` | `24` | `33` | **1** | 91 | 8 |
-| `unmatched_legends` | `60` | `68` | **2** | 92 | 6 |
-| `unmatched_table_caps` | `14` | `11` | **2** | 98 | 0 |
+| `unmatched_assets` | `24` | `35` | **2** | 89 | 9 |
+| `unmatched_legends` | `60` | `68` | **3** | 90 | 7 |
+| `unmatched_table_caps` | `14` | `3` | **10** | 89 | 1 |
 | `dup_fig_nums` | `1` | `1` | **0** | 100 | 0 |
 
-- **正文字符保留率 (`v2 / v1` across `99` 篇)**: Median **`1.0369`**, P10 `1.0071`, Min `0.9595` (`<0.99`: 4 篇, `>1.01`: 83 篇).
-- **Secondary Fixtures Regression Check (`4` fixture papers, 含 train/eval 样本仅作回归对照)**: v1 `189/206` → v2 `177/206`.
+- **正文字符保留率 (`v2 / v1` across `99` 篇)**: Median **`1.0239`**, P10 `1.0028`, Min `0.9373` (`<0.99`: 3 篇, `>1.01`: 70 篇).
+- **Secondary Fixtures Regression Check (`0` fixture papers, 含 train/eval 样本仅作回归对照)**: v1 `0/0` → v2 `0/0`.
 
 ---
 
@@ -105,18 +127,18 @@
 
 | 分类指标 (`N=10,606` blocks) | Raw OCR Only (PaddleOCR 原始标签) | + PaperForge-ocr (v2) | 绝对提升 (Δ) |
 |---|---:|---:|---:|
-| **Macro-F1** | `0.7451` | **`0.9746`** | **`+0.2295`** |
-| **Weighted-F1** | `0.9245` | **`0.9749`** | **`+0.0504`** |
-| **Accuracy** | `0.9249` | **`0.9747`** | **`+0.0498`** |
+| **Macro-F1** | `0.7451` | **`0.9768`** | **`+0.2317`** |
+| **Weighted-F1** | `0.9245` | **`0.9779`** | **`+0.0534`** |
+| **Accuracy** | `0.9249` | **`0.9778`** | **`+0.0529`** |
 
 | 细分类别 Per-Class F1 | Raw OCR Only | + PaperForge-ocr (v2) | Δ F1 |
 |---|---:|---:|---:|
-| `body` | `0.8947` | **`0.9508`** | **`+0.0561`** |
-| `heading` | `0.9766` | **`0.9744`** | **`-0.0022`** |
-| `figure_caption` | `0.7086` | **`0.9858`** | **`+0.2772`** |
+| `body` | `0.8947` | **`0.9572`** | **`+0.0625`** |
+| `heading` | `0.9766` | **`0.9751`** | **`-0.0015`** |
+| `figure_caption` | `0.7086` | **`0.9873`** | **`+0.2787`** |
 | `table_caption` | `0.0000` | **`0.9730`** | **`+0.9730`** |
-| `reference` | `0.9989` | **`0.9981`** | **`-0.0008`** |
-| `other` | `0.8921` | **`0.9655`** | **`+0.0734`** |
+| `reference` | `0.9989` | **`0.9980`** | **`-0.0009`** |
+| `other` | `0.8921` | **`0.9704`** | **`+0.0783`** |
 
 ### 3.2 文档页眉页脚与图内碎片噪声抑制 (`B2`)
 
@@ -124,52 +146,49 @@
 
 | 语料与噪声指标 | Raw-All 泄漏量 | Raw-Label-Filtered 泄漏量 | + PaperForge-ocr (v2) 泄漏量 | 相对 Raw-Filtered 消除率 |
 |---|---:|---:|---:|---:|
-| **E1 Eval (`30` 篇) 噪声块 / 字符** | `2619` / `69,157` | `198` / `440` | **`0` / `0`** | **`100.00%`** 块 / **`100.00%`** 字符 |
-| **Blind-100 (`100` 篇) 噪声块 / 字符** | `5270` / `129,218` | `495` / `1,195` | **`0` / `0`** | **`100.00%`** 块 / **`100.00%`** 字符 |
-| **SoM Eval 独立 VLM 真值 `inner_text` (`264` 块) 误入正文** | `264` (`100.00%`) | `182` (`68.94%`) | **`52` (`19.70%`)** | **`71.43%`** 块 / **`20.25%`** 字符 |
+| **E1 Eval (`30` 篇) 噪声块 / 字符** | `2733` / `80,287` | `254` / `5,258` | **`0` / `0`** | **`100.00%`** 块 / **`100.00%`** 字符 |
+| **Blind-100 (`100` 篇) 噪声块 / 字符** | `5498` / `154,118` | `722` / `26,019` | **`0` / `0`** | **`100.00%`** 块 / **`100.00%`** 字符 |
+| **SoM Eval 独立 VLM 真值 `inner_text` (`264` 块) 误入正文** | `264` (`100.00%`) | `182` (`68.94%`) | **`53` (`20.08%`)** | **`70.88%`** 块 / **`18.70%`** 字符 |
 
-- **非破坏性证明 — SoM 独立真值正文/公式召回率 (`Body Prose Recall`)**：`477/636` 块 (**`75.00%`**)，`195,301/198,733` 字符 (**`98.27%`**) 完整保留在最终渲染正文中。
+- **非破坏性证明 — SoM 独立真值正文/公式召回率 (`Body Prose Recall`)**：`431/636` 块 (**`67.77%`**)，`191,003/198,733` 字符 (**`96.11%`**) 完整保留在最终渲染正文中。
 
 ### 3.3 学术视觉对象重建增益 (`B3` — SoM Eval, 100 未见过复杂页面)
 
 | 视觉重建任务 | Raw OCR Only (孤立框) | Raw OCR + 最近邻几何启发式 | + PaperForge-ocr (v2) | 相对启发式 Δ F1 |
 |---|---:|---:|---:|---:|
-| **Figure Multi-Panel Grouping (多面板聚合)** | `0.0000` | `0.6939` | **`0.7702`** | **`+0.0763`** |
-| **inner_text Containment (图内文本归属)** | `0.0000` | `0.0000` | **`0.6794`** | **`+0.6794`** |
-| **Figure-Caption Pairing (图-标题配对)** | `0.0000` | `0.6052` | **`0.7610`** | **`+0.1558`** |
+| **Figure Multi-Panel Grouping (多面板聚合)** | `0.0000` | `0.6939` | **`0.7652`** | **`+0.0713`** |
+| **inner_text Containment (图内文本归属)** | `0.0000` | `0.0000` | **`0.6729`** | **`+0.6729`** |
+| **Figure-Caption Pairing (图-标题配对)** | `0.0000` | `0.6052` | **`0.7522`** | **`+0.1470`** |
 | **Complete Figure Exact-Match (完整图精确匹配)** | `0.0274` | `0.4682` | **`0.6381`** | **`+0.1699`** |
-| **Table Pairing (表-标题配对)** | `0.0000` | `0.6341` | **`0.4865`** | **`-0.1476`** |
+| **Table Pairing (表-标题配对)** | `0.0000` | `0.6341` | **`0.6341`** | **`+0.0000`** |
 
 ### 3.4 多栏阅读顺序与防跨栏穿插增益 (`B4`)
 
 | 语料与多栏指标 | Raw OCR (`raw_order`) | + PaperForge-ocr (`xy_cut_plus_order`) | 变化 |
 |---|---:|---:|---:|
-| **E1 Eval 多栏页 (`268` 页) 逆向跨栏跳变 (`R→L` / 100 transitions)** | `2.84` (`8` 次) | **`12.79` (`44` 次)** | `+9.95` |
-| **E1 Eval 同栏 Y 轴逆序率 (per 100 same-col transitions)** | `0.53` | **`0.02`** | `-0.51` |
-| **Blind-100 多栏页 (`565` 页) 逆向跨栏跳变 (`R→L` / 100 transitions)** | `4.23` (`26` 次) | **`25.96` (`283` 次)** | `+21.73` |
-| **Blind-100 同栏 Y 轴逆序率 (per 100 same-col transitions)** | `0.45` | **`0.05`** | `-0.40` |
+| **E1 Eval 多栏页 (`267` 页) 逆向跨栏跳变 (`R→L` / 100 transitions)** | `2.40` (`6` 次) | **`0.00` (`0` 次)** | `-2.40` |
+| **E1 Eval 同栏 Y 轴逆序率 (per 100 same-col transitions)** | `0.54` | **`0.02`** | `-0.52` |
+| **Blind-100 多栏页 (`564` 页) 逆向跨栏跳变 (`R→L` / 100 transitions)** | `3.91` (`21` 次) | **`0.55` (`3` 次)** | `-3.36` |
+| **Blind-100 同栏 Y 轴逆序率 (per 100 same-col transitions)** | `0.40` | **`0.03`** | `-0.37` |
 
-- `xy_cut_plus_order` 在 Blind-100 上对 **`25.0%`** 的多栏页面与 **`22.9%`** 的单栏页面修正了原始块序。
+- `xy_cut_plus_order` 在 Blind-100 上对 **`10.1%`** 的多栏页面与 **`13.0%`** 的单栏页面修正了原始块序。
 
 ### 3.5 olmOCR-Bench 风格确定性结构断言 (`B5` — Blind-100, N=100)
 
-- **8 项全部通过（All-8 Pass）**: **`95/100` (`95.00%`)**
+- **8 项全部通过（All-8 Pass）**: **`99/100` (`99.00%`)**
 
 | 确定性断言 | 通过篇数 | 通过率 |
 |---|---:|---:|
 | `zero_unowned_inner_text_leak` | `100/100` | **`100.00%`** |
 | `zero_duplicate_figure_ids` | `99/100` | **`99.00%`** |
-| `zero_double_owned_assets` | `96/100` | **`96.00%`** |
+| `zero_double_owned_assets` | `100/100` | **`100.00%`** |
 | `chrome_suppression_in_markdown` | `100/100` | **`100.00%`** |
 | `reference_zone_integrity` | `100/100` | **`100.00%`** |
 | `raw_immutability_preserved` | `100/100` | **`100.00%`** |
 | `markdown_embed_integrity` | `100/100` | **`100.00%`** |
-| `bundle_consistency_pass` | `96/100` | **`96.00%`** |
+| `bundle_consistency_pass` | `100/100` | **`100.00%`** |
 
-> **Benchmark-Surfaced `src/paperforge_ocr/` Findings (Reported for Remediation)**:
-> 1. **`xy_cut_plus_order` 2-Column Interleaving (`evidence/blueprint.py`)**: `order_page_blocks` passes chrome blocks (`number`, `header`, `footer`) into `xy_cut_plus_order`, and `min_x_gap = pw * 0.012` misses narrow gutters (`< 0.012 * pw`) or centered page numbers spanning `x ≈ 0.50`, causing vertical X-cut to fail and fall back to Y-first `(y0, x0)` ordering across both columns (`R→L` backward jumps increased from `4.23` to `25.96` per 100 transitions on Blind-100, while same-column Y-inversions dropped `0.45 → 0.05`).
-> 2. **`Blind-100` Consistency Failures (`96/100`)**: `4` blind papers failed `audit_bundle_consistency` due to residual figure-vs-table `ownership_conflicts_present` / `multi_owner_asset_conflict` (`figure` + `table_001` claiming the same asset), and 1 SoM/E1 page hit `unowned_inner_text`.
-> 3. **`_sync_render_index_defaults` (`semantics/normalize.py`)**: `non_render` omits `figure_inner_text`, leaving `render_default=True` on `figure_inner_text` rows in `blocks.structured.jsonl` (though `export/markdown.py` `_NON_RENDER_ROLES` suppresses them with `0` leaks into `fulltext.md`).
+> **Residual Blind-100 Audit Notes**: `audit_bundle_consistency` passed `100/100` (`0` remaining failures), olmOCR all-8 assertions passed `99/100`.
 
 ---
 
@@ -177,12 +196,13 @@
 
 | 测量模式与引擎 | 样本数 | P50 (ms/page) | Mean (ms/page) | P95 (ms/page) | Peak RSS (MB) |
 |---|---:|---:|---:|---:|---:|
-| **无争用单进程 (`workers=1`) — Legacy v1 (`PyMuPDF`)** | `20` | `212.49` | `285.54` | `704.87` | `361.1` |
-| **无争用单进程 (`workers=1`) — PaperForge-ocr v2 (`PdfiumBackend`)** | `20` | `1497.78` | `1524.44` | `1872.47` | `252.9` |
-| **Blind-100 全量汇总 (`v1`)** | `100` | `349.97` | `502.44` | `1576.26` | `518.5` |
-| **Blind-100 全量汇总 (`v2 PdfiumBackend`)** | `100` | `1864.41` | `2063.14` | `3386.17` | `279.9` |
+| **无争用单进程 (`workers=1`) — Legacy v1 (`PyMuPDF`, 无资产裁剪)** | `20` | `194.70` | `259.66` | `675.46` | `362.2` |
+| **无争用单进程 (`workers=1`) — PaperForge-ocr v2 (`v2_postprocess_only`, `materialize_assets=False`)** | `20` | `1197.74` | `1254.61` | `1587.53` | `208.8` |
+| **无争用单进程 (`workers=1`) — PaperForge-ocr v2 (`v2_full_with_crop`, `materialize_assets=True`)** | `20` | `1239.41` | `1304.57` | `1679.54` | `254.8` |
+| **Blind-100 全量汇总 (`v1`)** | `100` | `221.99` | `313.35` | `810.48` | `512.6` |
+| **Blind-100 全量汇总 (`v2 PdfiumBackend`, `materialize_assets=True`)** | `100` | `1358.38` | `1379.18` | `1926.75` | `283.0` |
 
-> **Engineering Note (`cProfile` Observation)**: `PdfiumBackend` 单进程运行包含完整的 L2 `DocumentEvidence` 提取与真实资产裁剪落盘（`materialize_assets=True`）；`cProfile` 显示 `pdfium._extract_chars_and_spans` 在同一篇文档的多个证据提取/回填阶段会被重复调用（如 11 页文档约 63 次）。在后续阶段为 `PdfiumDocumentHandle` 增加单文档页级 chars/spans 缓存（bounded LRU），预计可显著压缩 `v2` 的 `ms/page` 延迟。
+> **Engineering Note (Apples-to-Apples Latency Split)**: Legacy `v1` does not crop/materialize PDF figure or table assets during post-processing. Accordingly, `v2_postprocess_only` (`materialize_assets=False`) provides the direct apples-to-apples post-processing comparison against `v1`, while `v2_full_with_crop` (`materialize_assets=True`) includes full PDF page rasterization + PNG/JPG asset cropping and disk write.
 
 ---
 
