@@ -10,6 +10,7 @@ from paperforge_ocr.storage.bundle import (
     compute_stage_fingerprints,
     dump_canonical_json,
     dump_canonical_jsonl,
+    dump_compact_json,
     recover_bundle_journal,
     write_text_atomic,
 )
@@ -24,6 +25,7 @@ __all__ = [
     "compute_stage_fingerprints",
     "dump_canonical_json",
     "dump_canonical_jsonl",
+    "dump_compact_json",
     "recover_bundle_journal",
     "write_text_atomic",
 ]

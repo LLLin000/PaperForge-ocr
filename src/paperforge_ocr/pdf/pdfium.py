@@ -12,7 +12,7 @@ from __future__ import annotations
 import ctypes
 import hashlib
 import math
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from pathlib import Path
 from typing import Any
 
@@ -36,6 +36,9 @@ from paperforge_ocr.pdf.backend import (
 )
 
 _CROP_ROUND_EPS = 1e-6
+_DEFAULT_CHAR_DIR: tuple[float, float] = (1.0, -0.0)
+_MAX_PAGE_CACHE = 128
+_MAX_RAW_CHAR_CACHE = 4
 
 
 def _compose_ctm(
@@ -66,29 +69,38 @@ def _transform_bounds_to_top_left(
     unrot_h: float,
     rotation: int,
 ) -> tuple[float, float, float, float]:
-    corners = (
-        (l_val, b_val),
-        (r_val, b_val),
-        (r_val, t_val),
-        (l_val, t_val),
-    )
     a, b, c, d, e, f = ctm
-    txs: list[float] = []
-    tys: list[float] = []
-    for x, y in corners:
-        ux = a * x + c * y + e - crop_x0
-        uy = b * x + d * y + f - crop_y0
-        txs.append(ux)
-        tys.append(uy)
-    x0 = min(txs)
-    x1 = max(txs)
-    y0_bot = min(tys)
-    y1_bot = max(tys)
-    # Flip PDF bottom-left Y to top-left Y
-    box = BBox(x0, unrot_h - y1_bot, x1, unrot_h - y0_bot, CoordinateSpace.PDF_USER)
-    if rotation % 360 != 0:
-        box = box.rotate_cw(rotation, unrot_w, unrot_h)
-    return box.to_tuple()
+    if a == 1.0 and b == 0.0 and c == 0.0 and d == 1.0 and e == 0.0 and f == 0.0:
+        lx, rx = (l_val, r_val) if l_val <= r_val else (r_val, l_val)
+        by, ty = (b_val, t_val) if b_val <= t_val else (t_val, b_val)
+        x0 = lx - crop_x0
+        x1 = rx - crop_x0
+        y0_top = unrot_h - (ty - crop_y0)
+        y1_top = unrot_h - (by - crop_y0)
+    else:
+        ux_lb = a * l_val + c * b_val + e - crop_x0
+        uy_lb = b * l_val + d * b_val + f - crop_y0
+        ux_rb = a * r_val + c * b_val + e - crop_x0
+        uy_rb = b * r_val + d * b_val + f - crop_y0
+        ux_rt = a * r_val + c * t_val + e - crop_x0
+        uy_rt = b * r_val + d * t_val + f - crop_y0
+        ux_lt = a * l_val + c * t_val + e - crop_x0
+        uy_lt = b * l_val + d * t_val + f - crop_y0
+        x0 = min(ux_lb, ux_rb, ux_rt, ux_lt)
+        x1 = max(ux_lb, ux_rb, ux_rt, ux_lt)
+        y0_bot = min(uy_lb, uy_rb, uy_rt, uy_lt)
+        y1_bot = max(uy_lb, uy_rb, uy_rt, uy_lt)
+        y0_top = unrot_h - y1_bot
+        y1_top = unrot_h - y0_bot
+
+    rot_mod = rotation % 360
+    if rot_mod == 0:
+        return (x0, y0_top, x1, y1_top)
+    if rot_mod == 90:
+        return (unrot_h - y1_top, x0, unrot_h - y0_top, x1)
+    if rot_mod == 180:
+        return (unrot_w - x1, unrot_h - y1_top, unrot_w - x0, unrot_h - y0_top)
+    return (y0_top, unrot_w - x1, y1_top, unrot_w - x0)
 
 
 class PdfiumDocumentHandle:
@@ -101,6 +113,31 @@ class PdfiumDocumentHandle:
         self._size_cache: dict[int, tuple[float, float]] = {}
         self._rot_cache: dict[int, int] = {}
         self._crop_cache: dict[int, tuple[float, float, float, float]] = {}
+        self._raw_chars_cache: OrderedDict[
+            int,
+            tuple[
+                list[
+                    tuple[
+                        str,
+                        float,
+                        float,
+                        float,
+                        float,
+                        float,
+                        tuple[str, int, bool, bool, int],
+                        tuple[float, float],
+                    ]
+                ],
+                float,
+                float,
+            ],
+        ] = OrderedDict()
+        self._spans_cache: OrderedDict[int, tuple[PdfCharSpan, ...]] = OrderedDict()
+        self._lines_cache: OrderedDict[int, tuple[PdfLineEvidence, ...]] = OrderedDict()
+        self._words_cache: OrderedDict[int, tuple[tuple[BBox, str], ...]] = OrderedDict()
+        self._vectors_cache: OrderedDict[int, PageVectorLayout] = OrderedDict()
+        self._native_hints_cache: PdfNativeHints | None = None
+        self._native_hints_loaded = False
 
     @property
     def page_count(self) -> int:
@@ -147,13 +184,34 @@ class PdfiumDocumentHandle:
         disp_w, disp_h, _, _ = self._page_geom(page_index)
         return BBox(0.0, 0.0, disp_w, disp_h, CoordinateSpace.PDF_USER)
 
-    def _extract_chars_and_spans(
+    def _extract_raw_chars(
         self, page_index: int
-    ) -> tuple[list[tuple[str, float, float, float, float, PdfCharSpan, tuple[float, float]]], float, float]:
+    ) -> tuple[
+        list[
+            tuple[
+                str,
+                float,
+                float,
+                float,
+                float,
+                float,
+                tuple[str, int, bool, bool, int],
+                tuple[float, float],
+            ]
+        ],
+        float,
+        float,
+    ]:
+        cached_chars = self._raw_chars_cache.get(page_index)
+        if cached_chars is not None:
+            self._raw_chars_cache.move_to_end(page_index)
+            return cached_chars
+
         disp_w, disp_h, rot, crop = self._page_geom(page_index)
         crop_x0, crop_y0, crop_x1, crop_y1 = crop
         unrot_w = max(1.0, crop_x1 - crop_x0)
         unrot_h = max(1.0, crop_y1 - crop_y0)
+        rot_mod = rot % 360
 
         page = self._doc[page_index]
         tp = page.get_textpage()
@@ -171,56 +229,97 @@ class PdfiumDocumentHandle:
             ca = ctypes.c_uint()
             font_buf = ctypes.create_string_buffer(256)
 
+            byref_left = ctypes.byref(c_left)
+            byref_right = ctypes.byref(c_right)
+            byref_bottom = ctypes.byref(c_bottom)
+            byref_top = ctypes.byref(c_top)
+            byref_ia = ctypes.byref(ia)
+            byref_cr = ctypes.byref(cr)
+            byref_cg = ctypes.byref(cg)
+            byref_cb = ctypes.byref(cb_col)
+            byref_ca = ctypes.byref(ca)
+
+            get_unicode = pdfium_c.FPDFText_GetUnicode
+            get_charbox = pdfium_c.FPDFText_GetCharBox
+            get_fontsize = pdfium_c.FPDFText_GetFontSize
+            get_matrix = pdfium_c.FPDFText_GetMatrix
+            get_textobj = pdfium_c.FPDFText_GetTextObject
+            get_font = pdfium_c.FPDFTextObj_GetFont
+            get_basefont = pdfium_c.FPDFFont_GetBaseFontName
+            get_fflags = pdfium_c.FPDFFont_GetFlags
+            get_fweight = pdfium_c.FPDFFont_GetWeight
+            get_italic_angle = pdfium_c.FPDFFont_GetItalicAngle
+            get_fill_color = pdfium_c.FPDFPageObj_GetFillColor
+            addressof = ctypes.addressof
+            _hypot = math.hypot
+
             # Optimization 2: FPDFText_GetTextObject pointer cache
             obj_cache: dict[int, tuple[str, int, bool, bool, int]] = {}
-            out: list[tuple[str, float, float, float, float, PdfCharSpan, tuple[float, float]]] = []
+            out: list[
+                tuple[
+                    str,
+                    float,
+                    float,
+                    float,
+                    float,
+                    float,
+                    tuple[str, int, bool, bool, int],
+                    tuple[float, float],
+                ]
+            ] = []
 
             for i in range(nchars):
-                ucode = int(pdfium_c.FPDFText_GetUnicode(tp, i))
+                ucode = int(get_unicode(tp, i))
                 if ucode <= 0 or 0xD800 <= ucode <= 0xDFFF or ucode > 0x10FFFF:
                     continue
                 ch = chr(ucode)
-                if ch in ("\r", "\n", "\x00"):
+                if ch == "\r" or ch == "\n" or ch == "\x00":
                     continue
 
-                if not pdfium_c.FPDFText_GetCharBox(
-                    tp,
-                    i,
-                    ctypes.byref(c_left),
-                    ctypes.byref(c_right),
-                    ctypes.byref(c_bottom),
-                    ctypes.byref(c_top),
-                ):
+                if not get_charbox(tp, i, byref_left, byref_right, byref_bottom, byref_top):
                     continue
 
-                x0, y0, x1, y1 = _transform_bounds_to_top_left(
-                    c_left.value,
-                    c_bottom.value,
-                    c_right.value,
-                    c_top.value,
-                    (1.0, 0.0, 0.0, 1.0, 0.0, 0.0),
-                    crop_x0,
-                    crop_y0,
-                    unrot_w,
-                    unrot_h,
-                    rot,
-                )
+                lv = c_left.value
+                rv = c_right.value
+                bv = c_bottom.value
+                tv = c_top.value
+                lx, rx = (lv, rv) if lv <= rv else (rv, lv)
+                by, ty = (bv, tv) if bv <= tv else (tv, bv)
+                ux0 = lx - crop_x0
+                ux1 = rx - crop_x0
+                uy0_top = unrot_h - (ty - crop_y0)
+                uy1_top = unrot_h - (by - crop_y0)
+                if rot_mod == 0:
+                    x0, y0, x1, y1 = ux0, uy0_top, ux1, uy1_top
+                elif rot_mod == 90:
+                    x0, y0, x1, y1 = unrot_h - uy1_top, ux0, unrot_h - uy0_top, ux1
+                elif rot_mod == 180:
+                    x0, y0, x1, y1 = unrot_w - ux1, unrot_h - uy1_top, unrot_w - ux0, unrot_h - uy0_top
+                else:
+                    x0, y0, x1, y1 = uy0_top, unrot_w - ux1, uy1_top, unrot_w - ux0
 
                 # Optimization 1: TeX font-size matrix scaling
-                fs = float(pdfium_c.FPDFText_GetFontSize(tp, i))
-                direction = (1.0, 0.0)
-                if pdfium_c.FPDFText_GetMatrix(tp, i, mat):
-                    scale = math.hypot(mat.c, mat.d)
-                    if scale <= 0.0:
-                        scale = math.hypot(mat.a, mat.b)
-                    if scale > 0.0:
-                        fs *= scale
-                    d_len = math.hypot(mat.a, mat.b)
-                    if d_len > 1e-6:
-                        direction = (round(mat.a / d_len, 4), round(-mat.b / d_len, 4))
+                fs = float(get_fontsize(tp, i))
+                direction = _DEFAULT_CHAR_DIR
+                if get_matrix(tp, i, mat):
+                    ma = mat.a
+                    mb = mat.b
+                    mc = mat.c
+                    md = mat.d
+                    if mb == 0.0 and mc == 0.0 and ma > 0.0 and md > 0.0:
+                        fs *= md
+                    else:
+                        scale = _hypot(mc, md)
+                        if scale <= 0.0:
+                            scale = _hypot(ma, mb)
+                        if scale > 0.0:
+                            fs *= scale
+                        d_len = _hypot(ma, mb)
+                        if d_len > 1e-6:
+                            direction = (round(ma / d_len, 4), round(-mb / d_len, 4))
 
-                tobj = pdfium_c.FPDFText_GetTextObject(tp, i)
-                ptr = ctypes.cast(tobj, ctypes.c_void_p).value or 0
+                tobj = get_textobj(tp, i)
+                ptr = addressof(tobj.contents) if tobj else 0
                 cached = obj_cache.get(ptr)
                 if cached is None:
                     fname = ""
@@ -229,24 +328,18 @@ class PdfiumDocumentHandle:
                     italic_angle = 0
                     color = 0
                     if tobj:
-                        font = pdfium_c.FPDFTextObj_GetFont(tobj)
+                        font = get_font(tobj)
                         if font:
-                            blen = int(pdfium_c.FPDFFont_GetBaseFontName(font, font_buf, 256))
+                            blen = int(get_basefont(font, font_buf, 256))
                             if blen > 0:
                                 raw_name = font_buf.value.decode("utf-8", errors="replace")
                                 fname = strip_font_subset_prefix(raw_name)
-                            fflags = int(pdfium_c.FPDFFont_GetFlags(font))
-                            fweight = int(pdfium_c.FPDFFont_GetWeight(font))
+                            fflags = int(get_fflags(font))
+                            fweight = int(get_fweight(font))
                             ia.value = 0
-                            if pdfium_c.FPDFFont_GetItalicAngle(font, ctypes.byref(ia)):
+                            if get_italic_angle(font, byref_ia):
                                 italic_angle = int(ia.value)
-                        if pdfium_c.FPDFPageObj_GetFillColor(
-                            tobj,
-                            ctypes.byref(cr),
-                            ctypes.byref(cg),
-                            ctypes.byref(cb_col),
-                            ctypes.byref(ca),
-                        ):
+                        if get_fill_color(tobj, byref_cr, byref_cg, byref_cb, byref_ca):
                             color = (int(cr.value) << 16) | (int(cg.value) << 8) | int(cb_col.value)
 
                     is_italic = bool(fflags & (1 << 6)) or (italic_angle != 0)
@@ -267,46 +360,83 @@ class PdfiumDocumentHandle:
                     cached = (fname, pymupdf_flags, is_bold, is_italic, color)
                     obj_cache[ptr] = cached
 
-                fname, pymupdf_flags, is_bold, is_italic, color = cached
-                span = PdfCharSpan(
-                    text=ch,
-                    size=fs,
-                    font=fname,
-                    flags=pymupdf_flags,
-                    color=color,
-                    bbox=BBox(x0, y0, x1, y1, CoordinateSpace.PDF_USER),
-                    direction=direction,
-                    wmode=0,
-                    is_bold=is_bold,
-                    is_italic=is_italic,
-                )
-                out.append((ch, x0, y0, x1, y1, span, direction))
-            return out, disp_w, disp_h
+                out.append((ch, x0, y0, x1, y1, fs, cached, direction))
+
+            res = (out, disp_w, disp_h)
+            self._raw_chars_cache[page_index] = res
+            while len(self._raw_chars_cache) > _MAX_RAW_CHAR_CACHE:
+                self._raw_chars_cache.popitem(last=False)
+            return res
         finally:
             tp.close()
             page.close()
 
-    def extract_page_spans(self, page_index: int) -> tuple[PdfCharSpan, ...]:
-        chars, _, _ = self._extract_chars_and_spans(page_index)
+    def _extract_chars_and_spans(
+        self, page_index: int
+    ) -> tuple[list[tuple[str, float, float, float, float, PdfCharSpan, tuple[float, float]]], float, float]:
+        raw_chars, disp_w, disp_h = self._extract_raw_chars(page_index)
+        out = [
+            (
+                ch,
+                x0,
+                y0,
+                x1,
+                y1,
+                PdfCharSpan(
+                    text=ch,
+                    size=fs,
+                    font=meta[0],
+                    flags=meta[1],
+                    color=meta[4],
+                    bbox=BBox(x0, y0, x1, y1, CoordinateSpace.PDF_USER),
+                    direction=direction,
+                    wmode=0,
+                    is_bold=meta[2],
+                    is_italic=meta[3],
+                ),
+                direction,
+            )
+            for ch, x0, y0, x1, y1, fs, meta, direction in raw_chars
+        ]
+        return out, disp_w, disp_h
+
+    @staticmethod
+    def _spans_from_raw_chars(
+        chars: list[
+            tuple[
+                str,
+                float,
+                float,
+                float,
+                float,
+                float,
+                tuple[str, int, bool, bool, int],
+                tuple[float, float],
+            ]
+        ],
+    ) -> tuple[PdfCharSpan, ...]:
         if not chars:
             return ()
         # Coalesce adjacent characters with identical styling on the same line into spans
         merged: list[PdfCharSpan] = []
         cur_text: list[str] = []
-        cur_span: PdfCharSpan | None = None
+        cur_meta: tuple[str, int, bool, bool, int] | None = None
+        cur_fs = 0.0
+        cur_dir = _DEFAULT_CHAR_DIR
         cur_x0 = cur_y0 = cur_x1 = cur_y1 = 0.0
 
-        for ch, x0, y0, x1, y1, sp, _dir in chars:
+        for ch, x0, y0, x1, y1, fs, meta, direction in chars:
             if ch.isspace():
-                if cur_span is not None:
-                    is_synthetic_space = (x1 <= x0 and y1 <= y0)
-                    tol_y = max(4.0, cur_span.size * 0.6)
+                if cur_meta is not None:
+                    is_synthetic_space = x1 <= x0 and y1 <= y0
+                    tol_y = 4.0 if cur_fs * 0.6 < 4.0 else cur_fs * 0.6
                     same_line = (
                         abs(y1 - cur_y1) <= tol_y
                         or abs(y0 - cur_y0) <= tol_y
                         or (y0 <= cur_y1 + 1.0 and y1 >= cur_y0 - 1.0)
                     )
-                    close_x = (x0 - cur_x1) <= max(6.0, cur_span.size * 1.5) and x0 >= cur_x0 - 2.0
+                    max_gap = 6.0 if cur_fs * 1.5 < 6.0 else cur_fs * 1.5
+                    close_x = (x0 - cur_x1) <= max_gap and x0 >= cur_x0 - 2.0
                     if is_synthetic_space or (same_line and close_x):
                         cur_text.append(ch)
                         if x1 > cur_x1:
@@ -317,191 +447,278 @@ class PdfiumDocumentHandle:
                         merged.append(
                             PdfCharSpan(
                                 text=txt,
-                                size=cur_span.size,
-                                font=cur_span.font,
-                                flags=cur_span.flags,
-                                color=cur_span.color,
+                                size=cur_fs,
+                                font=cur_meta[0],
+                                flags=cur_meta[1],
+                                color=cur_meta[4],
                                 bbox=BBox(cur_x0, cur_y0, cur_x1, cur_y1, CoordinateSpace.PDF_USER),
-                                direction=cur_span.direction,
+                                direction=cur_dir,
                                 wmode=0,
-                                is_bold=cur_span.is_bold,
-                                is_italic=cur_span.is_italic,
+                                is_bold=cur_meta[2],
+                                is_italic=cur_meta[3],
                             )
                         )
-                    cur_span = None
+                    cur_meta = None
                     cur_text = []
                 continue
-            if cur_span is None:
+            if cur_meta is None:
                 cur_text = [ch]
-                cur_span = sp
+                cur_meta = meta
+                cur_fs = fs
+                cur_dir = direction
                 cur_x0, cur_y0, cur_x1, cur_y1 = x0, y0, x1, y1
                 continue
 
             same_style = (
-                cur_span.font == sp.font
-                and cur_span.flags == sp.flags
-                and cur_span.color == sp.color
-                and abs(cur_span.size - sp.size) <= 0.05
-            )
-            tol_y = max(3.0, cur_span.size * 0.5)
+                cur_meta is meta
+                or (cur_meta[0] == meta[0] and cur_meta[1] == meta[1] and cur_meta[4] == meta[4])
+            ) and abs(cur_fs - fs) <= 0.05
+            tol_y = 3.0 if cur_fs * 0.5 < 3.0 else cur_fs * 0.5
             same_line = (
                 abs(y1 - cur_y1) <= tol_y
                 or abs(y0 - cur_y0) <= tol_y
                 or (y0 <= cur_y1 + 1.0 and y1 >= cur_y0 - 1.0)
             )
-            close_x = (x0 - cur_x1) <= max(4.0, cur_span.size * 1.2) and x0 >= cur_x0 - 2.0
+            max_gap = 4.0 if cur_fs * 1.2 < 4.0 else cur_fs * 1.2
+            close_x = (x0 - cur_x1) <= max_gap and x0 >= cur_x0 - 2.0
             if same_style and same_line and close_x:
                 cur_text.append(ch)
-                cur_x0 = min(cur_x0, x0)
-                cur_y0 = min(cur_y0, y0)
-                cur_x1 = max(cur_x1, x1)
-                cur_y1 = max(cur_y1, y1)
+                if x0 < cur_x0:
+                    cur_x0 = x0
+                if y0 < cur_y0:
+                    cur_y0 = y0
+                if x1 > cur_x1:
+                    cur_x1 = x1
+                if y1 > cur_y1:
+                    cur_y1 = y1
             else:
                 txt = "".join(cur_text)
                 if txt.strip():
                     merged.append(
                         PdfCharSpan(
                             text=txt,
-                            size=cur_span.size,
-                            font=cur_span.font,
-                            flags=cur_span.flags,
-                            color=cur_span.color,
+                            size=cur_fs,
+                            font=cur_meta[0],
+                            flags=cur_meta[1],
+                            color=cur_meta[4],
                             bbox=BBox(cur_x0, cur_y0, cur_x1, cur_y1, CoordinateSpace.PDF_USER),
-                            direction=cur_span.direction,
+                            direction=cur_dir,
                             wmode=0,
-                            is_bold=cur_span.is_bold,
-                            is_italic=cur_span.is_italic,
+                            is_bold=cur_meta[2],
+                            is_italic=cur_meta[3],
                         )
                     )
                 cur_text = [ch]
-                cur_span = sp
+                cur_meta = meta
+                cur_fs = fs
+                cur_dir = direction
                 cur_x0, cur_y0, cur_x1, cur_y1 = x0, y0, x1, y1
 
-        if cur_span is not None:
+        if cur_meta is not None:
             txt = "".join(cur_text)
             if txt.strip():
                 merged.append(
                     PdfCharSpan(
                         text=txt,
-                        size=cur_span.size,
-                        font=cur_span.font,
-                        flags=cur_span.flags,
-                        color=cur_span.color,
+                        size=cur_fs,
+                        font=cur_meta[0],
+                        flags=cur_meta[1],
+                        color=cur_meta[4],
                         bbox=BBox(cur_x0, cur_y0, cur_x1, cur_y1, CoordinateSpace.PDF_USER),
-                        direction=cur_span.direction,
+                        direction=cur_dir,
                         wmode=0,
-                        is_bold=cur_span.is_bold,
-                        is_italic=cur_span.is_italic,
+                        is_bold=cur_meta[2],
+                        is_italic=cur_meta[3],
                     )
                 )
         return tuple(merged)
 
-    def extract_page_lines(self, page_index: int) -> tuple[PdfLineEvidence, ...]:
-        chars, disp_w, disp_h = self._extract_chars_and_spans(page_index)
+    @staticmethod
+    def _lines_from_raw_chars(
+        chars: list[
+            tuple[
+                str,
+                float,
+                float,
+                float,
+                float,
+                float,
+                tuple[str, int, bool, bool, int],
+                tuple[float, float],
+            ]
+        ],
+        page_index: int,
+        disp_w: float,
+        disp_h: float,
+    ) -> tuple[PdfLineEvidence, ...]:
         if not chars:
             return ()
         pw = max(1.0, disp_w)
         ph = max(1.0, disp_h)
+        col_thresh = max(40.0, pw * 0.08)
 
         # Group chars into horizontal lines by y-center proximity and x continuity
-        line_groups: list[list[tuple[str, float, float, float, float, PdfCharSpan, tuple[float, float]]]] = []
+        line_groups: list[list[Any]] = []
         for item in chars:
-            ch, x0, y0, x1, y1, sp, _dir = item
-            if not ch.strip() and not line_groups:
-                continue
+            ch, x0, y0, x1, y1, _fs, _meta, _dir = item
             if not line_groups:
+                if not ch.strip():
+                    continue
                 line_groups.append([item])
                 continue
             prev_group = line_groups[-1]
-            _, px0, py0, px1, py1, psp, _ = prev_group[-1]
+            _, px0, py0, px1, py1, pfs, _, _ = prev_group[-1]
             py_mid = 0.5 * (py0 + py1)
             cy_mid = 0.5 * (y0 + y1)
-            tol_y = max(3.0, psp.size * 0.5)
-            # Split columns on large horizontal jump even at same y
-            col_jump = abs(x0 - px1) > max(40.0, pw * 0.08) and x0 < px0
+            tol_y = 3.0 if pfs * 0.5 < 3.0 else pfs * 0.5
+            col_jump = abs(x0 - px1) > col_thresh and x0 < px0
             if abs(cy_mid - py_mid) <= tol_y and not col_jump:
                 prev_group.append(item)
             else:
                 line_groups.append([item])
 
         lines: list[PdfLineEvidence] = []
+        pg1 = page_index + 1
         for grp in line_groups:
-            text = "".join(t[0] for t in grp).strip()
-            if not text:
-                continue
-            gx0 = min(t[1] for t in grp)
-            gy0 = min(t[2] for t in grp)
-            gx1 = max(t[3] for t in grp)
-            gy1 = max(t[4] for t in grp)
-            if gx1 <= gx0 or gy1 <= gy0:
+            parts: list[str] = []
+            first = grp[0]
+            gx0, gy0, gx1, gy1 = first[1], first[2], first[3], first[4]
+            for t in grp:
+                parts.append(t[0])
+                tx0, ty0, tx1, ty1 = t[1], t[2], t[3], t[4]
+                if tx0 < gx0:
+                    gx0 = tx0
+                if ty0 < gy0:
+                    gy0 = ty0
+                if tx1 > gx1:
+                    gx1 = tx1
+                if ty1 > gy1:
+                    gy1 = ty1
+            text = "".join(parts).strip()
+            if not text or gx1 <= gx0 or gy1 <= gy0:
                 continue
             pdf_box = BBox(gx0, gy0, gx1, gy1, CoordinateSpace.PDF_USER)
             norm_box = pdf_box.normalize(pw, ph)
             lines.append(
                 PdfLineEvidence(
-                    page=page_index + 1,
+                    page=pg1,
                     text=text,
                     bbox=norm_box,
                     source_bbox_pdf=pdf_box,
-                    direction=grp[0][6],
+                    direction=first[7],
                     source="pdf_span_line",
                 )
             )
         return tuple(lines)
 
+    def _cache_put(self, cache: OrderedDict[int, Any], key: int, value: Any) -> None:
+        cache[key] = value
+        cache.move_to_end(key)
+        while len(cache) > _MAX_PAGE_CACHE:
+            cache.popitem(last=False)
+
+    def extract_page_spans(self, page_index: int) -> tuple[PdfCharSpan, ...]:
+        self._check_page_index(page_index)
+        cached = self._spans_cache.get(page_index)
+        if cached is not None:
+            self._spans_cache.move_to_end(page_index)
+            return cached
+        chars, disp_w, disp_h = self._extract_raw_chars(page_index)
+        spans = self._spans_from_raw_chars(chars)
+        self._cache_put(self._spans_cache, page_index, spans)
+        if page_index not in self._lines_cache:
+            lines = self._lines_from_raw_chars(chars, page_index, disp_w, disp_h)
+            self._cache_put(self._lines_cache, page_index, lines)
+        return spans
+
+    def extract_page_lines(self, page_index: int) -> tuple[PdfLineEvidence, ...]:
+        self._check_page_index(page_index)
+        cached = self._lines_cache.get(page_index)
+        if cached is not None:
+            self._lines_cache.move_to_end(page_index)
+            return cached
+        chars, disp_w, disp_h = self._extract_raw_chars(page_index)
+        lines = self._lines_from_raw_chars(chars, page_index, disp_w, disp_h)
+        self._cache_put(self._lines_cache, page_index, lines)
+        if page_index not in self._spans_cache:
+            spans = self._spans_from_raw_chars(chars)
+            self._cache_put(self._spans_cache, page_index, spans)
+        return lines
+
     def extract_page_words(
         self, page_index: int, clip: BBox | None = None
     ) -> tuple[tuple[BBox, str], ...]:
-        chars, disp_w, disp_h = self._extract_chars_and_spans(page_index)
-        if not chars:
+        self._check_page_index(page_index)
+        cached = self._words_cache.get(page_index)
+        if cached is not None:
+            self._words_cache.move_to_end(page_index)
+            all_words = cached
+            disp_w, disp_h = self.page_size(page_index)
+        else:
+            chars, disp_w, disp_h = self._extract_raw_chars(page_index)
+            if not chars:
+                all_words = ()
+            else:
+                words: list[tuple[BBox, str]] = []
+                cur_chars: list[str] = []
+                wx0 = wy0 = wx1 = wy1 = 0.0
+
+                def _flush() -> None:
+                    nonlocal cur_chars
+                    if cur_chars:
+                        txt = "".join(cur_chars).strip()
+                        if txt and wx1 > wx0 and wy1 > wy0:
+                            words.append((BBox(wx0, wy0, wx1, wy1, CoordinateSpace.PDF_USER), txt))
+                        cur_chars = []
+
+                for ch, x0, y0, x1, y1, fs, _, _ in chars:
+                    if ch.isspace():
+                        _flush()
+                        continue
+                    if not cur_chars:
+                        cur_chars = [ch]
+                        wx0, wy0, wx1, wy1 = x0, y0, x1, y1
+                        continue
+                    tol_y = 3.0 if fs * 0.5 < 3.0 else fs * 0.5
+                    same_line = abs(y0 - wy0) <= tol_y
+                    gap_x = x0 - wx1
+                    max_gap = 2.2 if fs * 0.25 < 2.2 else fs * 0.25
+                    if same_line and -2.0 <= gap_x <= max_gap:
+                        cur_chars.append(ch)
+                        if x0 < wx0:
+                            wx0 = x0
+                        if y0 < wy0:
+                            wy0 = y0
+                        if x1 > wx1:
+                            wx1 = x1
+                        if y1 > wy1:
+                            wy1 = y1
+                    else:
+                        _flush()
+                        cur_chars = [ch]
+                        wx0, wy0, wx1, wy1 = x0, y0, x1, y1
+
+                _flush()
+                all_words = tuple(words)
+            self._cache_put(self._words_cache, page_index, all_words)
+
+        if clip is None or not all_words:
+            return all_words
+
+        if clip.space == CoordinateSpace.PAGE_NORMALIZED:
+            clip_pdf = clip.denormalize(CoordinateSpace.PDF_USER, disp_w, disp_h)
+        elif clip.space == CoordinateSpace.PDF_USER:
+            clip_pdf = clip
+        else:
+            raise ValueError(f"Unsupported clip CoordinateSpace: {clip.space.value!r}")
+        cx0, cy0, cx1, cy1 = clip_pdf.x0, clip_pdf.y0, clip_pdf.x1, clip_pdf.y1
+        if cx1 <= cx0 or cy1 <= cy0:
             return ()
-
-        clip_pdf: BBox | None = None
-        if clip is not None:
-            if clip.space == CoordinateSpace.PAGE_NORMALIZED:
-                clip_pdf = clip.denormalize(CoordinateSpace.PDF_USER, disp_w, disp_h)
-            elif clip.space == CoordinateSpace.PDF_USER:
-                clip_pdf = clip
-            else:
-                raise ValueError(f"Unsupported clip CoordinateSpace: {clip.space.value!r}")
-
-        words: list[tuple[BBox, str]] = []
-        cur_chars: list[str] = []
-        wx0 = wy0 = wx1 = wy1 = 0.0
-
-        def _flush() -> None:
-            nonlocal cur_chars
-            if cur_chars:
-                txt = "".join(cur_chars).strip()
-                if txt and wx1 > wx0 and wy1 > wy0:
-                    wb = BBox(wx0, wy0, wx1, wy1, CoordinateSpace.PDF_USER)
-                    if clip_pdf is None or wb.overlaps(clip_pdf):
-                        words.append((wb, txt))
-                cur_chars = []
-
-        for ch, x0, y0, x1, y1, sp, _ in chars:
-            if ch.isspace():
-                _flush()
-                continue
-            if not cur_chars:
-                cur_chars = [ch]
-                wx0, wy0, wx1, wy1 = x0, y0, x1, y1
-                continue
-            same_line = abs(y0 - wy0) <= max(3.0, sp.size * 0.5)
-            gap_x = x0 - wx1
-            if same_line and -2.0 <= gap_x <= max(2.2, sp.size * 0.25):
-                cur_chars.append(ch)
-                wx0 = min(wx0, x0)
-                wy0 = min(wy0, y0)
-                wx1 = max(wx1, x1)
-                wy1 = max(wy1, y1)
-            else:
-                _flush()
-                cur_chars = [ch]
-                wx0, wy0, wx1, wy1 = x0, y0, x1, y1
-
-        _flush()
-        return tuple(words)
+        return tuple(
+            (wb, txt)
+            for wb, txt in all_words
+            if wb.x0 < cx1 and wb.x1 > cx0 and wb.y0 < cy1 and wb.y1 > cy0
+        )
 
     def extract_page_text_blocks(self, page_index: int) -> tuple[tuple[BBox, str], ...]:
         lines = self.extract_page_lines(page_index)
@@ -533,6 +750,10 @@ class PdfiumDocumentHandle:
 
     def extract_page_vectors(self, page_index: int) -> PageVectorLayout:
         disp_w, disp_h, rot, crop = self._page_geom(page_index)
+        cached = self._vectors_cache.get(page_index)
+        if cached is not None:
+            self._vectors_cache.move_to_end(page_index)
+            return cached
         crop_x0, crop_y0, crop_x1, crop_y1 = crop
         unrot_w = max(1.0, crop_x1 - crop_x0)
         unrot_h = max(1.0, crop_y1 - crop_y0)
@@ -552,6 +773,31 @@ class PdfiumDocumentHandle:
         ca = ctypes.c_uint()
         fmat = pdfium_c.FS_MATRIX()
 
+        byref_l = ctypes.byref(l_val)
+        byref_b = ctypes.byref(b_val)
+        byref_r = ctypes.byref(r_val)
+        byref_t = ctypes.byref(t_val)
+        byref_sw = ctypes.byref(sw)
+        byref_fm = ctypes.byref(fill_mode)
+        byref_sf = ctypes.byref(stroke_flag)
+        byref_cr = ctypes.byref(cr)
+        byref_cg = ctypes.byref(cg)
+        byref_cb = ctypes.byref(cb_col)
+        byref_ca = ctypes.byref(ca)
+
+        get_type = pdfium_c.FPDFPageObj_GetType
+        get_mat = pdfium_c.FPDFPageObj_GetMatrix
+        count_form = pdfium_c.FPDFFormObj_CountObjects
+        get_form_obj = pdfium_c.FPDFFormObj_GetObject
+        get_draw_mode = pdfium_c.FPDFPath_GetDrawMode
+        get_bounds = pdfium_c.FPDFPageObj_GetBounds
+        get_sw = pdfium_c.FPDFPageObj_GetStrokeWidth
+        get_fill_color = pdfium_c.FPDFPageObj_GetFillColor
+        get_stroke_color = pdfium_c.FPDFPageObj_GetStrokeColor
+        get_dash_cnt = pdfium_c.FPDFPageObj_GetDashCount
+        form_type = pdfium_c.FPDF_PAGEOBJ_FORM
+        path_type = pdfium_c.FPDF_PAGEOBJ_PATH
+
         def _walk_obj(
             obj: Any,
             ctm: tuple[float, float, float, float, float, float],
@@ -559,39 +805,32 @@ class PdfiumDocumentHandle:
         ) -> None:
             if not obj or depth > 8:
                 return
-            otype = int(pdfium_c.FPDFPageObj_GetType(obj))
-            if otype == pdfium_c.FPDF_PAGEOBJ_FORM:
-                if pdfium_c.FPDFPageObj_GetMatrix(obj, fmat):
+            otype = int(get_type(obj))
+            if otype == form_type:
+                if get_mat(obj, fmat):
                     nctm = _compose_ctm(
                         ctm,
                         (fmat.a, fmat.b, fmat.c, fmat.d, fmat.e, fmat.f),
                     )
                 else:
                     nctm = ctm
-                cnt = int(pdfium_c.FPDFFormObj_CountObjects(obj))
+                cnt = int(count_form(obj))
                 for j in range(cnt):
-                    sub = pdfium_c.FPDFFormObj_GetObject(obj, j)
-                    _walk_obj(sub, nctm, depth + 1)
+                    _walk_obj(get_form_obj(obj, j), nctm, depth + 1)
                 return
 
-            if otype != pdfium_c.FPDF_PAGEOBJ_PATH:
+            if otype != path_type:
                 return
 
             fill_mode.value = 0
             stroke_flag.value = 0
-            pdfium_c.FPDFPath_GetDrawMode(obj, ctypes.byref(fill_mode), ctypes.byref(stroke_flag))
+            get_draw_mode(obj, byref_fm, byref_sf)
             is_filled = fill_mode.value != 0
             is_stroked = stroke_flag.value != 0
             if not is_filled and not is_stroked:
                 return
 
-            if not pdfium_c.FPDFPageObj_GetBounds(
-                obj,
-                ctypes.byref(l_val),
-                ctypes.byref(b_val),
-                ctypes.byref(r_val),
-                ctypes.byref(t_val),
-            ):
+            if not get_bounds(obj, byref_l, byref_b, byref_r, byref_t):
                 return
 
             rect = _transform_bounds_to_top_left(
@@ -609,13 +848,11 @@ class PdfiumDocumentHandle:
 
             sw.value = 0.0
             if is_stroked:
-                pdfium_c.FPDFPageObj_GetStrokeWidth(obj, ctypes.byref(sw))
+                get_sw(obj, byref_sw)
             stroke_w = float(sw.value) if is_stroked else 0.0
 
             fill_color: int | None = None
-            if is_filled and pdfium_c.FPDFPageObj_GetFillColor(
-                obj, ctypes.byref(cr), ctypes.byref(cg), ctypes.byref(cb_col), ctypes.byref(ca)
-            ):
+            if is_filled and get_fill_color(obj, byref_cr, byref_cg, byref_cb, byref_ca):
                 if ca.value == 0:
                     is_filled = False
                 elif cr.value >= 248 and cg.value >= 248 and cb_col.value >= 248 and not is_stroked:
@@ -625,9 +862,7 @@ class PdfiumDocumentHandle:
                     fill_color = (int(cr.value) << 16) | (int(cg.value) << 8) | int(cb_col.value)
 
             stroke_color: int | None = None
-            if is_stroked and pdfium_c.FPDFPageObj_GetStrokeColor(
-                obj, ctypes.byref(cr), ctypes.byref(cg), ctypes.byref(cb_col), ctypes.byref(ca)
-            ):
+            if is_stroked and get_stroke_color(obj, byref_cr, byref_cg, byref_cb, byref_ca):
                 if ca.value == 0:
                     is_stroked = False
                 else:
@@ -636,7 +871,7 @@ class PdfiumDocumentHandle:
             if not is_filled and not is_stroked:
                 return
 
-            dash_cnt = int(pdfium_c.FPDFPageObj_GetDashCount(obj))
+            dash_cnt = int(get_dash_cnt(obj))
             raw_items.append(
                 {
                     "rect": rect,
@@ -657,14 +892,20 @@ class PdfiumDocumentHandle:
         finally:
             page.close()
 
-        return distill_page_vector_layout(page_index + 1, raw_items, disp_w, disp_h)
+        layout = distill_page_vector_layout(page_index + 1, raw_items, disp_w, disp_h)
+        self._cache_put(self._vectors_cache, page_index, layout)
+        return layout
 
     def extract_native_hints(self) -> PdfNativeHints:
         if self._closed:
             raise RuntimeError("PdfiumDocumentHandle is already closed")
+        if self._native_hints_loaded and self._native_hints_cache is not None:
+            return self._native_hints_cache
         n_pgs = len(self._doc)
         if n_pgs <= 0:
-            return PdfNativeHints()
+            self._native_hints_cache = PdfNativeHints()
+            self._native_hints_loaded = True
+            return self._native_hints_cache
 
         # 1. TOC via FPDFBookmark (pypdfium2 get_toc)
         toc: list[tuple[int, str, int]] = []
@@ -812,7 +1053,10 @@ class PdfiumDocumentHandle:
             finally:
                 page.close()
 
-        return sanitize_native_hints(toc, named_dests, img_placements, total_pages=n_pgs)
+        hints = sanitize_native_hints(toc, named_dests, img_placements, total_pages=n_pgs)
+        self._native_hints_cache = hints
+        self._native_hints_loaded = True
+        return hints
 
     def render_page_rgb(
         self,
@@ -821,7 +1065,7 @@ class PdfiumDocumentHandle:
         dpi: float = 150.0,
         target_size: tuple[int, int] | None = None,
     ) -> Image.Image:
-        disp_w, disp_h, _, _ = self._page_geom(page_index)
+        disp_w, disp_h, rot, _ = self._page_geom(page_index)
         page = self._doc[page_index]
         try:
             if target_size is not None:
@@ -833,7 +1077,9 @@ class PdfiumDocumentHandle:
                     rev_byteorder=True,
                     force_bitmap_format=pdfium_c.FPDFBitmap_BGR,
                 )
-                img = bm.to_pil().convert("RGB")
+                img = bm.to_pil()
+                if img.mode != "RGB":
+                    img = img.convert("RGB")
                 if img.size != (tw, th):
                     img = img.resize((tw, th), Image.Resampling.BILINEAR)
                 return img
@@ -850,7 +1096,8 @@ class PdfiumDocumentHandle:
             bitmap.fill_rect((255, 255, 255, 255), 0, 0, px_w, px_h)
             flags = pdfium_c.FPDF_ANNOT
             pdfium_c.FPDF_RenderPageBitmap(bitmap, page, 0, 0, px_w, px_h, 0, flags)
-            return bitmap.to_pil().convert("RGB")
+            img = bitmap.to_pil()
+            return img if img.mode == "RGB" else img.convert("RGB")
         finally:
             page.close()
 
@@ -902,13 +1149,21 @@ class PdfiumDocumentHandle:
                 0,
                 pdfium_c.FPDF_ANNOT,
             )
-            return bitmap.to_pil().convert("RGB")
+            img = bitmap.to_pil()
+            return img if img.mode == "RGB" else img.convert("RGB")
         finally:
             page.close()
 
     def close(self) -> None:
         if not self._closed:
             self._closed = True
+            self._raw_chars_cache.clear()
+            self._spans_cache.clear()
+            self._lines_cache.clear()
+            self._words_cache.clear()
+            self._vectors_cache.clear()
+            self._native_hints_cache = None
+            self._native_hints_loaded = False
             self._doc.close()
 
     def __enter__(self) -> PdfiumDocumentHandle:

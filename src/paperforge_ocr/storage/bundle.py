@@ -57,6 +57,20 @@ def dump_canonical_json(data: Any) -> str:
     return json.dumps(data, ensure_ascii=False, indent=2, sort_keys=True, default=_json_default) + "\n"
 
 
+def dump_compact_json(data: Any) -> str:
+    """Serialize data deterministically to compact UTF-8 JSON with sorted keys."""
+    return (
+        json.dumps(
+            data,
+            ensure_ascii=False,
+            separators=(",", ":"),
+            sort_keys=True,
+            default=_json_default,
+        )
+        + "\n"
+    )
+
+
 def dump_canonical_jsonl(rows: Sequence[Mapping[str, Any]]) -> str:
     """Serialize row sequence deterministically to JSONL."""
     return "".join(

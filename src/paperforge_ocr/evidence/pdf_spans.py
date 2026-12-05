@@ -68,16 +68,33 @@ def _map_ocr_bbox_to_pdf_bbox(
 
 
 def _span_hits_bbox(span: PdfCharSpan, rect: BBox, tol: float = 0.75) -> bool:
-    if span.bbox is None or span.bbox.is_empty:
-        return False
     sb = span.bbox
-    cx, cy = sb.center
-    if (
-        rect.x0 - tol <= cx <= rect.x1 + tol
-        and rect.y0 - tol <= cy <= rect.y1 + tol
-    ):
+    if sb is None or sb.x1 <= sb.x0 or sb.y1 <= sb.y0:
+        return False
+    sx0, sy0, sx1, sy1 = sb.x0, sb.y0, sb.x1, sb.y1
+    rx0, ry0, rx1, ry1 = rect.x0, rect.y0, rect.x1, rect.y1
+    cx = (sx0 + sx1) * 0.5
+    cy = (sy0 + sy1) * 0.5
+    if rx0 - tol <= cx <= rx1 + tol and ry0 - tol <= cy <= ry1 + tol:
         return True
-    return sb.overlaps(rect)
+    if sb.space != rect.space:
+        sb.require_same_space(rect)
+    if rx1 <= rx0 or ry1 <= ry0:
+        return False
+    return sx0 < rx1 and sx1 > rx0 and sy0 < ry1 and sy1 > ry0
+
+
+def _index_page_spans(
+    page_spans: Sequence[PdfCharSpan],
+) -> list[tuple[float, float, float, float, float, float, PdfCharSpan]]:
+    indexed: list[tuple[float, float, float, float, float, float, PdfCharSpan]] = []
+    for sp in page_spans:
+        sb = sp.bbox
+        if sb is None or sb.x1 <= sb.x0 or sb.y1 <= sb.y0:
+            continue
+        sx0, sy0, sx1, sy1 = sb.x0, sb.y0, sb.x1, sb.y1
+        indexed.append((sx0, sy0, sx1, sy1, (sx0 + sx1) * 0.5, (sy0 + sy1) * 0.5, sp))
+    return indexed
 
 
 def _span_to_dict(span: PdfCharSpan) -> dict[str, Any]:
@@ -239,11 +256,21 @@ def _merge_vertical_components(features: list[dict[str, Any]], pw: float, ph: fl
 
 
 def _bbox_overlap_ratio(container_rect: BBox, block_rect: BBox) -> float:
-    area_b = block_rect.area
-    if area_b <= 0.0:
+    bw = block_rect.x1 - block_rect.x0
+    bh = block_rect.y1 - block_rect.y0
+    if bw <= 0.0 or bh <= 0.0:
         return 0.0
-    inter = container_rect.intersection(block_rect)
-    return 0.0 if inter.is_empty else (inter.area / area_b)
+    if container_rect.x1 <= container_rect.x0 or container_rect.y1 <= container_rect.y0:
+        return 0.0
+    if container_rect.space != block_rect.space:
+        container_rect.require_same_space(block_rect)
+    ix = min(container_rect.x1, block_rect.x1) - max(container_rect.x0, block_rect.x0)
+    if ix <= 0.0:
+        return 0.0
+    iy = min(container_rect.y1, block_rect.y1) - max(container_rect.y0, block_rect.y0)
+    if iy <= 0.0:
+        return 0.0
+    return (ix * iy) / (bw * bh)
 
 
 def _has_container_text(
@@ -346,9 +373,19 @@ def extract_page_evidence(
 
     spans_by_block: dict[str, tuple[PdfCharSpan, ...]] = {}
     if raw_page is not None and page_spans:
+        indexed_spans = _index_page_spans(page_spans)
+        tol = 0.75
         for rb in raw_page.blocks:
             pdf_box = rb.bbox.denormalize(CoordinateSpace.PDF_USER, pdf_w, pdf_h)
-            matched = tuple(sp for sp in page_spans if _span_hits_bbox(sp, pdf_box))
+            rx0, ry0, rx1, ry1 = pdf_box.x0, pdf_box.y0, pdf_box.x1, pdf_box.y1
+            rx0_t, ry0_t, rx1_t, ry1_t = rx0 - tol, ry0 - tol, rx1 + tol, ry1 + tol
+            non_empty = rx1 > rx0 and ry1 > ry0
+            matched = tuple(
+                sp
+                for sx0, sy0, sx1, sy1, cx, cy, sp in indexed_spans
+                if (rx0_t <= cx <= rx1_t and ry0_t <= cy <= ry1_t)
+                or (non_empty and sx0 < rx1 and sx1 > rx0 and sy0 < ry1 and sy1 > ry0)
+            )
             if matched:
                 spans_by_block[rb.block_id] = matched
 
@@ -369,6 +406,7 @@ def extract_document_evidence(
     *,
     backend: PdfBackend | None = None,
     doc_handle: PdfDocumentHandle | None = None,
+    prewarm_words_pages: set[int] | frozenset[int] | None = None,
 ) -> tuple[PageEvidence, ...]:
     """Extract L2 PageEvidence for all pages of a RawDocument with single-open PDF reuse."""
     owns_handle = doc_handle is None
@@ -383,6 +421,8 @@ def extract_document_evidence(
         for pno in range(doc_handle.page_count):
             rp = raw_by_page.get(pno + 1)
             pages_out.append(extract_page_evidence(doc_handle, pno, raw_page=rp))
+            if prewarm_words_pages and pno in prewarm_words_pages:
+                doc_handle.extract_page_words(pno)
         return tuple(pages_out)
     finally:
         if owns_handle:
@@ -395,6 +435,7 @@ def backfill_span_metadata_from_pdf(
     *,
     backend: PdfBackend | None = None,
     doc_handle: PdfDocumentHandle | None = None,
+    page_evidences: Sequence[PageEvidence] | None = None,
 ) -> list[dict[str, Any]]:
     """Backfill span_metadata and visual container marks via PdfBackend (single-open reuse)."""
     owns_handle = doc_handle is None
@@ -419,8 +460,12 @@ def backfill_span_metadata_from_pdf(
             raw_blocks_by_page[pageno].append(block)
 
         n_pages = doc_handle.page_count
+        ev_by_pno: dict[int, PageEvidence] = (
+            {ev.page - 1: ev for ev in page_evidences} if page_evidences else {}
+        )
 
         # Phase 0: span_metadata backfill
+        tol = 0.75
         for pageno, page_blocks in raw_blocks_by_page.items():
             if pageno < 0 or pageno >= n_pages:
                 continue
@@ -432,6 +477,10 @@ def backfill_span_metadata_from_pdf(
                 page_spans = doc_handle.extract_page_spans(pageno)
             except Exception:
                 continue
+            if not page_spans:
+                continue
+            indexed_spans = _index_page_spans(page_spans)
+            span_dict_cache: dict[int, dict[str, Any]] = {}
             for block in need:
                 bb = block.get("bbox", [])
                 if not bb or len(bb) < 4:
@@ -445,7 +494,18 @@ def backfill_span_metadata_from_pdf(
                 )
                 if rect is None:
                     continue
-                spans = [_span_to_dict(sp) for sp in page_spans if _span_hits_bbox(sp, rect)]
+                rx0, ry0, rx1, ry1 = rect.x0, rect.y0, rect.x1, rect.y1
+                rx0_t, ry0_t, rx1_t, ry1_t = rx0 - tol, ry0 - tol, rx1 + tol, ry1 + tol
+                spans: list[dict[str, Any]] = []
+                for idx_sp, (sx0, sy0, sx1, sy1, cx, cy, sp) in enumerate(indexed_spans):
+                    if (rx0_t <= cx <= rx1_t and ry0_t <= cy <= ry1_t) or (
+                        sx0 < rx1 and sx1 > rx0 and sy0 < ry1 and sy1 > ry0
+                    ):
+                        sd = span_dict_cache.get(idx_sp)
+                        if sd is None:
+                            sd = _span_to_dict(sp)
+                            span_dict_cache[idx_sp] = sd
+                        spans.append(sd)
                 if spans:
                     block["span_metadata"] = spans
 
@@ -458,8 +518,13 @@ def backfill_span_metadata_from_pdf(
             if pageno < 0 or pageno >= n_pages:
                 continue
             try:
-                pdf_w, pdf_h = doc_handle.page_size(pageno)
-                vlayout = doc_handle.extract_page_vectors(pageno)
+                ev = ev_by_pno.get(pageno)
+                if ev is not None and ev.vector_layout is not None:
+                    pdf_w, pdf_h = ev.page_width_pt, ev.page_height_pt
+                    vlayout = ev.vector_layout
+                else:
+                    pdf_w, pdf_h = doc_handle.page_size(pageno)
+                    vlayout = doc_handle.extract_page_vectors(pageno)
                 if not vlayout.rects:
                     continue
                 pdf_blocks = doc_handle.extract_page_text_blocks(pageno)
@@ -680,6 +745,36 @@ def backfill_missing_text_from_pdf(
             doc_handle.close()
 
     return raw_blocks
+
+
+def pdf_lines_from_evidences(
+    page_evidences: Sequence[PageEvidence],
+) -> dict[int, list[dict[str, Any]]]:
+    """Build normalized PDF line dicts directly from cached/extracted PageEvidence objects."""
+    result: dict[int, list[dict[str, Any]]] = {}
+    for ev in page_evidences:
+        pdf_w = ev.page_width_pt
+        pdf_h = ev.page_height_pt
+        ocr_w = int(pdf_w * 2) if pdf_w > 0 else 1200
+        ocr_h = int(pdf_h * 2) if pdf_h > 0 else 1700
+        page_lines: list[dict[str, Any]] = []
+        for ln in ev.lines:
+            bb_ocr = ln.bbox.denormalize(CoordinateSpace.RASTER, ocr_w, ocr_h)
+            page_lines.append(
+                {
+                    "page": ln.page,
+                    "text": ln.text,
+                    "bbox": bb_ocr.to_list(),
+                    "normalized_bbox": ln.bbox.to_list(),
+                    "source_bbox_pdf": (
+                        ln.source_bbox_pdf.to_list() if ln.source_bbox_pdf else [0, 0, 0, 0]
+                    ),
+                    "dir": ln.direction,
+                    "source": ln.source,
+                }
+            )
+        result[ev.page] = page_lines
+    return result
 
 
 def extract_pdf_lines_normalized(

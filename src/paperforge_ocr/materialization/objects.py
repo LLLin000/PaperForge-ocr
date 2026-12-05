@@ -467,6 +467,8 @@ def _crop_asset_from_pdf(
     rotation_deg: int = 0,
     page_render_context: PageRenderContext | None = None,
     use_disk_page_cache: bool = True,
+    prefer_crop_region: bool = False,
+    clip_dpi: float = _DEFAULT_CLIP_DPI,
     return_result: bool = False,
     page_image_provider: Callable[[int], Path | None] | None = None,
     pdf_backend: PdfBackend | str | None = None,
@@ -499,8 +501,14 @@ def _crop_asset_from_pdf(
         ok = crop_block_asset(fallback_path, list(numeric_bbox), dst)
         return CropResult(bool(ok), "materialize" if ok else "crop", "success" if ok else "crop_failed")
 
-    # Tier 1: In-memory PageRenderContext cache
-    if page_render_context is not None and page_width > 0 and page_height > 0 and not rotation_deg:
+    # Tier 1: In-memory PageRenderContext cache (skip full-page rasterization for single-crop pages)
+    if (
+        not prefer_crop_region
+        and page_render_context is not None
+        and page_width > 0
+        and page_height > 0
+        and not rotation_deg
+    ):
         img = page_render_context.get_page_image(page_num, page_width, page_height)
         if img is not None:
             try:
@@ -538,7 +546,7 @@ def _crop_asset_from_pdf(
                 numeric_bbox,
                 page_width=page_width,
                 page_height=page_height,
-                dpi=_DEFAULT_CLIP_DPI,
+                dpi=clip_dpi,
             )
             if img is None:
                 fb = _provider_image_result()
@@ -692,6 +700,8 @@ def _write_figure_object_task(
     page_cache_dir: Path | None,
     page_render_context: PageRenderContext | None = None,
     use_disk_page_cache: bool = False,
+    prefer_crop_region: bool = False,
+    clip_dpi: float = _DEFAULT_CLIP_DPI,
     asset_dir: Path,
     render_dir: Path,
     page_image_provider: Callable[[int], Path | None] | None = None,
@@ -725,6 +735,8 @@ def _write_figure_object_task(
                 rotation_deg=rotation_deg,
                 page_render_context=page_render_context,
                 use_disk_page_cache=use_disk_page_cache,
+                prefer_crop_region=prefer_crop_region,
+                clip_dpi=clip_dpi,
                 return_result=True,
                 page_image_provider=page_image_provider,
                 pdf_backend=pdf_backend,
@@ -769,6 +781,8 @@ def _write_table_object_task(
     page_cache_dir: Path | None,
     page_render_context: PageRenderContext | None = None,
     use_disk_page_cache: bool = False,
+    prefer_crop_region: bool = False,
+    clip_dpi: float = _DEFAULT_CLIP_DPI,
     asset_dir: Path,
     render_dir: Path,
     page_image_provider: Callable[[int], Path | None] | None = None,
@@ -799,6 +813,8 @@ def _write_table_object_task(
                 rotation_deg=rotation_deg,
                 page_render_context=page_render_context,
                 use_disk_page_cache=use_disk_page_cache,
+                prefer_crop_region=prefer_crop_region,
+                clip_dpi=clip_dpi,
                 return_result=True,
                 page_image_provider=page_image_provider,
                 pdf_backend=pdf_backend,
@@ -840,6 +856,8 @@ def _write_orphan_object_task(
     page_cache_dir: Path | None,
     page_render_context: PageRenderContext | None = None,
     use_disk_page_cache: bool = False,
+    prefer_crop_region: bool = False,
+    clip_dpi: float = _DEFAULT_CLIP_DPI,
     asset_dir: Path,
     render_dir: Path,
     page_image_provider: Callable[[int], Path | None] | None = None,
@@ -867,6 +885,8 @@ def _write_orphan_object_task(
                 page_cache_dir=page_cache_dir,
                 page_render_context=page_render_context,
                 use_disk_page_cache=use_disk_page_cache,
+                prefer_crop_region=prefer_crop_region,
+                clip_dpi=clip_dpi,
                 return_result=True,
                 page_image_provider=page_image_provider,
                 pdf_backend=pdf_backend,
@@ -1527,11 +1547,29 @@ def extract_and_write_objects(
                 doc = None
                 page_render_ctx = None
 
+        page_crop_counts: dict[int, int] = {}
+        for task_type, data in tasks:
+            if task_type == "table" and not data.get("has_asset"):
+                continue
+            if _has_asset(data):
+                try:
+                    pg = int(data.get("page") or 0)
+                except (TypeError, ValueError):
+                    pg = 0
+                if pg > 0:
+                    page_crop_counts[pg] = page_crop_counts.get(pg, 0) + 1
+
         max_workers = min(2, os.cpu_count() or 4)
         records: list[dict[str, Any]] = []
         try:
             with ThreadPoolExecutor(max_workers=max_workers) as executor:
                 def _submit(task_type: str, data: dict[str, Any]) -> Any:
+                    try:
+                        pg = int(data.get("page") or 0)
+                    except (TypeError, ValueError):
+                        pg = 0
+                    single_crop = (not use_disk_page_cache) and page_crop_counts.get(pg, 0) <= 1
+                    c_dpi = 144.0 if (single_crop and int(data.get("page_width") or 0) > 0) else _DEFAULT_CLIP_DPI
                     if task_type == "figure":
                         return executor.submit(
                             _write_figure_object_task,
@@ -1540,6 +1578,8 @@ def extract_and_write_objects(
                             page_cache_dir=page_cache_dir,
                             page_render_context=page_render_ctx,
                             use_disk_page_cache=use_disk_page_cache,
+                            prefer_crop_region=single_crop,
+                            clip_dpi=c_dpi,
                             asset_dir=stage_assets / "figures",
                             render_dir=stage_render / "figures",
                             page_image_provider=page_image_provider,
@@ -1553,6 +1593,8 @@ def extract_and_write_objects(
                             page_cache_dir=page_cache_dir,
                             page_render_context=page_render_ctx,
                             use_disk_page_cache=use_disk_page_cache,
+                            prefer_crop_region=single_crop,
+                            clip_dpi=c_dpi,
                             asset_dir=stage_assets / "tables",
                             render_dir=stage_render / "tables",
                             page_image_provider=page_image_provider,
@@ -1566,6 +1608,8 @@ def extract_and_write_objects(
                             page_cache_dir=page_cache_dir,
                             page_render_context=page_render_ctx,
                             use_disk_page_cache=use_disk_page_cache,
+                            prefer_crop_region=single_crop,
+                            clip_dpi=c_dpi,
                             asset_dir=stage_assets / "orphans",
                             render_dir=stage_render / "figures",
                             page_image_provider=page_image_provider,

@@ -282,7 +282,16 @@ class NoOpArbiter:
 
 
 _BUNDLE_LOCK = threading.Lock()
-_BUNDLE_CACHE: dict[tuple[str, bool], dict[str, Any]] = {}
+_BUNDLE_LOAD_LOCK = threading.Lock()
+_BUNDLE_CACHE: dict[tuple[Any, ...], dict[str, Any]] = {}
+
+
+def _file_stat_sig(path: Path) -> tuple[int, int]:
+    try:
+        st = path.stat()
+        return (int(st.st_mtime_ns), int(st.st_size))
+    except OSError:
+        return (0, 0)
 
 
 def _sha256_file(path: Path) -> str:
@@ -294,70 +303,90 @@ def _sha256_file(path: Path) -> str:
 
 
 def _load_shared_bundle(models_dir: Path, allow_onnx: bool = True) -> dict[str, Any] | None:
-    cache_key = (str(models_dir.resolve()), bool(allow_onnx))
+    resolved_dir = str(models_dir.resolve())
+    manifest_path = models_dir / "manifest.json"
+    npz_path = models_dir / "ocr_arbiter_heads.npz"
+    onnx_path = models_dir / "mobilenetv3_small_s16.onnx"
+    cache_key = (
+        resolved_dir,
+        bool(allow_onnx),
+        _file_stat_sig(manifest_path),
+        _file_stat_sig(npz_path),
+        _file_stat_sig(onnx_path) if allow_onnx else (0, 0),
+    )
     with _BUNDLE_LOCK:
         cached = _BUNDLE_CACHE.get(cache_key)
         if cached is not None:
             return cached
 
-    manifest_path = models_dir / "manifest.json"
-    npz_path = models_dir / "ocr_arbiter_heads.npz"
-    onnx_path = models_dir / "mobilenetv3_small_s16.onnx"
     if not manifest_path.is_file() or not npz_path.is_file():
         return None
 
-    try:
-        import numpy as np
-    except Exception:
-        logger.debug("OCRArbiter unavailable: numpy not installed")
-        return None
+    with _BUNDLE_LOAD_LOCK:
+        with _BUNDLE_LOCK:
+            cached = _BUNDLE_CACHE.get(cache_key)
+            if cached is not None:
+                return cached
 
-    try:
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        files_meta = manifest.get("files") or {}
-        expected_npz_sha = (files_meta.get("ocr_arbiter_heads.npz") or {}).get("sha256")
-        if expected_npz_sha and _sha256_file(npz_path) != expected_npz_sha:
-            logger.warning("OCRArbiter heads checksum mismatch; failing closed to NoOpArbiter")
+        try:
+            import numpy as np
+        except Exception:
+            logger.debug("OCRArbiter unavailable: numpy not installed")
             return None
 
-        with np.load(str(npz_path), allow_pickle=False) as arc:
-            store = {k: arc[k] for k in arc.files}
-        vocab_index = {str(term): idx for idx, term in enumerate(store["seam1_vocab_terms"].tolist())}
-    except Exception as exc:
-        logger.warning("OCRArbiter heads load failed (%s); failing closed to NoOpArbiter", exc)
-        return None
-
-    ort_sess = None
-    if allow_onnx and onnx_path.is_file():
         try:
-            expected_onnx_sha = (files_meta.get("mobilenetv3_small_s16.onnx") or {}).get("sha256")
-            if expected_onnx_sha and _sha256_file(onnx_path) != expected_onnx_sha:
-                logger.warning("OCRArbiter ONNX checksum mismatch; degrading to geom-only fallback")
-            else:
-                import onnxruntime as ort
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            files_meta = manifest.get("files") or {}
+            expected_npz_sha = (files_meta.get("ocr_arbiter_heads.npz") or {}).get("sha256")
+            if expected_npz_sha and _sha256_file(npz_path) != expected_npz_sha:
+                logger.warning("OCRArbiter heads checksum mismatch; failing closed to NoOpArbiter")
+                return None
 
-                sess_opts = ort.SessionOptions()
-                sess_opts.intra_op_num_threads = min(4, max(1, (os.cpu_count() or 2) // 2))
-                sess_opts.inter_op_num_threads = 1
-                ort_sess = ort.InferenceSession(
-                    str(onnx_path),
-                    sess_options=sess_opts,
-                    providers=["CPUExecutionProvider"],
-                )
+            with np.load(str(npz_path), allow_pickle=False) as arc:
+                store = {k: arc[k] for k in arc.files}
+            vocab_index = {str(term): idx for idx, term in enumerate(store["seam1_vocab_terms"].tolist())}
         except Exception as exc:
-            logger.debug("OCRArbiter ONNX unavailable (%s); using pure-NumPy geometry fallback", exc)
-            ort_sess = None
+            logger.warning("OCRArbiter heads load failed (%s); failing closed to NoOpArbiter", exc)
+            return None
 
-    bundle = {
-        "store": store,
-        "vocab_index": vocab_index,
-        "ort_sess": ort_sess,
-        "has_vision": ort_sess is not None,
-        "manifest": manifest,
-    }
-    with _BUNDLE_LOCK:
-        _BUNDLE_CACHE[cache_key] = bundle
-    return bundle
+        ort_sess = None
+        if allow_onnx and onnx_path.is_file():
+            try:
+                expected_onnx_sha = (files_meta.get("mobilenetv3_small_s16.onnx") or {}).get("sha256")
+                if expected_onnx_sha and _sha256_file(onnx_path) != expected_onnx_sha:
+                    logger.warning("OCRArbiter ONNX checksum mismatch; degrading to geom-only fallback")
+                else:
+                    import onnxruntime as ort
+
+                    sess_opts = ort.SessionOptions()
+                    sess_opts.intra_op_num_threads = min(4, max(1, (os.cpu_count() or 2) // 2))
+                    sess_opts.inter_op_num_threads = 1
+                    ort_sess = ort.InferenceSession(
+                        str(onnx_path),
+                        sess_options=sess_opts,
+                        providers=["CPUExecutionProvider"],
+                    )
+            except Exception as exc:
+                logger.debug("OCRArbiter ONNX unavailable (%s); using pure-NumPy geometry fallback", exc)
+                ort_sess = None
+
+        bundle = {
+            "store": store,
+            "vocab_index": vocab_index,
+            "ort_sess": ort_sess,
+            "has_vision": ort_sess is not None,
+            "manifest": manifest,
+        }
+        with _BUNDLE_LOCK:
+            # Evict stale versions for the same (resolved_dir, allow_onnx) if files changed on disk
+            stale = [
+                k for k in _BUNDLE_CACHE
+                if len(k) >= 2 and k[0] == resolved_dir and k[1] == bool(allow_onnx) and k != cache_key
+            ]
+            for k in stale:
+                _BUNDLE_CACHE.pop(k, None)
+            _BUNDLE_CACHE[cache_key] = bundle
+        return bundle
 
 
 def _is_raw_asset(b: dict[str, Any]) -> bool:
@@ -730,13 +759,27 @@ def extract_pair_geom_features(
     page_blocks: list[dict[str, Any]],
     asset_blocks: list[dict[str, Any]],
     blueprint: BlueprintAnalysis | None = None,
+    *,
+    _precomputed: tuple[
+        float,
+        float,
+        dict[int, tuple[float, float, float, float]],
+        list[tuple[str, float, float]],
+        list[tuple[str, float, float, float, float]],
+    ]
+    | None = None,
 ) -> Any:
     """Extract 50-dim pair features (42 geom/lex + 8 PDF style/Blueprint)."""
     import numpy as np
 
-    fpw, fph = infer_page_dims(page_blocks or [bi, bj])
-    ax0, ay0, ax1, ay1 = norm_box(bi, fpw, fph)
-    bx0, by0, bx1, by1 = norm_box(bj, fpw, fph)
+    if _precomputed is not None:
+        fpw, fph, nbox_map, obs_candidates, asset_norm_boxes = _precomputed
+        ax0, ay0, ax1, ay1 = nbox_map.get(id(bi)) or norm_box(bi, fpw, fph)
+        bx0, by0, bx1, by1 = nbox_map.get(id(bj)) or norm_box(bj, fpw, fph)
+    else:
+        fpw, fph = infer_page_dims(page_blocks or [bi, bj])
+        ax0, ay0, ax1, ay1 = norm_box(bi, fpw, fph)
+        bx0, by0, bx1, by1 = norm_box(bj, fpw, fph)
     aw, ah = max(1e-5, ax1 - ax0), max(1e-5, ay1 - ay0)
     bw, bh = max(1e-5, bx1 - bx0), max(1e-5, by1 - by0)
     acx, acy = 0.5 * (ax0 + ax1), 0.5 * (ay0 + ay1)
@@ -765,22 +808,32 @@ def extract_pair_geom_features(
     ux0, uy0, ux1, uy1 = min(ax0, bx0), min(ay0, by0), max(ax1, bx1), max(ay1, by1)
     id_i, id_j = str(bi.get("block_id")), str(bj.get("block_id"))
     obstruction_text_cnt = 0
-    for other in page_blocks:
-        if str(other.get("block_id")) in (id_i, id_j) or _is_raw_asset(other):
-            continue
-        if len(str(other.get("text") or "").strip()) < 60:
-            continue
-        ox0, oy0, ox1, oy1 = norm_box(other, fpw, fph)
-        ocx, ocy = 0.5 * (ox0 + ox1), 0.5 * (oy0 + oy1)
-        if ux0 <= ocx <= ux1 and uy0 <= ocy <= uy1:
-            obstruction_text_cnt += 1
+    if _precomputed is not None:
+        for ob_id, ocx, ocy in obs_candidates:
+            if ob_id != id_i and ob_id != id_j and ux0 <= ocx <= ux1 and uy0 <= ocy <= uy1:
+                obstruction_text_cnt += 1
+        dists_to_assets = []
+        for aid, ox0, oy0, ox1, oy1 in asset_norm_boxes:
+            ogx = max(0.0, max(ax0, ox0) - min(ax1, ox1))
+            ogy = max(0.0, max(ay0, oy0) - min(ay1, oy1))
+            dists_to_assets.append((math.hypot(ogx, ogy), aid))
+    else:
+        for other in page_blocks:
+            if str(other.get("block_id")) in (id_i, id_j) or _is_raw_asset(other):
+                continue
+            if len(str(other.get("text") or "").strip()) < 60:
+                continue
+            ox0, oy0, ox1, oy1 = norm_box(other, fpw, fph)
+            ocx, ocy = 0.5 * (ox0 + ox1), 0.5 * (oy0 + oy1)
+            if ux0 <= ocx <= ux1 and uy0 <= ocy <= uy1:
+                obstruction_text_cnt += 1
 
-    dists_to_assets = []
-    for ab in asset_blocks:
-        ox0, oy0, ox1, oy1 = norm_box(ab, fpw, fph)
-        ogx = max(0.0, max(ax0, ox0) - min(ax1, ox1))
-        ogy = max(0.0, max(ay0, oy0) - min(ay1, oy1))
-        dists_to_assets.append((math.hypot(ogx, ogy), str(ab.get("block_id"))))
+        dists_to_assets = []
+        for ab in asset_blocks:
+            ox0, oy0, ox1, oy1 = norm_box(ab, fpw, fph)
+            ogx = max(0.0, max(ax0, ox0) - min(ax1, ox1))
+            ogy = max(0.0, max(ay0, oy0) - min(ay1, oy1))
+            dists_to_assets.append((math.hypot(ogx, ogy), str(ab.get("block_id"))))
     dists_to_assets.sort(key=lambda t: t[0])
     rank_j = next((r for r, (_, aid) in enumerate(dists_to_assets) if aid == id_j), len(dists_to_assets))
     is_nearest_asset = 1.0 if rank_j == 0 else 0.0
@@ -900,6 +953,22 @@ class HybridOCRArbiter:
                 self._pdf_hints = None
         return self._pdf_hints
 
+    def set_preloaded_evidence(
+        self,
+        *,
+        pdf_hints: PdfNativeHints | None = None,
+        vector_layouts: dict[int, PageVectorLayout] | None = None,
+    ) -> None:
+        """Seed pre-extracted/cached L2 native hints and per-page vector layouts."""
+        if pdf_hints is not None:
+            self._pdf_hints = pdf_hints
+            self._pdf_hints_loaded = True
+        if vector_layouts:
+            for pg, vl in vector_layouts.items():
+                self._vector_cache[int(pg)] = vl
+                while len(self._vector_cache) > 64:
+                    self._vector_cache.popitem(last=False)
+
     def prepare_document(self, structured_blocks: list[dict[str, Any]]) -> BlueprintAnalysis:
         """Compute and cache Layer 0 BlueprintAnalysis on clean seed/provider blocks."""
         self._blueprint = build_document_blueprint(structured_blocks, pdf_hints=self._ensure_pdf_hints())
@@ -977,8 +1046,13 @@ class HybridOCRArbiter:
         try:
             import numpy as np
 
-            mean_rgb = np.array([0.485, 0.456, 0.406], dtype=np.float32).reshape(1, 3, 1, 1)
-            std_rgb = np.array([0.229, 0.224, 0.225], dtype=np.float32).reshape(1, 3, 1, 1)
+            mean_rgb = self._bundle.get("_mean_rgb")
+            std_rgb = self._bundle.get("_std_rgb")
+            if mean_rgb is None or std_rgb is None:
+                mean_rgb = np.array([0.485, 0.456, 0.406], dtype=np.float32).reshape(1, 3, 1, 1)
+                std_rgb = np.array([0.229, 0.224, 0.225], dtype=np.float32).reshape(1, 3, 1, 1)
+                self._bundle["_mean_rgb"] = mean_rgb
+                self._bundle["_std_rgb"] = std_rgb
             x = np.asarray(img_rgb, dtype=np.float32)
             if x.ndim != 3 or x.shape[2] != 3:
                 return None
@@ -1006,16 +1080,38 @@ class HybridOCRArbiter:
 
         store = self._bundle["store"]
         asset_blocks = [b for b in page_blocks if _is_raw_asset(b)] or [pairs[0][1]]
+        fpw, fph = infer_page_dims(page_blocks or [pairs[0][0], pairs[0][1]])
+        nbox_map: dict[int, tuple[float, float, float, float]] = {}
+        obs_candidates: list[tuple[str, float, float]] = []
+        for other in page_blocks:
+            nb = norm_box(other, fpw, fph)
+            nbox_map[id(other)] = nb
+            if not _is_raw_asset(other) and len(str(other.get("text") or "").strip()) >= 60:
+                obs_candidates.append((str(other.get("block_id")), 0.5 * (nb[0] + nb[2]), 0.5 * (nb[1] + nb[3])))
+        asset_norm_boxes: list[tuple[str, float, float, float, float]] = []
+        for ab in asset_blocks:
+            nb = nbox_map.get(id(ab))
+            if nb is None:
+                nb = norm_box(ab, fpw, fph)
+                nbox_map[id(ab)] = nb
+            asset_norm_boxes.append((str(ab.get("block_id")), nb[0], nb[1], nb[2], nb[3]))
+        precomputed = (fpw, fph, nbox_map, obs_candidates, asset_norm_boxes)
         xg = np.vstack(
             [
-                extract_pair_geom_features(bi, bj, page_blocks, asset_blocks, blueprint=self._blueprint)
+                extract_pair_geom_features(
+                    bi,
+                    bj,
+                    page_blocks,
+                    asset_blocks,
+                    blueprint=self._blueprint,
+                    _precomputed=precomputed,
+                )
                 for bi, bj in pairs
             ]
         ).astype(np.float32)
 
         feat_chw = self._get_page_feature_map(page)
         if feat_chw is not None:
-            fpw, fph = infer_page_dims(page_blocks or [pairs[0][0], pairs[0][1]])
             uniq_boxes: dict[tuple[float, float, float, float], int] = {}
             box_list: list[tuple[float, float, float, float]] = []
 
@@ -1029,7 +1125,8 @@ class HybridOCRArbiter:
 
             pair_triplets: list[tuple[int, int, int]] = []
             for bi, bj in pairs:
-                b1, b2 = norm_box(bi, fpw, fph), norm_box(bj, fpw, fph)
+                b1 = nbox_map.get(id(bi)) or norm_box(bi, fpw, fph)
+                b2 = nbox_map.get(id(bj)) or norm_box(bj, fpw, fph)
                 ub = (min(b1[0], b2[0]), min(b1[1], b2[1]), max(b1[2], b2[2]), max(b1[3], b2[3]))
                 pair_triplets.append((_reg(b1), _reg(b2), _reg(ub)))
 

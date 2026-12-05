@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import json
+import shutil
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -15,8 +17,9 @@ from paperforge_ocr.evidence import (
     backfill_missing_text_from_pdf,
     backfill_span_metadata_from_pdf,
     extract_document_evidence,
-    extract_pdf_lines_normalized,
+    pdf_lines_from_evidences,
 )
+from paperforge_ocr.evidence.pdf_spans import TEXT_LIKE_RAW_LABELS
 from paperforge_ocr.export import (
     RenderOutput,
     build_render_map,
@@ -34,6 +37,7 @@ from paperforge_ocr.ir.layers import (
     MacroZone,
     MarkdownExport,
     OwnershipLedgerSnapshot,
+    PageVectorLayout,
     PdfNativeHints,
     RawDocument,
     ResolvedBlock,
@@ -41,7 +45,7 @@ from paperforge_ocr.ir.layers import (
     ResolvedFigure,
     ResolvedTable,
 )
-from paperforge_ocr.ir.schema import to_dict
+from paperforge_ocr.ir.schema import from_dict, to_dict
 from paperforge_ocr.layout import merge_box_content, order_document_blocks
 from paperforge_ocr.materialization import extract_and_write_objects
 from paperforge_ocr.pdf import PdfDocumentHandle, get_pdf_backend
@@ -72,8 +76,42 @@ from paperforge_ocr.storage import (
     compute_stage_fingerprints,
     dump_canonical_json,
     dump_canonical_jsonl,
+    dump_compact_json,
     write_text_atomic,
 )
+
+_EVIDENCE_CACHE_VERSION = "l2_evidence_cache_v1"
+_PDF_DELTA_KEYS: tuple[str, ...] = (
+    "span_metadata",
+    "_in_visual_container",
+    "_container_bbox",
+    "_container_text",
+    "_ocr_raw_status",
+    "_ocr_raw_error_type",
+    "_text_source",
+    "_text_error",
+    "_original_ocr_text",
+    "text",
+    "block_content",
+)
+
+
+def _get_pdf_backend_version(backend_name: str) -> str:
+    if backend_name == "pdfium":
+        try:
+            import pypdfium2.version as pv
+
+            return f"pypdfium2:{pv.PYPDFIUM_INFO}/pdfium:{pv.PDFIUM_INFO}"
+        except Exception:
+            return "pypdfium2:unknown"
+    if backend_name == "pymupdf":
+        try:
+            import importlib.metadata
+
+            return f"pymupdf:{importlib.metadata.version('PyMuPDF')}"
+        except Exception:
+            return "pymupdf:unknown"
+    return f"{backend_name}:unknown"
 
 _ROLE_TO_IR_ENUM: dict[str, BlockRole] = {
     **{r.value: r for r in BlockRole},
@@ -415,7 +453,7 @@ def parse_document(
         source_meta["source_name"] = Path(source).name
     bundle.write_raw_once(raw_doc, source_meta=source_meta)
 
-    return derive_document(bundle_dir, pdf_path=pdf_path, options=options)
+    return derive_document(bundle_dir, pdf_path=pdf_path, options=options, _raw_doc=raw_doc)
 
 
 def derive_document(
@@ -423,45 +461,162 @@ def derive_document(
     *,
     pdf_path: str | Path | None = None,
     options: EngineOptions | None = None,
+    _raw_doc: RawDocument | None = None,
 ) -> BundleResult:
     """Single unified derivation pipeline from immutable ``raw/`` to transactional ``DocumentBundle``."""
     opts = options or EngineOptions()
     bundle = DocumentBundle(bundle_dir)
 
     # 1. Load immutable RawDocument (NEVER modifies raw/)
-    raw_doc = bundle.load_raw()
+    raw_doc = _raw_doc if _raw_doc is not None else bundle.load_raw()
 
     pdf_file = Path(pdf_path) if pdf_path is not None else None
     has_pdf = bool(pdf_file is not None and pdf_file.is_file())
     backend = get_pdf_backend(opts.pdf_backend)
+    pdf_fingerprint = compute_pdf_fingerprint(pdf_file if has_pdf else None)
+    evidence_cache_key = {
+        "cache_version": _EVIDENCE_CACHE_VERSION,
+        "raw_hash": raw_doc.raw_hash,
+        "pdf_fingerprint": pdf_fingerprint,
+        "pdf_backend": backend.name,
+        "pdf_backend_version": _get_pdf_backend_version(backend.name),
+    }
 
     doc_handle: PdfDocumentHandle | None = None
     arbiter: Any = None
     stage_dir: Path | None = None
 
     try:
-        # 2. Open single PdfDocumentHandle & extract L2 Evidence
+        # 2. Check immutable L2 Evidence cache or open single PdfDocumentHandle
         pdf_page_dims: dict[int, tuple[float, float]] = {}
         page_evidences: tuple[Any, ...] = ()
         native_hints = PdfNativeHints()
         page_pdf_lines: dict[int, list[dict[str, Any]]] = {}
+        vector_layouts_by_page: dict[int, PageVectorLayout] = {}
+        evidence_cache_hit = False
+        existing_doc_ev_path = bundle.evidence_dir / "document_evidence.json"
+        existing_cache_path = bundle.evidence_dir / "evidence_cache.json"
+        evidence_cache_payload: dict[str, Any] | None = None
 
-        if has_pdf and pdf_file is not None:
-            doc_handle = backend.open(pdf_file)
-            for pno in range(doc_handle.page_count):
-                pdf_page_dims[pno + 1] = doc_handle.page_size(pno)
-            page_evidences = extract_document_evidence(raw_doc, doc_handle=doc_handle)
-            native_hints = doc_handle.extract_native_hints()
-            page_pdf_lines = extract_pdf_lines_normalized(pdf_file, doc_handle=doc_handle)
+        if has_pdf and existing_doc_ev_path.is_file() and existing_cache_path.is_file():
+            try:
+                cached = json.loads(existing_cache_path.read_text(encoding="utf-8"))
+                if (
+                    isinstance(cached, dict)
+                    and cached.get("cache_key") == evidence_cache_key
+                ):
+                    pdf_page_dims = {
+                        int(pg): (float(wh[0]), float(wh[1]))
+                        for pg, wh in (cached.get("pdf_page_dims") or {}).items()
+                    }
+                    page_pdf_lines = {
+                        int(pg): lines
+                        for pg, lines in (cached.get("page_pdf_lines") or {}).items()
+                    }
+                    native_hints = from_dict(PdfNativeHints, cached.get("native_hints") or {})
+                    vector_layouts_by_page = {
+                        int(pg): from_dict(PageVectorLayout, vl_dict)
+                        for pg, vl_dict in (cached.get("vector_layouts") or {}).items()
+                    }
+                    evidence_cache_payload = cached
+                    evidence_cache_hit = True
+            except Exception:
+                evidence_cache_hit = False
+                evidence_cache_payload = None
+                pdf_page_dims = {}
+                page_pdf_lines = {}
+                native_hints = PdfNativeHints()
+                vector_layouts_by_page = {}
 
-        working_blocks, page_dims_by_page = _raw_document_to_working_blocks(
-            raw_doc,
-            pdf_page_dims=pdf_page_dims,
-        )
+        if evidence_cache_hit and evidence_cache_payload is not None:
+            working_blocks, page_dims_by_page = _raw_document_to_working_blocks(
+                raw_doc,
+                pdf_page_dims=pdf_page_dims,
+            )
+            if len(working_blocks) == int(evidence_cache_payload.get("working_block_count", -1)):
+                for idx_str, rem_keys in (evidence_cache_payload.get("removed_keys") or {}).items():
+                    row = working_blocks[int(idx_str)]
+                    for k in rem_keys:
+                        row.pop(k, None)
+                for idx_str, delta in (evidence_cache_payload.get("block_deltas") or {}).items():
+                    row = working_blocks[int(idx_str)]
+                    for k, v in delta.items():
+                        row[k] = v
+            else:
+                evidence_cache_hit = False
+                evidence_cache_payload = None
+                pdf_page_dims = {}
+                page_pdf_lines = {}
+                native_hints = PdfNativeHints()
+                vector_layouts_by_page = {}
 
-        if has_pdf and pdf_file is not None and doc_handle is not None:
-            backfill_span_metadata_from_pdf(working_blocks, pdf_file, doc_handle=doc_handle)
-            backfill_missing_text_from_pdf(working_blocks, pdf_file, doc_handle=doc_handle)
+        if not evidence_cache_hit:
+            if has_pdf and pdf_file is not None:
+                doc_handle = backend.open(pdf_file)
+                for pno in range(doc_handle.page_count):
+                    pdf_page_dims[pno + 1] = doc_handle.page_size(pno)
+                prewarm_words_pages = {
+                    rp.page - 1
+                    for rp in raw_doc.pages
+                    if any(
+                        rb.raw_label in TEXT_LIKE_RAW_LABELS
+                        and rb.text.strip() in ("", "[]", "[ ]")
+                        for rb in rp.blocks
+                    )
+                }
+                page_evidences = extract_document_evidence(
+                    raw_doc,
+                    doc_handle=doc_handle,
+                    prewarm_words_pages=prewarm_words_pages or None,
+                )
+                native_hints = doc_handle.extract_native_hints()
+                page_pdf_lines = pdf_lines_from_evidences(page_evidences)
+                for ev in page_evidences:
+                    if ev.vector_layout is not None:
+                        vector_layouts_by_page[ev.page] = ev.vector_layout
+
+            working_blocks, page_dims_by_page = _raw_document_to_working_blocks(
+                raw_doc,
+                pdf_page_dims=pdf_page_dims,
+            )
+
+            if has_pdf and pdf_file is not None and doc_handle is not None:
+                pre_snapshots = [
+                    {k: row[k] for k in _PDF_DELTA_KEYS if k in row}
+                    for row in working_blocks
+                ]
+                backfill_span_metadata_from_pdf(
+                    working_blocks,
+                    pdf_file,
+                    doc_handle=doc_handle,
+                    page_evidences=page_evidences,
+                )
+                backfill_missing_text_from_pdf(working_blocks, pdf_file, doc_handle=doc_handle)
+                block_deltas: dict[str, dict[str, Any]] = {}
+                removed_keys: dict[str, list[str]] = {}
+                for idx, row in enumerate(working_blocks):
+                    pre = pre_snapshots[idx]
+                    delta: dict[str, Any] = {}
+                    for k in _PDF_DELTA_KEYS:
+                        if k in row and (k not in pre or row[k] != pre[k]):
+                            delta[k] = row[k]
+                    rem = [k for k in pre if k not in row]
+                    if delta:
+                        block_deltas[str(idx)] = delta
+                    if rem:
+                        removed_keys[str(idx)] = rem
+                evidence_cache_payload = {
+                    "cache_key": evidence_cache_key,
+                    "working_block_count": len(working_blocks),
+                    "pdf_page_dims": {str(pg): [wh[0], wh[1]] for pg, wh in pdf_page_dims.items()},
+                    "page_pdf_lines": {str(pg): lines for pg, lines in page_pdf_lines.items()},
+                    "native_hints": to_dict(native_hints),
+                    "vector_layouts": {
+                        str(pg): to_dict(vl) for pg, vl in vector_layouts_by_page.items()
+                    },
+                    "block_deltas": block_deltas,
+                    "removed_keys": removed_keys,
+                }
 
         # 3. Deterministic seed roles + container tagging + fast XY-Cut++ layout ordering
         seeded = assign_seed_roles(working_blocks)
@@ -488,6 +643,11 @@ def derive_document(
 
         if doc_handle is not None and hasattr(arbiter, "_pdf_doc"):
             arbiter._pdf_doc = doc_handle
+        if hasattr(arbiter, "set_preloaded_evidence"):
+            arbiter.set_preloaded_evidence(
+                pdf_hints=native_hints if has_pdf else None,
+                vector_layouts=vector_layouts_by_page or None,
+            )
 
         arbiter_for_seam1 = arbiter if opts.uncaged_seam1 else _CagedArbiterProxy(arbiter)
         arbiter_identity = (
@@ -547,8 +707,6 @@ def derive_document(
             _sanitize_inventory_paths(stage_res.figures, stage_dir)
             prov_path = stage_dir / "exports" / "materialization.provenance.json"
             if prov_path.is_file():
-                import json
-
                 provenance_data = json.loads(prov_path.read_text(encoding="utf-8"))
 
         # 8. Pure L5 Exports
@@ -617,15 +775,24 @@ def derive_document(
             table_inventory=stage_res.tables,
         )
 
-        doc_evidence = DocumentEvidence(
-            doc_id=raw_doc.doc_id,
-            pages=page_evidences,
-            native_hints=native_hints,
-        )
-        write_text_atomic(
-            stage_dir / "evidence" / "document_evidence.json",
-            dump_canonical_json(to_dict(doc_evidence)),
-        )
+        if evidence_cache_hit and existing_doc_ev_path.is_file() and existing_cache_path.is_file():
+            shutil.copyfile(existing_doc_ev_path, stage_dir / "evidence" / "document_evidence.json")
+            shutil.copyfile(existing_cache_path, stage_dir / "evidence" / "evidence_cache.json")
+        else:
+            doc_evidence = DocumentEvidence(
+                doc_id=raw_doc.doc_id,
+                pages=page_evidences,
+                native_hints=native_hints,
+            )
+            write_text_atomic(
+                stage_dir / "evidence" / "document_evidence.json",
+                dump_compact_json(to_dict(doc_evidence)),
+            )
+            if evidence_cache_payload is not None:
+                write_text_atomic(
+                    stage_dir / "evidence" / "evidence_cache.json",
+                    dump_compact_json(evidence_cache_payload),
+                )
 
         clean_rows = _strip_transient_block_keys(final_rows)
         write_text_atomic(
@@ -679,7 +846,7 @@ def derive_document(
         # 10. Stage fingerprints & atomic DocumentBundle commit
         fingerprints = compute_stage_fingerprints(
             raw_hash=raw_doc.raw_hash,
-            pdf_fingerprint=compute_pdf_fingerprint(pdf_file if has_pdf else None),
+            pdf_fingerprint=pdf_fingerprint,
             engine_config_hash=compute_engine_config_hash(opts),
             model_version=str(arbiter_identity.get("arbiter_bundle_version") or "none"),
         )
@@ -721,7 +888,5 @@ def derive_document(
             with contextlib.suppress(Exception):
                 doc_handle.close()
         if stage_dir is not None and stage_dir.exists():
-            import shutil
-
             with contextlib.suppress(OSError):
                 shutil.rmtree(stage_dir)

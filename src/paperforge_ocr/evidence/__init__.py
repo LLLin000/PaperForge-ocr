@@ -23,6 +23,7 @@ from paperforge_ocr.evidence.pdf_spans import (
     extract_page_evidence,
     extract_pdf_lines_normalized,
     extract_pdf_spans_for_block,
+    pdf_lines_from_evidences,
 )
 
 __all__ = [
@@ -45,5 +46,6 @@ __all__ = [
     "norm_box",
     "overlaps_table_band",
     "parse_pdf_native_hints_raw",
+    "pdf_lines_from_evidences",
     "xy_cut_plus_order",
 ]
