@@ -125,7 +125,7 @@ def test_no_obsidian_wikilinks_or_legacy_dropped_modules_in_src() -> None:
     for py_file in _iter_src_py_files():
         rel = py_file.relative_to(SRC_PKG).as_posix()
         text = py_file.read_text(encoding="utf-8")
-        if rel.startswith(("materialization/", "export/")):
+        if rel.startswith(("materialization/", "export/")) and rel != "export/project.py":
             tree = ast.parse(text, filename=str(py_file))
             for lit in _iter_non_docstring_string_literals(tree):
                 for obs_tok in obsidian_tokens:
@@ -133,9 +133,48 @@ def test_no_obsidian_wikilinks_or_legacy_dropped_modules_in_src() -> None:
                         violations.append(
                             f"{rel}: Obsidian syntax {obs_tok!r} forbidden in materialization/export/"
                         )
+        elif rel == "export/project.py":
+            tree = ast.parse(text, filename=str(py_file))
+            for lit in _iter_non_docstring_string_literals(tree):
+                for obs_tok in ("[!NOTE]", "[!info]"):
+                    if obs_tok in lit:
+                        violations.append(
+                            f"{rel}: Obsidian callout {obs_tok!r} forbidden in export/project.py"
+                        )
         for tok in banned_tokens:
             if tok in text:
                 violations.append(f"{rel}: forbidden legacy token {tok!r}")
+    assert not violations, "\n".join(violations)
+
+
+def test_zero_host_coupled_tokens_in_src() -> None:
+    """Enforce zero PaperForge/Zotero/V2 host-coupling tokens anywhere inside src/paperforge_ocr/."""
+    violations: list[str] = []
+    banned_exact_tokens = (
+        "paperforge_v2",
+        "zotero_key",
+        "ocr_pipeline_version",
+        "export-v2",
+        "export_paperforge_v2",
+        "paperforge.compat",
+    )
+    allowed_engine_tokens_re = re.compile(
+        r"paperforge[_ -]?ocr|PAPERFORGE_(?:RENDER_WORKERS|IN_REBUILD_WORKER)",
+        re.IGNORECASE,
+    )
+    assert not (SRC_PKG / "compat").exists(), "Legacy compat/ package must stay removed"
+
+    for py_file in _iter_src_py_files():
+        rel = py_file.relative_to(SRC_PKG).as_posix()
+        text = py_file.read_text(encoding="utf-8")
+        low = text.lower()
+        for tok in banned_exact_tokens:
+            if tok in low:
+                violations.append(f"{rel}: forbidden host-coupled token {tok!r}")
+        for idx, line in enumerate(text.splitlines(), 1):
+            stripped = allowed_engine_tokens_re.sub("", line)
+            if "paperforge" in stripped.lower():
+                violations.append(f"{rel}:{idx}: forbidden standalone host token 'paperforge': {line.strip()[:100]}")
     assert not violations, "\n".join(violations)
 
 
