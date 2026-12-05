@@ -97,9 +97,12 @@ def normalize_paddleocr_payload(
     """Normalize any PaddleOCR layoutParsingResults payload into immutable L1 RawDocument."""
     raw_pages: list[RawPage] = []
     for page_num, page_res in enumerate(iter_paddleocr_page_results(raw_payload), start=1):
-        pruned = page_res.get("prunedResult") or {}
-        if not isinstance(pruned, Mapping):
-            pruned = {}
+        pruned = page_res.get("prunedResult")
+        if pruned is not None and not isinstance(pruned, Mapping):
+            raise ValueError(
+                f"Malformed PaddleOCR page {page_num}: prunedResult must be a mapping, got {type(pruned).__name__}"
+            )
+        pruned = pruned or {}
         raw_blocks_list = pruned.get("parsing_res_list") or []
         pw = float(pruned.get("width") or 0.0)
         ph = float(pruned.get("height") or 0.0)

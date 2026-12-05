@@ -9,7 +9,7 @@ from paperforge_ocr.runtime import (
 )
 from paperforge_ocr.storage import DocumentBundle
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 
 __all__ = [
     "BundleResult",

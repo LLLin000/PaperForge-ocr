@@ -125,3 +125,13 @@ def test_preparsed_imports_raw_jsonl_and_raw_document_json(tmp_path: Path) -> No
     raw_json_path.write_text(json.dumps(to_dict(doc_from_jsonl)), encoding="utf-8")
     doc_from_json = pre.parse_document(raw_json_path)
     assert doc_from_json == doc_from_jsonl
+
+
+def test_normalize_paddleocr_payload_rejects_malformed_pruned_result() -> None:
+    from paperforge_ocr.providers.paddleocr import normalize_paddleocr_payload
+
+    with pytest.raises(ValueError, match="Malformed PaddleOCR page 1"):
+        normalize_paddleocr_payload(
+            {"result": {"layoutParsingResults": [{"prunedResult": "CORRUPT_POSTPROCESS"}]}},
+            doc_id="corrupt",
+        )

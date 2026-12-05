@@ -164,3 +164,34 @@ def _assert_full_backend_parity(pdf_path: Path) -> None:
         cp_u = hp.crop_region_rgb(0, crop_pdf, dpi=200.0)
         cf_u = hf.crop_region_rgb(0, crop_pdf, dpi=200.0)
         assert cp_u.size == cf_u.size
+
+
+def test_pdfium_lp64_ctypes_vectors_and_images(tmp_path: Path) -> None:
+    """Exercise FPDFPath_GetDrawMode & FPDFImageObj_GetImagePixelSize without LP64 ctypes errors."""
+    import pypdfium2 as pdfium
+    from PIL import Image
+
+    from paperforge_ocr.pdf.pdfium import PdfiumDocumentHandle
+
+    # Build a synthetic PDF with an embedded raster image (via Pillow) and a vector path (via pypdfium2).
+    img_pdf = tmp_path / "img_only.pdf"
+    Image.new("RGB", (64, 64), color=(20, 40, 60)).save(img_pdf, "PDF", resolution=72.0)
+
+    doc = pdfium.PdfDocument(str(img_pdf))
+    page = doc[0]
+    path_obj = pdfium.raw.FPDFPageObj_CreateNewPath(10.0, 10.0)
+    pdfium.raw.FPDFPath_LineTo(path_obj, 200.0, 10.0)
+    pdfium.raw.FPDFPageObj_SetStrokeColor(path_obj, 0, 0, 0, 255)
+    pdfium.raw.FPDFPageObj_SetStrokeWidth(path_obj, 1.5)
+    pdfium.raw.FPDFPath_SetDrawMode(path_obj, 0, 1)
+    pdfium.raw.FPDFPage_InsertObject(page.raw, path_obj)
+    pdfium.raw.FPDFPage_GenerateContent(page.raw)
+    out_pdf = tmp_path / "vector_and_image.pdf"
+    doc.save(str(out_pdf))
+    doc.close()
+
+    with PdfiumDocumentHandle(out_pdf) as handle:
+        vectors = handle.extract_page_vectors(0)
+        assert (len(vectors.h_rules) + len(vectors.rects)) >= 1
+        hints = handle.extract_native_hints()
+        assert hints is not None

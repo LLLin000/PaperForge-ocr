@@ -765,8 +765,8 @@ class PdfiumDocumentHandle:
         r_val = ctypes.c_float()
         t_val = ctypes.c_float()
         sw = ctypes.c_float()
-        fill_mode = ctypes.c_long()
-        stroke_flag = ctypes.c_long()
+        fill_mode = ctypes.c_int()
+        stroke_flag = ctypes.c_int()
         cr = ctypes.c_uint()
         cg = ctypes.c_uint()
         cb_col = ctypes.c_uint()
@@ -946,8 +946,8 @@ class PdfiumDocumentHandle:
         b_val = ctypes.c_float()
         r_val = ctypes.c_float()
         t_val = ctypes.c_float()
-        px_w = ctypes.c_ulong()
-        px_h = ctypes.c_ulong()
+        px_w = ctypes.c_uint()
+        px_h = ctypes.c_uint()
         fmat = pdfium_c.FS_MATRIX()
 
         def _walk_images(
