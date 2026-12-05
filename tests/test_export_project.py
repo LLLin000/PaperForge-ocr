@@ -63,10 +63,14 @@ def _build_synthetic_bundle(
         snippet = " ".join(s.text for s in spans[:6]).strip() or "Sample Radiology Paper"
         materialize = True
     else:
-        pdf_path = None
+        from PIL import Image
+
+        synth_pdf = tmp_path / f"{name}_synth.pdf"
+        Image.new("RGB", (600, 800), "white").save(synth_pdf, "PDF")
+        pdf_path = synth_pdf
         page_w, page_h = 1200, 1600
         snippet = "Diagnostic Accuracy of Automated Imaging Triage"
-        materialize = False
+        materialize = True
 
     payload = {
         "blocks": [
