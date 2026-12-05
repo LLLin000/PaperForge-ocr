@@ -12,7 +12,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 SRC_PKG = REPO_ROOT / "src" / "paperforge_ocr"
 
 _PERSONAL_PATH_RE = re.compile(
-    r"(C:[\\/]+Users[\\/]+Lin|D:[\\/]+L[\\/]+OB|D:[\\/]+L[\\/]+Med|D:[\\/]+Zotero-Vault)",
+    r"([A-Za-z]:[\\/]+Users[\\/]+[^\\/\s\"']+|/Users/[^/\s\"']+|/home/[^/\s\"']+|[A-Za-z]:[\\/]+L[\\/]+|Zotero-Vault)",
     re.IGNORECASE,
 )
 _SECRET_RE = re.compile(r"(sk-[A-Za-z0-9]{20,}|AIza[0-9A-Za-z\-_]{35})")

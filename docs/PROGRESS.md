@@ -1,7 +1,7 @@
 # PaperForge-ocr Progress Log
 
 ## 2026-12-04 — Phase 0: Repository Bootstrap (Verified & Complete)
-- Initialized standalone `D:\L\AI\PaperForge-ocr` repository with `Apache-2.0` license.
+- Initialized standalone `PaperForge-ocr` repository with `Apache-2.0` license.
 - Configured `pyproject.toml` (`pypdfium2>=5.0`, `numpy>=1.26`, `onnxruntime>=1.18`, `pillow>=10.0`; optional `[pymupdf]`, `[dev]`, `[ml]` extras).
 - Added `.gitignore`, concise `README.md`, `.github/workflows/ci.yml`, `src/paperforge_ocr/__init__.py`, and frozen baseline metrics in `docs/baseline_metrics.json`.
 ## 2026-12-04 — Phase 1 / W1-2: PdfiumBackend + Evidence + Providers (Verified & Complete)
