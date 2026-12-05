@@ -47,6 +47,7 @@ jobs:
       - name: Build deterministic release wheel
         id: build
         run: |
+          mkdir -p dist
           python scripts/build_release_wheel.py --outdir dist --json > dist/release-meta.json
           cat dist/release-meta.json
           python - <<'PY'
