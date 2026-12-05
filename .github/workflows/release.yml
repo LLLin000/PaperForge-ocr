@@ -1,0 +1,136 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      publish_pypi:
+        description: "Publish wheel to PyPI via OIDC Trusted Publishing"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-verify:
+    runs-on: ubuntu-latest
+    outputs:
+      wheel_filename: ${{ steps.build.outputs.wheel_filename }}
+      wheel_sha256: ${{ steps.build.outputs.wheel_sha256 }}
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install build and dev dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install build
+          pip install -e ".[dev]"
+
+      - name: Run ruff lint
+        run: ruff check src tests benchmarks ml scripts
+
+      - name: Run pytest
+        run: pytest -v
+
+      - name: Build deterministic release wheel
+        id: build
+        run: |
+          python scripts/build_release_wheel.py --outdir dist --json > dist/release-meta.json
+          cat dist/release-meta.json
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          meta = json.loads(Path("dist/release-meta.json").read_text(encoding="utf-8"))
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"wheel_filename={meta['wheel_filename']}\n")
+              fh.write(f"wheel_sha256={meta['wheel_sha256']}\n")
+          PY
+        shell: bash
+
+      - name: Verify isolated-venv wheel smoke test
+        run: |
+          python -m venv "${RUNNER_TEMP}/smoke-venv"
+          "${RUNNER_TEMP}/smoke-venv/bin/pip" install --upgrade pip
+          "${RUNNER_TEMP}/smoke-venv/bin/pip" install "dist/${{ steps.build.outputs.wheel_filename }}"
+          "${RUNNER_TEMP}/smoke-venv/bin/paperforge-ocr" doctor --json | tee "${RUNNER_TEMP}/doctor.json"
+          "${RUNNER_TEMP}/smoke-venv/bin/paperforge-ocr" providers --json | tee "${RUNNER_TEMP}/providers.json"
+          python - "${RUNNER_TEMP}/doctor.json" "${RUNNER_TEMP}/providers.json" <<'PY'
+          import json, sys
+          from pathlib import Path
+          doctor = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+          providers = json.loads(Path(sys.argv[2]).read_text(encoding="utf-8"))
+          assert doctor["status"] == "ok", doctor
+          assert doctor["models"]["ok"] is True, doctor["models"]
+          assert len(providers["providers"]) >= 3, providers
+          PY
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: paperforge-ocr-dist
+          path: |
+            dist/*.whl
+            dist/checksums.txt
+
+  github-release:
+    needs: build-and-verify
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: paperforge-ocr-dist
+          path: dist
+
+      - name: Verify checksums
+        working-directory: dist
+        run: sha256sum -c checksums.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/*.whl
+            dist/checksums.txt
+
+  publish-pypi:
+    needs: build-and-verify
+    if: >-
+      (github.event_name == 'workflow_dispatch' && inputs.publish_pypi == true) ||
+      (startsWith(github.ref, 'refs/tags/v') && vars.ENABLE_PYPI_PUBLISH == 'true')
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/paperforge-ocr
+    permissions:
+      id-token: write
+
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: paperforge-ocr-dist
+          path: dist
+
+      - name: Publish wheel to PyPI via OIDC
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist
