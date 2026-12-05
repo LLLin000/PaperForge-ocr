@@ -14,9 +14,9 @@ from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from paperforge_ocr.evidence.blueprint import xy_cut_plus_order
+from paperforge_ocr.evidence.blueprint import is_layout_chrome_block, xy_cut_plus_order
 from paperforge_ocr.ir.geometry import BBox, CoordinateSpace
-from paperforge_ocr.ir.layers import LayoutOrderCandidate
+from paperforge_ocr.ir.layers import LayoutOrderCandidate, PageVectorLayout
 
 _BOX_HEADING_PATTERN = re.compile(r"^(?:Box\s+\d+|Key\s+insights)\b", re.IGNORECASE)
 _BOX_BODY_ROLES = frozenset({"backmatter_body", "body_paragraph", "unknown_structural"})
@@ -110,11 +110,37 @@ def _group_atomic_containers(ordered: list[Any], page_height: float) -> list[Any
     return out
 
 
+def _split_chrome_blocks(
+    blocks: Sequence[Any],
+    page_height: float,
+) -> tuple[list[Any], list[Any], list[Any]]:
+    """Separate non-content chrome blocks into (top_chrome, content, bottom_chrome)."""
+    top_items: list[tuple[float, float, int, Any]] = []
+    bot_items: list[tuple[float, float, int, Any]] = []
+    content: list[Any] = []
+    half_h = page_height * 0.5
+    for idx, blk in enumerate(blocks):
+        if not is_layout_chrome_block(blk):
+            content.append(blk)
+            continue
+        bb = _bbox_tuple(blk)
+        if bb is None:
+            bot_items.append((float("inf"), float("inf"), idx, blk))
+        elif 0.5 * (bb[1] + bb[3]) < half_h:
+            top_items.append((bb[1], bb[0], idx, blk))
+        else:
+            bot_items.append((bb[1], bb[0], idx, blk))
+    top_items.sort(key=lambda t: (t[0], t[1], t[2]))
+    bot_items.sort(key=lambda t: (t[0], t[1], t[2]))
+    return [t[3] for t in top_items], content, [t[3] for t in bot_items]
+
+
 def order_page_blocks(
     blocks: Sequence[Any],
     *,
     page_width: float | None = None,
     page_height: float | None = None,
+    vlayout: PageVectorLayout | None = None,
 ) -> list[Any]:
     """Order blocks on a single page using XY-Cut++ and container-atomic grouping."""
     if len(blocks) <= 1:
@@ -124,12 +150,20 @@ def order_page_blocks(
     pw = float(page_width or inferred_w)
     ph = float(page_height or inferred_h)
 
-    ordered = xy_cut_plus_order(blocks, page_width=pw, page_height=ph)
-    return _group_atomic_containers(ordered, ph)
+    top_chrome, content, bot_chrome = _split_chrome_blocks(blocks, ph)
+    ordered_content = (
+        xy_cut_plus_order(content, page_width=pw, page_height=ph, vlayout=vlayout)
+        if len(content) > 1
+        else content
+    )
+    grouped_content = _group_atomic_containers(ordered_content, ph)
+    return top_chrome + grouped_content + bot_chrome
 
 
 def order_document_blocks(
     blocks: Sequence[Any],
+    *,
+    vlayouts_by_page: Mapping[int, PageVectorLayout] | None = None,
 ) -> tuple[list[Any], tuple[LayoutOrderCandidate, ...]]:
     """Order blocks page-by-page across an entire document and emit L3 LayoutOrderCandidates."""
     if not blocks:
@@ -146,11 +180,14 @@ def order_document_blocks(
     for pg in sorted(by_page):
         pblocks = by_page[pg]
         pw, ph = _page_dims(pblocks)
-        ordered_pg = order_page_blocks(pblocks, page_width=pw, page_height=ph)
+        vl = vlayouts_by_page.get(pg) if vlayouts_by_page else None
+        ordered_pg = order_page_blocks(pblocks, page_width=pw, page_height=ph, vlayout=vl)
         ordered_all.extend(ordered_pg)
 
         col_xs = []
         for b in ordered_pg:
+            if is_layout_chrome_block(b):
+                continue
             bb = _bbox_tuple(b)
             if bb is not None and (bb[2] - bb[0]) < pw * 0.52:
                 col_xs.append(0 if (bb[0] + bb[2]) * 0.5 < pw * 0.5 else 1)
@@ -241,6 +278,8 @@ def merge_box_content(blocks: list[dict[str, Any]]) -> None:
 
     ordered = sorted(blocks, key=lambda item: (int(item.get("page") or 0), _y_top(item), str(item.get("block_id") or "")))
     for block in ordered:
+        if "_container_text" in block:
+            continue
         text = str(block.get("text") or "").strip()
         if not _BOX_HEADING_PATTERN.match(text):
             continue

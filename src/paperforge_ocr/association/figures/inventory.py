@@ -1177,60 +1177,321 @@ def _cross_type_arbitration(
     }
 
 
+def _table_asset_keys(table: dict[str, Any]) -> list[tuple[int, str]]:
+    """Collect all ``(page, block_id)`` keys owned by ``table`` across primary + segment refs."""
+    keys: list[tuple[int, str]] = []
+    seen: set[tuple[int, str]] = set()
+    abid = table.get("asset_block_id")
+    if abid and table.get("has_asset", True):
+        segs = table.get("segments") or []
+        seg_page = segs[0].get("page") if segs and isinstance(segs[0], dict) else None
+        raw_ap = table.get("asset_page")
+        ap = int(raw_ap) if raw_ap is not None else (int(seg_page) if seg_page is not None else (resource_page(table) or 0))
+        key = (ap, str(abid))
+        keys.append(key)
+        seen.add(key)
+    for seg in table.get("segments") or ():
+        if not isinstance(seg, dict):
+            continue
+        sbid = seg.get("asset_block_id")
+        if not sbid:
+            continue
+        sp = seg.get("page") if seg.get("page") is not None else resource_page(table)
+        key = (int(sp or 0), str(sbid))
+        if key not in seen:
+            keys.append(key)
+            seen.add(key)
+    return keys
+
+
+def _strip_asset_from_figure(
+    fig: dict[str, Any],
+    target_key: tuple[int, str],
+) -> bool:
+    """Remove ``target_key`` from ``fig``; return True if ``fig`` still owns >=1 asset."""
+    default_page = _figure_asset_page(fig)
+    remaining_assets: list[dict[str, Any]] = []
+    for asset in fig.get("matched_assets") or ():
+        if not isinstance(asset, dict):
+            continue
+        bid = str(asset.get("block_id") or "")
+        ap = int(asset.get("page") if asset.get("page") is not None else default_page)
+        if (ap, bid) == target_key:
+            continue
+        remaining_assets.append(asset)
+    fig["matched_assets"] = remaining_assets
+
+    fig_page = resource_page(fig) or 0
+    asset_pages = [int(p) for p in (fig.get("asset_pages") or ()) if p is not None]
+    default_id_page = asset_pages[0] if len(asset_pages) == 1 else fig_page
+    remaining_ids: list[str] = []
+    if remaining_assets:
+        remaining_ids = [str(a.get("block_id")) for a in remaining_assets if a.get("block_id") is not None]
+    else:
+        for bid_raw in fig.get("asset_block_ids") or ():
+            bid = str(bid_raw or "")
+            if not bid:
+                continue
+            if (default_id_page, bid) == target_key:
+                continue
+            remaining_ids.append(bid)
+    fig["asset_block_ids"] = list(dict.fromkeys(remaining_ids))
+
+    if fig.get("consumed_block_ids"):
+        fig["consumed_block_ids"] = [
+            bid
+            for bid in fig["consumed_block_ids"]
+            if (default_id_page, str(bid)) != target_key
+        ]
+
+    boxes = [
+        a["bbox"]
+        for a in remaining_assets
+        if isinstance(a.get("bbox"), list) and len(a["bbox"]) >= 4
+    ]
+    if boxes:
+        fig["cluster_bbox"] = cluster_bbox(boxes)
+    elif not remaining_ids:
+        fig["cluster_bbox"] = []
+    if remaining_assets:
+        fig["asset_pages"] = sorted(
+            {int(a.get("page") or default_page) for a in remaining_assets if (a.get("page") or default_page)}
+        )
+    return bool(remaining_assets or fig["asset_block_ids"])
+
+
+def _strip_key_from_aux_inventories(
+    asset_key: tuple[int, str],
+    winner: str,
+    figure_inventory: dict[str, Any],
+    table_inventory: dict[str, Any],
+) -> None:
+    """Strip an arbitrated asset from unmatched/held/ambiguous buckets and losing ledger snapshot."""
+    pg, bid = asset_key
+    for bucket_name in ("unmatched_assets", "ambiguous_figures", "held_figures"):
+        bucket = figure_inventory.get(bucket_name)
+        if not isinstance(bucket, list):
+            continue
+        if bucket_name == "unmatched_assets":
+            figure_inventory[bucket_name] = [
+                a
+                for a in bucket
+                if (int(resource_page(a) or 0), str(a.get("block_id", ""))) != asset_key
+            ]
+        else:
+            for item in bucket:
+                if isinstance(item, dict) and (item.get("matched_assets") or item.get("asset_block_ids")):
+                    _strip_asset_from_figure(item, asset_key)
+
+    for bucket_name in ("unmatched_assets", "ambiguous_tables", "held_tables"):
+        bucket = table_inventory.get(bucket_name)
+        if not isinstance(bucket, list):
+            continue
+        if bucket_name == "unmatched_assets":
+            table_inventory[bucket_name] = [
+                a
+                for a in bucket
+                if (int(resource_page(a) or 0), str(a.get("block_id", ""))) != asset_key
+            ]
+        else:
+            for item in bucket:
+                if isinstance(item, dict) and asset_key in _table_asset_keys(item):
+                    _withdraw_table_asset(
+                        item,
+                        old_block_id=bid,
+                        evidence={"winner": winner},
+                        reason=f"stripped_after_{winner}_win",
+                    )
+
+    ledger_key = f"{pg}:{bid}"
+    losing_inv = table_inventory if winner == "figure" else figure_inventory
+    snap = losing_inv.get("ledger_snapshot")
+    if isinstance(snap, dict) and isinstance(snap.get("asset_owners"), dict):
+        snap["asset_owners"].pop(ledger_key, None)
+
+
+def _resolve_tie_winner(
+    fig: dict[str, Any],
+    table: dict[str, Any],
+    asset_id: tuple[int, str],
+    structured: list[dict[str, Any]] | None,
+) -> str:
+    """Deterministic tie-breaker when strengths & gap arbitration leave a tie (never dual-own)."""
+    blocks = _blocks_by_key(structured) if structured else {}
+    page, asset_block_id = asset_id
+    asset = blocks.get((page, str(asset_block_id)))
+    if asset is not None:
+        raw_label = str(asset.get("raw_label") or "").lower()
+        text_low = str(asset.get("text") or "").lower()
+        if raw_label in {"table", "table_image"} and "<img" not in text_low:
+            return "table"
+        if raw_label in {"image", "chart", "figure", "figure_title"}:
+            return "figure"
+        height = float(asset.get("page_height", 0) or 0)
+        fig_cap = blocks.get((int(fig.get("legend_page") or resource_page(fig) or 0), str(fig.get("legend_block_id", ""))))
+        tbl_cap = blocks.get((resource_page(table) or 0, str(table.get("caption_block_id", ""))))
+        fgap = _edge_gap(fig_cap, asset, height)
+        tgap = _edge_gap(tbl_cap, asset, height)
+        if fgap is not None and tgap is not None and abs(fgap - tgap) > 1e-4:
+            return "figure" if fgap < tgap else "table"
+    f_score = float((fig.get("match_score") or {}).get("score", 0.0) or 0.0)
+    t_score = float((table.get("match_score") or {}).get("score", 0.0) or 0.0)
+    if abs(f_score - t_score) > 1e-4:
+        return "figure" if f_score >= t_score else "table"
+    return "figure"
+
+
 def resolve_media_asset_conflicts(
     figure_inventory: dict[str, Any],
     table_inventory: dict[str, Any],
     *,
     structured: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
-    """Arbitrate shared assets between figure and table inventories."""
+    """Arbitrate shared assets between figure and table inventories with zero dual-ownership."""
     resolutions: list[dict[str, Any]] = []
-    tables_by_asset = {
-        (resource_page(t) or 0, str(t.get("asset_block_id", ""))): t
-        for t in table_inventory.get("tables", [])
-        if t.get("has_asset") and t.get("asset_block_id")
-    }
+    tables_by_asset: dict[tuple[int, str], list[dict[str, Any]]] = {}
+    for tbl in table_inventory.get("tables", []):
+        if not isinstance(tbl, dict) or not tbl.get("has_asset"):
+            continue
+        for tkey in _table_asset_keys(tbl):
+            tables_by_asset.setdefault(tkey, []).append(tbl)
 
     kept_figures: list[dict[str, Any]] = []
+    blocks_map = _blocks_by_key(structured) if structured else {}
+
     for fig in figure_inventory.get("matched_figures", []):
-        asset_ids = [
-            (resource_page(fig) or 0, str(bid))
-            for bid in fig.get("asset_block_ids", [])
-            if bid is not None
-        ]
-        conflict_id = next((aid for aid in asset_ids if aid in tables_by_asset), None)
-        if conflict_id is None:
+        fig_keys = sorted(_matched_asset_keys(fig))
+        conflicts_for_fig = [k for k in fig_keys if k in tables_by_asset]
+        if not conflicts_for_fig:
             kept_figures.append(fig)
             continue
 
-        table = tables_by_asset[conflict_id]
-        table_strength = _table_ownership_strength(table)
-        figure_strength = _figure_ownership_strength(fig)
+        fig_survives = True
+        for conflict_id in conflicts_for_fig:
+            for table in list(tables_by_asset.get(conflict_id, [])):
+                if conflict_id not in _table_asset_keys(table):
+                    continue
+                table_strength = _table_ownership_strength(table)
+                figure_strength = _figure_ownership_strength(fig)
 
-        if table_strength > figure_strength:
-            resolutions.append({"page": conflict_id[0], "block_id": conflict_id[1], "winner": "table"})
-            continue
-        if figure_strength > table_strength:
-            resolutions.append({"page": conflict_id[0], "block_id": conflict_id[1], "winner": "figure"})
-            table["has_asset"] = False
-            table["asset_block_id"] = None
-            kept_figures.append(fig)
-            continue
+                winner: str | None = None
+                resolution_record: dict[str, Any] | None = None
+                if table_strength > figure_strength:
+                    winner = "table"
+                    resolution_record = {
+                        "page": conflict_id[0],
+                        "block_id": conflict_id[1],
+                        "winner": "table",
+                    }
+                elif figure_strength > table_strength:
+                    winner = "figure"
+                    _withdraw_table_asset(
+                        table,
+                        old_block_id=conflict_id[1],
+                        evidence={"figure_strength": figure_strength, "table_strength": table_strength},
+                        reason="figure_strength_exceeds_table",
+                    )
+                    resolution_record = {
+                        "page": conflict_id[0],
+                        "block_id": conflict_id[1],
+                        "winner": "figure",
+                    }
+                else:
+                    tie = (
+                        _cross_type_arbitration(
+                            fig, table, conflict_id, structured, figure_inventory, table_inventory
+                        )
+                        if structured
+                        else None
+                    )
+                    if tie is not None:
+                        winner = str(tie.get("winner") or "figure")
+                        resolution_record = tie
+                    else:
+                        winner = _resolve_tie_winner(fig, table, conflict_id, structured)
+                        if winner == "figure":
+                            _withdraw_table_asset(
+                                table,
+                                old_block_id=conflict_id[1],
+                                evidence={"tie_breaker": "cross_type_tie"},
+                                reason="cross_type_conflict_tie_figure_wins",
+                            )
+                        resolution_record = {
+                            "page": conflict_id[0],
+                            "block_id": conflict_id[1],
+                            "winner": winner,
+                            "reason": "cross_type_tie_resolved",
+                        }
 
-        tie = (
-            _cross_type_arbitration(fig, table, conflict_id, structured, figure_inventory, table_inventory)
-            if structured
-            else None
-        )
-        if tie is not None:
-            resolutions.append(tie)
+                if resolution_record is not None:
+                    resolutions.append(resolution_record)
+
+                if winner == "table":
+                    fig_survives = _strip_asset_from_figure(fig, conflict_id)
+                    blk = blocks_map.get(conflict_id)
+                    if blk is not None and blk.get("role") == "figure_asset":
+                        blk["role"] = "table_html"
+                        if blk.get("role_candidate") == "figure_asset":
+                            blk["role_candidate"] = "table_html"
+                else:
+                    tables_by_asset.pop(conflict_id, None)
+
+                _strip_key_from_aux_inventories(conflict_id, winner, figure_inventory, table_inventory)
+                if not fig_survives:
+                    break
+
+            if not fig_survives:
+                break
+
+        if fig_survives:
             kept_figures.append(fig)
-            continue
-        kept_figures.append(fig)
+        elif fig.get("legend_block_id"):
+            fig["association_status"] = "HOLD"
+            fig["hold_reason"] = "lost_cross_type_asset_conflict"
+            figure_inventory.setdefault("held_figures", []).append(fig)
+            unmatched = figure_inventory.setdefault("unmatched_legends", [])
+            leg_page = int(fig.get("legend_page") or resource_page(fig) or 0)
+            leg_bid = str(fig.get("legend_block_id") or "")
+            if not any(
+                int(u.get("page") or 0) == leg_page and str(u.get("block_id") or "") == leg_bid
+                for u in unmatched
+            ):
+                unmatched.append({"block_id": leg_bid, "page": leg_page, "text": fig.get("text", "")})
 
     figure_inventory["matched_figures"] = kept_figures
+    figure_inventory["official_figure_count"] = len(kept_figures)
     figure_inventory["ownership_resolutions"] = resolutions
+    table_inventory["official_table_count"] = len(
+        [
+            t
+            for t in table_inventory.get("tables", [])
+            if isinstance(t, dict) and t.get("has_asset") and not t.get("is_continuation")
+        ]
+    )
     return resolutions
+
+
+def _collect_table_withdrawals(table_inventory: dict[str, Any]) -> list[dict[str, Any]]:
+    withdrawals: list[dict[str, Any]] = []
+    for table in table_inventory.get("tables", []):
+        switch = table.get("asset_switch") or {}
+        previous = switch.get("from") or {}
+        old_block_id = previous.get("asset_block_id")
+        if not old_block_id or (switch.get("to") or {}).get("asset_block_id"):
+            continue
+        tpage = resource_page(table) or 0
+        withdrawals.append(
+            {
+                "page": tpage,
+                "block_id": str(old_block_id),
+                "asset_page_id": [tpage, str(old_block_id)],
+                "conflict_type": "ownership_withdrawn",
+                "owners": ["figure"],
+                "caption_block_id": str(table.get("caption_block_id", "")),
+                "reason": switch.get("reason", ""),
+            }
+        )
+    return withdrawals
 
 
 def _build_ownership_conflicts(
@@ -1249,29 +1510,14 @@ def _build_ownership_conflicts(
                 "owners": ["figure", "table"],
             }
         )
-    for table in table_inventory.get("tables", []):
-        switch = table.get("asset_switch") or {}
-        previous = switch.get("from") or {}
-        old_block_id = previous.get("asset_block_id")
-        if not old_block_id or (switch.get("to") or {}).get("asset_block_id"):
-            continue
-        tpage = resource_page(table) or 0
-        conflicts.append(
-            {
-                "page": tpage,
-                "block_id": str(old_block_id),
-                "asset_page_id": [tpage, str(old_block_id)],
-                "conflict_type": "ownership_withdrawn",
-                "owners": ["figure"],
-                "caption_block_id": str(table.get("caption_block_id", "")),
-                "reason": switch.get("reason", ""),
-            }
-        )
     return conflicts
 
 
 def attach_ownership_conflicts(figure_inventory: dict[str, Any], table_inventory: dict[str, Any]) -> None:
     figure_inventory["ownership_conflicts"] = _build_ownership_conflicts(figure_inventory, table_inventory)
+    withdrawals = _collect_table_withdrawals(table_inventory)
+    if withdrawals:
+        figure_inventory["ownership_withdrawals"] = withdrawals
 
 
 def write_back_figure_roles(inventory: dict[str, Any], structured_blocks: list[dict[str, Any]]) -> None:
@@ -1288,6 +1534,8 @@ def write_back_figure_roles(inventory: dict[str, Any], structured_blocks: list[d
                 if block.get("block_id") == asset_bid and resource_page(block) == asset_page:
                     if block.get("role") in {"media_asset", "figure_asset"}:
                         block["role"] = "figure_asset"
+                    if block.get("role_candidate") in {"media_asset", "figure_asset"}:
+                        block["role_candidate"] = "figure_asset"
                     break
 
 
@@ -1416,6 +1664,38 @@ def _figure_asset_page(mf: dict[str, Any]) -> int:
     return resource_page(mf) or 0
 
 
+def _figure_asset_pages(mf: dict[str, Any]) -> list[int]:
+    pages: list[int] = []
+    for asset in mf.get("matched_assets") or ():
+        if isinstance(asset, dict) and asset.get("page") is not None:
+            pg = int(asset.get("page") or 0)
+            if pg > 0 and pg not in pages:
+                pages.append(pg)
+    for p in mf.get("asset_pages") or ():
+        if p is not None:
+            pg = int(p)
+            if pg > 0 and pg not in pages:
+                pages.append(pg)
+    if not pages:
+        pg = resource_page(mf) or 0
+        if pg > 0:
+            pages.append(pg)
+    return pages
+
+
+def _figure_page_region_bbox(mf: dict[str, Any], page: int) -> list[float] | None:
+    page_asset_boxes = [
+        a["bbox"]
+        for a in mf.get("matched_assets") or ()
+        if isinstance(a, dict)
+        and (a.get("page") is None or int(a.get("page") or 0) == page)
+        and len(a.get("bbox") or ()) >= 4
+    ]
+    if page_asset_boxes:
+        return cluster_bbox(page_asset_boxes)
+    return _figure_region_bbox(mf)
+
+
 def _matched_asset_keys(mf: dict[str, Any]) -> set[tuple[int, str]]:
     keys: set[tuple[int, str]] = set()
     default_page = _figure_asset_page(mf)
@@ -1438,8 +1718,7 @@ def tag_figure_contained_text(
     pages = {p for b in blocks if (p := resource_page(b)) is not None}
     matched_by_page: dict[int, list[dict[str, Any]]] = {}
     for mf in matched_figures:
-        p = _figure_asset_page(mf)
-        if p:
+        for p in _figure_asset_pages(mf):
             matched_by_page.setdefault(p, []).append(mf)
 
     for page in sorted(pages):
@@ -1447,10 +1726,10 @@ def tag_figure_contained_text(
         figure_regions: list[tuple[str, list[float], str]] = []
         covered_asset_keys: set[tuple[int, str]] = set()
         for mf in matched_by_page.get(page, []):
-            region = _figure_region_bbox(mf)
+            region = _figure_page_region_bbox(mf, page)
             if region:
                 figure_regions.append(("matched", region, str(mf.get("figure_id", ""))))
-                covered_asset_keys |= _matched_asset_keys(mf)
+                covered_asset_keys |= {k for k in _matched_asset_keys(mf) if k[0] == page}
         page_width = max((float(b.get("page_width") or 0.0) for b in page_blocks), default=0.0)
         page_height = max((float(b.get("page_height") or 0.0) for b in page_blocks), default=0.0)
         for cr in _validated_container_regions(page_blocks, page_width, page_height):

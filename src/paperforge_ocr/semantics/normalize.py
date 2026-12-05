@@ -44,6 +44,7 @@ def _sync_render_index_defaults(rows: list[dict[str, Any]]) -> None:
         "non_body_insert",
         "structured_insert",
         "author_bio_asset",
+        "figure_inner_text",
         "formula_number",
         "ocr_raw_error",
         "unknown_structural",

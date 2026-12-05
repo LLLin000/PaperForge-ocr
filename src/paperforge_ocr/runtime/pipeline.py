@@ -42,7 +42,7 @@ from paperforge_ocr.ir.layers import (
     ResolvedTable,
 )
 from paperforge_ocr.ir.schema import to_dict
-from paperforge_ocr.layout import order_document_blocks
+from paperforge_ocr.layout import merge_box_content, order_document_blocks
 from paperforge_ocr.materialization import extract_and_write_objects
 from paperforge_ocr.pdf import PdfDocumentHandle, get_pdf_backend
 from paperforge_ocr.providers import resolve_provider
@@ -463,8 +463,9 @@ def derive_document(
             backfill_span_metadata_from_pdf(working_blocks, pdf_file, doc_handle=doc_handle)
             backfill_missing_text_from_pdf(working_blocks, pdf_file, doc_handle=doc_handle)
 
-        # 3. Deterministic seed roles + fast XY-Cut++ layout ordering
+        # 3. Deterministic seed roles + container tagging + fast XY-Cut++ layout ordering
         seeded = assign_seed_roles(working_blocks)
+        merge_box_content(seeded)
         ordered, _layout_candidates = order_document_blocks(seeded)
 
         # 4. Arbiter initialization & pre_match_normalize

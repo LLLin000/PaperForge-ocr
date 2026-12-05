@@ -10,8 +10,29 @@ import re
 from typing import Any
 
 _HEADING_ROLES = frozenset({"section_heading", "subsection_heading", "sub_subsection_heading"})
+_NON_ABSTRACT_ROLES = frozenset(
+    {
+        "frontmatter_noise",
+        "noise",
+        "page_header",
+        "page_footer",
+        "watermark",
+        "figure_inner_text",
+        "author_bio_asset",
+    }
+)
 _EXCLUDED_FRONTMATTER_SEED_ROLES = frozenset(
-    {"authors", "email", "affiliation", "doi", "correspondence", "highlights", "author_contribution", "data_availability"}
+    {
+        "authors",
+        "email",
+        "affiliation",
+        "doi",
+        "correspondence",
+        "highlights",
+        "author_contribution",
+        "data_availability",
+        *_NON_ABSTRACT_ROLES,
+    }
 )
 _EXCLUDED_FRONTMATTER_PREFIXES = (
     "doi", "submitted", "accepted", "published", "open access",
@@ -69,12 +90,18 @@ def _artifact_block_id(block: dict[str, Any], duplicate_ids: set[str]) -> str | 
     return bid
 
 
+def _effective_role(block: dict[str, Any]) -> str:
+    return str(block.get("role") or block.get("seed_role") or "")
+
+
 def _group_abstract_islands(blocks: list[dict[str, Any]], duplicate_ids: set[str]) -> list[list[tuple[int, str | int | None]]]:
     islands: list[list[tuple[int, str | int | None]]] = []
     current: list[tuple[int, str | int | None]] | None = None
     prev_page: int | None = None
     for idx, block in enumerate(blocks):
-        if block.get("seed_role") != "abstract_body" and block.get("role") != "abstract_body":
+        if not block.get("render_default", True):
+            continue
+        if _effective_role(block) != "abstract_body":
             continue
         page = int(block.get("page", 0) or 0)
         if current is None or (prev_page is not None and page - prev_page > 1):
@@ -182,12 +209,14 @@ def build_document_abstract_span(
         if int(block.get("page", 0) or 0) != heading_page:
             break
         block_id = _artifact_block_id(block, duplicate_ids)
-        seed_role = block.get("seed_role", "")
+        eff_role = _effective_role(block)
         text = str(block.get("text", "") or "").strip().lower()
         if block_id in support_ids:
             excluded.insert(0, block_id)
             continue
-        if seed_role in {"abstract_body", "body_paragraph"} and text and not any(
+        if not block.get("render_default", True) or eff_role in _NON_ABSTRACT_ROLES:
+            break
+        if eff_role in {"abstract_body", "body_paragraph"} and text and not any(
             text.startswith(w)
             for w in ("keywords", "key words", "highlights", "palabras clave", "mots clés", "schlagwörter")
         ):
@@ -216,20 +245,24 @@ def build_document_abstract_span(
             break
         raw_text = str(block.get("text", "") or "").strip()
         text = raw_text.lower()
-        seed_role = block.get("seed_role") or block.get("role") or ""
-        if seed_role in {"reference_heading", "reference_item"}:
+        eff_role = _effective_role(block)
+        if eff_role in {"reference_heading", "reference_item"}:
             stop_reason = "reference_zone"
             break
-        if body_ids and seed_role in {"figure_caption", "table_caption"}:
+        if body_ids and eff_role in {"figure_caption", "table_caption"}:
             stop_reason = "object_caption"
             break
         if body_ids and text in {"case report", "case presentation", "case description", "clinical case"}:
             stop_reason = "section_heading"
             break
-        if seed_role in _EXCLUDED_FRONTMATTER_SEED_ROLES or text.startswith(_EXCLUDED_FRONTMATTER_PREFIXES):
+        if (
+            not block.get("render_default", True)
+            or eff_role in _EXCLUDED_FRONTMATTER_SEED_ROLES
+            or text.startswith(_EXCLUDED_FRONTMATTER_PREFIXES)
+        ):
             excluded.append(block_id)
             continue
-        if seed_role in _HEADING_ROLES:
+        if eff_role in _HEADING_ROLES:
             stripped_h = _LEADING_SECTION_PREFIX_RE.sub("", text).strip()
             has_prefix = bool(_LEADING_SECTION_PREFIX_RE.match(text))
             is_sub = any(text == h or text.startswith(f"{h}:") or text.startswith(f"{h} ") for h in _STRUCTURED_ABSTRACT_HEADS)
@@ -258,11 +291,11 @@ def build_document_abstract_span(
             excluded.append(block_id)
             continue
         if any(text.startswith(h) for h in _STRUCTURED_ABSTRACT_HEADS):
-            if seed_role in {"section_heading", "subsection_heading", "abstract_body", "body_paragraph"}:
+            if eff_role in {"section_heading", "subsection_heading", "abstract_body", "body_paragraph"}:
                 if body_ids and abstract_chars >= _ABSTRACT_HARD_CHAR_LIMIT:
                     stop_reason = "char_limit"
                     break
-                if seed_role in _HEADING_ROLES:
+                if eff_role in _HEADING_ROLES:
                     seen_structured_subhead = True
                 if text.startswith(("conclusion", "结论")):
                     seen_conclusions = True
@@ -273,10 +306,10 @@ def build_document_abstract_span(
             break
         if main_ids and heading_page == 1 and block_page == heading_page and block_id not in main_ids:
             continue
-        if seed_role in accepted_inside:
+        if eff_role in accepted_inside:
             if body_ids and (
                 abstract_chars >= _ABSTRACT_HARD_CHAR_LIMIT
-                or (abstract_chars >= _ABSTRACT_SOFT_CHAR_LIMIT and seed_role != "abstract_body")
+                or (abstract_chars >= _ABSTRACT_SOFT_CHAR_LIMIT and eff_role != "abstract_body")
             ):
                 stop_reason = "char_limit"
                 break

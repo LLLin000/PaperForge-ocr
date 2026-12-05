@@ -42,13 +42,17 @@ _NON_RENDER_ROLES = frozenset(
         "non_body_insert",
         "structured_insert",
         "author_bio_asset",
+        "figure_inner_text",
         "formula_number",
         "ocr_raw_error",
         "unknown_structural",
     }
 )
 
-_PREPROOF_RE = re.compile(r"^(?:journal\s+)?pre-?proof\b", re.I)
+_PREPROOF_RE = re.compile(
+    r"^(?:(?:journal\s+)?pre-?proof\b|accepted\s+manuscript\b|just\s+accepted(?:\s+manuscript)?\b)",
+    re.I,
+)
 _ROMAN_TBL_CAP_RE = re.compile(
     r"^\s*(?:[Ss]upplementary\s+)?(?:[Tt]able|TABLE|[Tt][Bb][Ll]\.?|TBL\.?)\s+"
     r"(?:[IVXLCDM]{1,6})(?=\s*[:.\-–—]|\s+[A-Z0-9]|\s*$)"
@@ -62,7 +66,7 @@ _PANEL_LABEL_RE = re.compile(r"^\(?[A-Za-z]\)?[\.:]?$")
 _FRONTIERS_FIG_RE = re.compile(r"^FIGURE\s+\d+[A-Za-z]?\s*\|\s+.+", re.I)
 _CAPTION_DELIM_RE = re.compile(r"^\s*(?:supplementary\s+|extended\s+data\s+)?(?:figure|fig\.?)\s*[sS]?\d+[a-z]?\s*[.:|—–-]", re.I)
 _REF_HEAD_RE = re.compile(
-    r"^(?:references?(?:\s+and\s+(?:notes?|further\s+reading))?|bibliography|cited\s+references?|参考文献)\s*:?\s*$",
+    r"^(?:references?(?:\s+and\s+(?:notes?|further\s+reading))?|bibliography|cited\s+references?|works?\s+cited|literature\s+cited|reference\s+list|参考文献)\s*:?\s*$",
     re.I,
 )
 _REF_ITEM_RE = re.compile(
@@ -280,11 +284,13 @@ def assign_seed_role(
         return RoleAssignment("media_asset", 0.90, [f"media label: {raw_label}"])
     if raw_label in {"header", "header_image", "footer", "footer_image", "number"}:
         return RoleAssignment("noise", 0.90, [f"chrome label: {raw_label}"])
+    if raw_label == "aside_text" and x1 <= 0.14 and text and all(ch.isdigit() or ch.isspace() for ch in text):
+        return RoleAssignment("noise", 0.92, ["left-margin line numbers (aside_text)"])
     if raw_label == "reference_content":
         return RoleAssignment("reference_item", 0.85, ["reference_content raw_label"])
 
-    if _PREPROOF_RE.match(text) and (y0 < 0.06 or (page_num == 1 and raw_label == "paragraph_title")):
-        return RoleAssignment("frontmatter_noise", 0.95, ["journal pre-proof marker"])
+    if _PREPROOF_RE.match(text) and ((page_num == 1 and len(text) <= 80) or y0 < 0.06):
+        return RoleAssignment("frontmatter_noise", 0.95, ["journal pre-proof/accepted cover marker"])
 
     if text and _PANEL_LABEL_RE.match(text):
         return RoleAssignment("figure_inner_text", 0.88, [f"panel label: {text}"])
@@ -334,8 +340,22 @@ def assign_seed_role(
             return RoleAssignment("paper_title", 0.72, ["page-1 top paragraph_title"])
         return RoleAssignment(_heading_role_for_text(text), 0.78, [f"paragraph_title heading: {text[:50]}"])
 
-    if raw_label == "reference" or (_REF_ITEM_RE.match(text) and page_num >= 2):
-        return RoleAssignment("reference_item", 0.70, ["reference pattern"])
+    if raw_label == "reference":
+        return RoleAssignment("reference_item", 0.70, ["reference raw_label"])
+
+    if page_num >= 3 and _REF_ITEM_RE.match(text):
+        if len(pblocks) <= 1:
+            return RoleAssignment("reference_item", 0.70, ["reference pattern"])
+        ref_signals_on_page = 0
+        for ob in pblocks:
+            ob_rl = str(ob.get("block_label") or ob.get("raw_label") or "").strip().lower()
+            ob_txt = str(ob.get("block_content") or ob.get("text") or "").strip()
+            if ob_rl in {"reference", "reference_content"} or _REF_HEAD_RE.match(ob_txt):
+                ref_signals_on_page += 1
+            elif ob_rl in {"text", "content", ""} and _REF_ITEM_RE.match(ob_txt):
+                ref_signals_on_page += 1
+        if ref_signals_on_page >= 2:
+            return RoleAssignment("reference_item", 0.70, ["reference pattern"])
 
     if raw_label in {"text", "content", ""}:
         return RoleAssignment("body_paragraph", 0.65, ["default prose block"])

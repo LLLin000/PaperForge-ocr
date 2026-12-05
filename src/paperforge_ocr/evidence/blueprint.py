@@ -106,34 +106,61 @@ _RE_LEADING_SEC_NUM = re.compile(
     r"^\s*(?:\d+(?:\.\d+){0,3}\.?|[IVX]{1,4}\.|[A-Z]\.|第[一二三四五六七八九十\d]+[章节篇]|[一二三四五六七八九十]+[、.])\s+"
 )
 
-_MACRO_ZONES = ("FRONTMATTER", "ABSTRACT", "BODY", "REFERENCES", "BACKMATTER")
+_MACRO_ZONES = ("FRONTMATTER", "ABSTRACT", "BODY", "REFERENCES")
 _MACRO_TRANSITION_LOGP = {
     ("FRONTMATTER", "FRONTMATTER"): 0.0,
     ("FRONTMATTER", "ABSTRACT"): -0.4,
     ("FRONTMATTER", "BODY"): -0.8,
     ("FRONTMATTER", "REFERENCES"): -6.0,
-    ("FRONTMATTER", "BACKMATTER"): -6.0,
     ("ABSTRACT", "FRONTMATTER"): -3.5,
     ("ABSTRACT", "ABSTRACT"): 0.0,
     ("ABSTRACT", "BODY"): -0.3,
     ("ABSTRACT", "REFERENCES"): -5.5,
-    ("ABSTRACT", "BACKMATTER"): -5.5,
     ("BODY", "FRONTMATTER"): -7.0,
     ("BODY", "ABSTRACT"): -5.5,
     ("BODY", "BODY"): 0.0,
     ("BODY", "REFERENCES"): -0.6,
-    ("BODY", "BACKMATTER"): -1.2,
     ("REFERENCES", "FRONTMATTER"): -8.0,
     ("REFERENCES", "ABSTRACT"): -8.0,
-    ("REFERENCES", "BODY"): -3.0,
+    ("REFERENCES", "BODY"): -1.2,
     ("REFERENCES", "REFERENCES"): 0.0,
-    ("REFERENCES", "BACKMATTER"): -0.8,
-    ("BACKMATTER", "FRONTMATTER"): -8.0,
-    ("BACKMATTER", "ABSTRACT"): -8.0,
-    ("BACKMATTER", "BODY"): -3.5,
-    ("BACKMATTER", "REFERENCES"): -2.5,
-    ("BACKMATTER", "BACKMATTER"): 0.0,
 }
+
+_RE_COVER_P1_MARKER = re.compile(
+    r"(?:pre-?proof|just\s+accepted|accepted\s+manuscript|unedited\s+manuscript|"
+    r"manuscript\s+has\s+been\s+accepted|this\s+is\s+a\s+pdf\s+file\s+of\s+an?\s+(?:unedited\s+)?manuscript)",
+    re.I,
+)
+_RE_REF_HEADING_EXACT = re.compile(
+    r"^\s*(?:\d+(?:\.\d+)*\.?\s+)?(?:references?(?:\s+and\s+(?:notes?|further\s+reading))?|"
+    r"bibliography|cited\s+references?|works?\s+cited|literature\s+cited|reference\s+list|参考文献)\s*:?\s*$",
+    re.I,
+)
+_RE_POST_REF_SECTION_HEAD = re.compile(
+    r"^\s*(?:appendix(?:\s+[a-z0-9]+)?|supplementary(?:\s+(?:material|data|information))?|"
+    r"supporting\s+information|declarations?)\s*:?\s*$",
+    re.I,
+)
+_LAYOUT_CHROME_ROLES = frozenset(
+    {
+        "page_header",
+        "page_footer",
+        "noise",
+        "frontmatter_noise",
+        "watermark",
+        "formula_number",
+        "figure_inner_text",
+    }
+)
+_LAYOUT_CHROME_RAW_LABELS = frozenset(
+    {
+        "header",
+        "header_image",
+        "footer",
+        "footer_image",
+        "number",
+    }
+)
 
 
 def parse_pdf_native_hints_raw(
@@ -451,6 +478,7 @@ class BlueprintAnalysis:
     pdf_table_dest_pages: frozenset[int] = frozenset()
     total_pages: int = 1
     ref_start_page: int | None = None
+    has_cover_p1: bool = False
     native_hints: PdfNativeHints = field(default_factory=PdfNativeHints)
 
     def first_fig_mention_page(self, fig_num: int) -> int | None:
@@ -537,56 +565,88 @@ class BlueprintAnalysis:
         )
 
 
+def is_layout_chrome_block(block: Any) -> bool:
+    """Return True when block is non-content chrome/noise excluded from layout cuts."""
+    role = _b_role(block).lower()
+    if role in _LAYOUT_CHROME_ROLES:
+        return True
+    return _b_raw_label(block).lower() in _LAYOUT_CHROME_RAW_LABELS
+
+
+def detect_cover_page_one(blocks: Sequence[Any]) -> bool:
+    """Detect whether page 1 is a journal cover/pre-proof sheet without body sections."""
+    has_marker = False
+    for b in blocks:
+        if _b_page(b) != 1:
+            continue
+        role = _b_role(b)
+        if role in ("abstract_heading", "abstract_body", "section_heading"):
+            return False
+        txt = _b_text(b)
+        marker_sig = _b_get(b, "marker_signature")
+        marker_type = str(marker_sig.get("type") or "") if isinstance(marker_sig, Mapping) else ""
+        if marker_type == "preproof_marker" or _RE_COVER_P1_MARKER.search(txt):
+            has_marker = True
+    return has_marker
+
+
 def decode_macro_zones(
     blocks: Sequence[Any],
     *,
     chrome_keys: set[tuple[int, str]] | frozenset[tuple[int, str]] = frozenset(),
     total_pages: int = 1,
     ref_start_page: int | None = None,
+    has_cover_p1: bool | None = None,
 ) -> dict[tuple[int, str], str]:
-    """1D Viterbi decoder over the 5 monotone academic paper macro zones (<0.5 ms)."""
+    """1D Viterbi decoder over 4 academic paper macro zones (<0.5 ms)."""
     n_blocks = len(blocks)
     if n_blocks == 0:
         return {}
     n_states = len(_MACRO_ZONES)
     dp = [[-1e9] * n_states for _ in range(n_blocks)]
     back = [[0] * n_states for _ in range(n_blocks)]
-    max_pg = max(1, total_pages)
+    cover_p1 = detect_cover_page_one(blocks) if has_cover_p1 is None else bool(has_cover_p1)
 
     def _emission(b: Any, idx: int) -> list[float]:
         pg = _b_page(b)
+        eff_pg = max(1, pg - 1) if cover_p1 else pg
         bid = _b_id(b)
         role = _b_role(b)
         rc = _b_role_candidate(b)
         rl = _b_raw_label(b).lower()
         txt = _b_text(b).strip()
-        pg_ratio = pg / max_pg
-        e = [0.0, 0.0, 0.0, 0.0, 0.0]
+        e = [0.0, 0.0, 0.0, 0.0]
         if (pg, bid) in chrome_keys or role in ("noise", "page_header", "page_footer"):
             return e
         if rl in ("doc_title",) or role in ("paper_title", "authors", "affiliation", "frontmatter_noise"):
             e[0] += 3.5
         if rl == "abstract" or role in ("abstract_heading", "abstract_body") or rc in ("abstract_heading", "abstract_body"):
-            e[1] += 4.0 if pg <= 2 else 0.5
-        if re.match(r"^\s*(?:abstract|summary|lay\s+summary|摘要|摘\s*要)\b", txt, re.I) and len(txt) <= 40 and pg <= 2:
+            e[1] += 4.0 if eff_pg <= 2 else 0.5
+        if re.match(r"^\s*(?:abstract|summary|lay\s+summary|摘要|摘\s*要)\b", txt, re.I) and len(txt) <= 40 and eff_pg <= 2:
             e[1] += 3.5
+        is_ref_head = bool(_RE_REF_HEADING_EXACT.match(txt))
         if re.match(r"^\s*(?:1\.?\s+)?(?:introduction|background|引言|前言)\s*$", txt, re.I):
             e[2] += 4.5
-        if role in ("section_heading", "subsection_heading", "sub_subsection_heading", "body_paragraph"):
+        if role in ("section_heading", "subsection_heading", "sub_subsection_heading", "backmatter_heading", "backmatter_boundary_heading") and not is_ref_head:
+            e[2] += 2.2
+        elif (
+            role in ("body_paragraph", "unknown_structural")
+            and not is_ref_head
+            and len(txt) <= 80
+            and not txt.endswith(".")
+            and (RE_TOP_LEVEL_ANCHOR.match(txt) or _RE_POST_REF_SECTION_HEAD.match(txt))
+        ):
+            e[2] += 2.2
+        elif role in ("body_paragraph", "backmatter_body") and rl != "reference_content":
             e[2] += 1.2
         if role in ("reference_heading", "reference_item") or rl in ("reference", "reference_content"):
             e[3] += 4.5
-        if re.match(r"^\s*(?:references|bibliography|参考文献)\s*$", txt, re.I):
+        if is_ref_head:
             e[3] += 5.0
-        if role in ("backmatter_heading", "backmatter_body", "backmatter_boundary_heading", "author_bio", "author_bio_asset"):
-            e[4] += 3.5
-        if re.match(r"^\s*(?:appendix|supplementary|supporting\s+information|acknowledg|author\s+contributions|conflict|competing\s+interests|funding|data\s+availability)\b", txt, re.I) and len(txt) <= 80:
-            e[4] += 2.5 if pg_ratio >= 0.55 else 0.5
         if pg == 1 and idx < min(12, n_blocks):
             e[0] += 0.8
             e[3] -= 3.0
-            e[4] -= 2.5
-        elif pg >= 3:
+        elif eff_pg >= 3:
             e[0] -= 3.0
             e[1] -= 2.0
         if ref_start_page is not None:
@@ -597,7 +657,7 @@ def decode_macro_zones(
         return e
 
     em0 = _emission(blocks[0], 0)
-    init_bias = [0.6, 0.0, -0.3, -4.0, -4.0]
+    init_bias = [0.6, 0.0, -0.3, -4.0]
     for s in range(n_states):
         dp[0][s] = em0[s] + init_bias[s]
 
@@ -1092,11 +1152,13 @@ def build_document_blueprint(
                 if chosen_key is not None:
                     toc_heading_level_by_key[chosen_key] = _LVL_TO_ROLE.get(eff_lvl, "subsection_heading")
 
+    has_cover_p1 = detect_cover_page_one(blocks)
     macro_zone_by_key = decode_macro_zones(
         blocks,
         chrome_keys=chrome_keys,
         total_pages=total_pages,
         ref_start_page=ref_start_page,
+        has_cover_p1=has_cover_p1,
     )
 
     prelim = BlueprintAnalysis(
@@ -1129,6 +1191,7 @@ def build_document_blueprint(
         pdf_table_dest_pages=pdf_table_dest_pages,
         total_pages=total_pages,
         ref_start_page=ref_start_page,
+        has_cover_p1=has_cover_p1,
         native_hints=pdf_hints or PdfNativeHints(),
     )
     cont = detect_split_paragraph_continuations(blocks, prelim)
@@ -1140,6 +1203,8 @@ def xy_cut_plus_order(
     blocks: Sequence[Any],
     page_width: float = 1.0,
     page_height: float = 1.0,
+    *,
+    vlayout: PageVectorLayout | None = None,
 ) -> list[Any]:
     """XY-Cut++ hierarchical-mask reading order for multi-column/spanning/sidebar pages (<0.5 ms).
 
@@ -1148,36 +1213,62 @@ def xy_cut_plus_order(
     if len(blocks) <= 1:
         return list(blocks)
 
+    chrome_raw: list[tuple[int, tuple[float, float, float, float] | None, Any]] = []
     no_bbox: list[Any] = []
     indexed: list[tuple[int, float, float, float, float, Any]] = []
     max_x, max_y = float(page_width or 0.0), float(page_height or 0.0)
     for orig_i, b in enumerate(blocks):
         bb = _b_get(b, "bbox") or _b_get(b, "block_bbox")
+        coords: tuple[float, float, float, float] | None = None
         if isinstance(bb, BBox):
             if not bb.is_empty:
-                x0, y0, x1, y1 = bb.x0, bb.y0, bb.x1, bb.y1
-                max_x = max(max_x, x1)
-                max_y = max(max_y, y1)
-                indexed.append((orig_i, x0, y0, x1, y1, b))
-            else:
-                no_bbox.append(b)
-        elif isinstance(bb, (list, tuple)) and len(bb) >= 4 and float(bb[2]) > float(bb[0]) and float(bb[3]) > float(bb[1]):
-            x0, y0, x1, y1 = float(bb[0]), float(bb[1]), float(bb[2]), float(bb[3])
-            max_x = max(max_x, x1)
-            max_y = max(max_y, y1)
-            indexed.append((orig_i, x0, y0, x1, y1, b))
+                coords = (bb.x0, bb.y0, bb.x1, bb.y1)
+        elif (
+            isinstance(bb, (list, tuple))
+            and len(bb) >= 4
+            and float(bb[2]) > float(bb[0])
+            and float(bb[3]) > float(bb[1])
+        ):
+            coords = (float(bb[0]), float(bb[1]), float(bb[2]), float(bb[3]))
+
+        if coords is not None:
+            max_x = max(max_x, coords[2])
+            max_y = max(max_y, coords[3])
+
+        if is_layout_chrome_block(b):
+            chrome_raw.append((orig_i, coords, b))
+        elif coords is not None:
+            indexed.append((orig_i, coords[0], coords[1], coords[2], coords[3], b))
         else:
             no_bbox.append(b)
-    if len(indexed) <= 1:
-        return no_bbox + [t[5] for t in indexed]
 
     pw = max(1e-6, max_x)
     ph = max(1e-6, max_y)
+
+    top_chrome_items: list[tuple[float, float, int, Any]] = []
+    bot_chrome_items: list[tuple[float, float, int, Any]] = []
+    for orig_i, coords, b in chrome_raw:
+        if coords is None:
+            bot_chrome_items.append((float("inf"), float("inf"), orig_i, b))
+        elif 0.5 * (coords[1] + coords[3]) < ph * 0.5:
+            top_chrome_items.append((coords[1], coords[0], orig_i, b))
+        else:
+            bot_chrome_items.append((coords[1], coords[0], orig_i, b))
+    top_chrome_items.sort(key=lambda t: (t[0], t[1], t[2]))
+    bot_chrome_items.sort(key=lambda t: (t[0], t[1], t[2]))
+    top_chrome = [t[3] for t in top_chrome_items]
+    bot_chrome = [t[3] for t in bot_chrome_items]
+
+    if len(indexed) <= 1:
+        return top_chrome + no_bbox + [t[5] for t in indexed] + bot_chrome
+
     # Threshold scales cleanly for both PAGE_NORMALIZED [0,1] and pixel coordinates
     min_x_gap = pw * 0.012
+    tight_x_gap = pw * 0.004
     min_y_gap = ph * 0.008
     if pw > 20.0:
         min_x_gap = max(4.0, min_x_gap)
+        tight_x_gap = max(1.5, tight_x_gap)
     if ph > 20.0:
         min_y_gap = max(3.0, min_y_gap)
 
@@ -1202,6 +1293,62 @@ def xy_cut_plus_order(
                     cur_max = it[hi_i]
         return groups
 
+    def _find_tight_gutter_groups(
+        items: list[tuple[int, float, float, float, float, Any]],
+    ) -> list[list[tuple[int, float, float, float, float, Any]]] | None:
+        tight_groups = _find_cuts(items, "x", tight_x_gap)
+        if len(tight_groups) >= 2:
+            if len(tight_groups) == 2:
+                g_l, g_r = tight_groups
+                cut_x = 0.5 * (max(it[3] for it in g_l) + min(it[1] for it in g_r))
+                y_l = max(it[4] for it in g_l) - min(it[2] for it in g_l)
+                y_r = max(it[4] for it in g_r) - min(it[2] for it in g_r)
+                if (0.32 * pw <= cut_x <= 0.68 * pw) and (
+                    len(g_l) >= 2 or len(g_r) >= 2 or min(y_l, y_r) >= ph * 0.04
+                ):
+                    return tight_groups
+            if any(
+                len(g) >= 2 and (max(it[4] for it in g) - min(it[2] for it in g)) >= ph * 0.06
+                for g in tight_groups
+            ):
+                return tight_groups
+
+        if vlayout is not None and vlayout.v_rules:
+            items_y0 = min(it[2] for it in items)
+            items_y1 = max(it[4] for it in items)
+            for vr in vlayout.v_rules:
+                rx_norm = vr.bbox.x0
+                if not (0.42 <= rx_norm <= 0.58 and (vr.bbox.y1 - vr.bbox.y0) >= 0.20):
+                    continue
+                if vr.bbox.y1 * ph < items_y0 or vr.bbox.y0 * ph > items_y1:
+                    continue
+                rx = rx_norm * pw
+                left_v = [it for it in items if 0.5 * (it[1] + it[3]) <= rx]
+                right_v = [it for it in items if 0.5 * (it[1] + it[3]) > rx]
+                if (
+                    left_v
+                    and right_v
+                    and all(it[3] <= rx + pw * 0.02 for it in left_v)
+                    and all(it[1] >= rx - pw * 0.02 for it in right_v)
+                ):
+                    return [left_v, right_v]
+
+        if len(items) >= 4:
+            cand_xs = sorted({it[3] for it in items if pw * 0.42 <= it[3] <= pw * 0.58})
+            tol = pw * 0.003
+            for cx in cand_xs:
+                left_p = [it for it in items if 0.5 * (it[1] + it[3]) <= cx]
+                right_p = [it for it in items if 0.5 * (it[1] + it[3]) > cx]
+                if len(left_p) < 2 or len(right_p) < 2:
+                    continue
+                if max(it[3] for it in left_p) > cx + tol or min(it[1] for it in right_p) < cx - tol:
+                    continue
+                ly0, ly1 = min(it[2] for it in left_p), max(it[4] for it in left_p)
+                ry0, ry1 = min(it[2] for it in right_p), max(it[4] for it in right_p)
+                if min(ly1, ry1) > max(ly0, ry0):
+                    return [left_p, right_p]
+        return None
+
     def _recursive_xy(
         items: list[tuple[int, float, float, float, float, Any]],
         depth: int = 0,
@@ -1212,6 +1359,10 @@ def xy_cut_plus_order(
             return [t[5] for t in sorted(items, key=lambda t: (t[2], t[1], t[0]))]
 
         v_groups = _find_cuts(items, "x", min_x_gap)
+        if len(v_groups) < 2:
+            tight_groups = _find_tight_gutter_groups(items)
+            if tight_groups is not None:
+                v_groups = tight_groups
         if len(v_groups) >= 2:
             out: list[Any] = []
             for vg in v_groups:
@@ -1227,23 +1378,40 @@ def xy_cut_plus_order(
 
         return [t[5] for t in sorted(items, key=lambda t: (t[2], t[1], t[0]))]
 
-    narrow_cnt = sum(1 for _, x0, _, x1, _, _ in indexed if (x1 - x0) < pw * 0.52)
+    narrow_items = [it for it in indexed if (it[3] - it[1]) < pw * 0.52]
+    col_narrow_items = [
+        it for it in narrow_items if not (it[1] < pw * 0.48 and it[3] > pw * 0.52)
+    ]
     spanning: list[tuple[int, float, float, float, float, Any]] = []
     regular: list[tuple[int, float, float, float, float, Any]] = []
-    if narrow_cnt >= 2:
+    if len(narrow_items) >= 2:
         for it in indexed:
-            _, x0, _, x1, _, _ = it
+            orig_i, x0, y0, x1, y1, _ = it
             w = x1 - x0
+            h = y1 - y0
             crosses_mid = x0 < pw * 0.44 and x1 > pw * 0.56
             if w >= pw * 0.58 and crosses_mid:
                 spanning.append(it)
+            elif len(col_narrow_items) >= 2 and x0 < pw * 0.48 and x1 > pw * 0.52:
+                has_col_overlap = False
+                for o_i, _ox0, oy0, _ox1, oy1, _ in col_narrow_items:
+                    if o_i == orig_i:
+                        continue
+                    ov_y = min(y1, oy1) - max(y0, oy0)
+                    if ov_y > max(ph * 0.004, min(h, oy1 - oy0) * 0.15):
+                        has_col_overlap = True
+                        break
+                if not has_col_overlap:
+                    spanning.append(it)
+                else:
+                    regular.append(it)
             else:
                 regular.append(it)
     else:
         regular = indexed
 
     if not spanning:
-        return no_bbox + _recursive_xy(regular)
+        return top_chrome + no_bbox + _recursive_xy(regular) + bot_chrome
 
     spanning.sort(key=lambda t: (t[2], t[1], t[0]))
     bands: list[list[tuple[int, float, float, float, float, Any]]] = [[] for _ in range(len(spanning) + 1)]
@@ -1257,10 +1425,11 @@ def xy_cut_plus_order(
                 break
         bands[placed].append(it)
 
-    ordered: list[Any] = list(no_bbox)
+    ordered: list[Any] = list(top_chrome) + list(no_bbox)
     for b_idx, band_items in enumerate(bands):
         if band_items:
             ordered.extend(_recursive_xy(band_items))
         if b_idx < len(spanning):
             ordered.append(spanning[b_idx][5])
+    ordered.extend(bot_chrome)
     return ordered

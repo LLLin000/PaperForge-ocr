@@ -21,8 +21,14 @@ from paperforge_ocr.ir.layers import (
 )
 
 _RE_TOC_OPAQUE_CODE = re.compile(r"^[a-zA-Z]{1,3}\d+[a-zA-Z]?$")
+_RE_TOC_REFERENCE = re.compile(
+    r"^\s*(?:\d+(?:\.\d+)*\.?\s+)?(?:references?(?:\s+and\s+(?:notes?|further\s+reading))?|"
+    r"bibliography|works?\s+cited|literature\s+cited|reference\s+list|cited\s+references?|参\s*考\s*文\s*献)\s*:?\s*$",
+    re.I,
+)
 _RE_TOC_NON_SECTION = re.compile(
     r"^\s*(?:abstract|summary|lay\s+summary|keywords?|key\s+words?|references|bibliography|"
+    r"works?\s+cited|literature\s+cited|reference\s+list|cited\s+references?|"
     r"acknowledg(?:e)?ments?|author\s+contributions?|authors['’]?\s+contributions?|"
     r"credit\s+authorship.*|author\s+details?|author\s+information|affiliations?|"
     r"rights\s+and\s+permissions|about\s+this\s+article|competing\s+interests?|"
@@ -78,6 +84,7 @@ def sanitize_native_hints(
 
     clean_toc: list[tuple[int, str, int]] = []
     toc_is_flat = False
+    toc_ref_pages: list[int] = []
     raw_toc = [
         (int(item[0]), str(item[1] or "").strip(), int(item[2]))
         for item in (toc or [])
@@ -102,6 +109,10 @@ def sanitize_native_hints(
                 if pg < 1 or pg > max_pg or _RE_TOC_OPAQUE_CODE.match(title):
                     continue
                 eff = lvl - root_offset
+                if eff >= 1 and _RE_TOC_REFERENCE.match(title):
+                    if pg >= 2 or max_pg == 1:
+                        toc_ref_pages.append(pg)
+                    continue
                 if eff < 1 or _RE_TOC_NON_SECTION.match(title):
                     continue
                 eff_clamped = min(3, eff)
@@ -156,7 +167,14 @@ def sanitize_native_hints(
     if len(table_anchor_pages) >= 2 and all(k % 5 == 0 for k in table_anchor_pages):
         table_anchor_pages.clear()
 
-    ref_anchor_page = min(ref_dest_pages) if len(ref_dest_pages) >= 3 else None
+    if toc_ref_pages and len(ref_dest_pages) >= 3:
+        ref_anchor_page: int | None = min(min(toc_ref_pages), min(ref_dest_pages))
+    elif toc_ref_pages:
+        ref_anchor_page = min(toc_ref_pages)
+    elif len(ref_dest_pages) >= 3:
+        ref_anchor_page = min(ref_dest_pages)
+    else:
+        ref_anchor_page = None
 
     rep_boxes_by_pg: dict[int, list[BBox]] = defaultdict(list)
     for _xr, places in (xref_placements or {}).items():

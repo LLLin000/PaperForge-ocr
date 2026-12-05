@@ -43,6 +43,7 @@ from paperforge_ocr.evidence.blueprint import (
     BlueprintAnalysis,
     build_document_blueprint,
     count_h_rules_in_box,
+    detect_cover_page_one,
     extract_pdf_style,
     infer_authoritative_heading_level,
     norm_box,
@@ -1255,21 +1256,7 @@ class HybridOCRArbiter:
                     b["index_default"] = index_default
 
         page_dims_cache: dict[int, tuple[float, float]] = {}
-        has_cover_p1 = any(
-            int(x.get("page") or 1) == 1
-            and (
-                "pre-proof" in str(x.get("text") or "").lower()
-                or "preproof" in str(x.get("text") or "").lower()
-                or "just accepted" in str(x.get("text") or "").lower()
-                or "unedited manuscript" in str(x.get("text") or "").lower()
-                or str(x.get("role") or "") == "frontmatter_noise"
-            )
-            for x in structured_blocks
-        ) and not any(
-            int(x.get("page") or 1) == 1
-            and str(x.get("role") or "") in ("abstract_heading", "abstract_body", "section_heading")
-            for x in structured_blocks
-        )
+        has_cover_p1 = bp.has_cover_p1 or detect_cover_page_one(structured_blocks)
         spurious_abs_min_pg = 4 if has_cover_p1 else 3
 
         # ── Pass 1A: Deterministic Guardrails & PDF Native Style/TOC Authority ──
@@ -1394,7 +1381,7 @@ class HybridOCRArbiter:
 
             if (
                 old_role in ("unknown_structural", "body_paragraph")
-                and macro_zone in ("FRONTMATTER", "ABSTRACT", "BODY")
+                and macro_zone != "REFERENCES"
                 and _RE_NON_IMRAD_HEAD.match(txt)
                 and not txt.endswith(".")
             ):
@@ -1544,6 +1531,21 @@ class HybridOCRArbiter:
                         new_role = "reference_item"
                         reason = "arbiter_uncaged_body_to_reference"
                     elif (
+                        old_role == "body_paragraph"
+                        and pred_cls == "other"
+                        and conf >= 0.90
+                        and (macro_zone_b == "FRONTMATTER" or (has_cover_p1 and int(b.get("page") or 1) == 1))
+                        and key_b not in bp.split_continuation_prev
+                        and not RE_FIG_CAP.match(txt)
+                        and not RE_TBL_CAP.match(txt)
+                        and not RE_H1_NUM.match(txt)
+                        and not RE_H2_NUM.match(txt)
+                        and not RE_H3_NUM.match(txt)
+                        and not RE_TOP_LEVEL_ANCHOR.match(txt)
+                    ):
+                        new_role = "frontmatter_noise"
+                        reason = "arbiter_uncaged_frontmatter_boilerplate"
+                    elif (
                         pred_cls == "heading"
                         and conf >= 0.92
                         and 4 <= len(txt) <= 115
@@ -1620,7 +1622,17 @@ class HybridOCRArbiter:
                     reason = "arbiter_uncaged_overheading_to_body"
 
             if new_role and new_role != old_role:
-                _emit(b, old_role, new_role, eff_conf, reason, lock=False)
+                is_non_render = new_role in ("noise", "page_header", "page_footer", "frontmatter_noise")
+                _emit(
+                    b,
+                    old_role,
+                    new_role,
+                    eff_conf,
+                    reason,
+                    render_default=not is_non_render,
+                    index_default=new_role not in ("noise", "frontmatter_noise"),
+                    lock=False,
+                )
 
         return decisions
 

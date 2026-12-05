@@ -614,9 +614,16 @@ def render_fulltext_markdown(
         for blk in abstract_blocks:
             bid = blk.get("block_id")
             pg = blk.get("page")
+            blk_role = str(blk.get("role") or "")
             qual_id = f"p{int(pg or 0)}:{bid}" if bid is not None and pg is not None else None
-            if str(blk.get("role") or "") == "abstract_heading" or (
+            if blk_role == "abstract_heading" or (
                 abstract_heading_id is not None and (bid == abstract_heading_id or qual_id == abstract_heading_id)
+            ):
+                continue
+            if (
+                not blk.get("render_default", True)
+                or blk_role in (_NON_RENDER_ROLES - {"abstract_body"})
+                or blk_role in _CONSUMED_FRONTMATTER_ROLES
             ):
                 continue
             txt = str(blk.get("text") or "").strip()

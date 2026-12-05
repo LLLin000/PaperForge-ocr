@@ -6,6 +6,7 @@ import math
 from typing import Any
 
 from paperforge_ocr.association._helpers import (
+    infer_page_dims,
     record_arbiter_event,
     resolve_arbiter_method,
     resource_page,
@@ -26,6 +27,42 @@ from paperforge_ocr.association.figures.scoring import (
 )
 from paperforge_ocr.association.pairing.solver import solve_optimal_bipartite_assignment
 from paperforge_ocr.association.pairing.types import ClaimProposal, PassReport, ResourceRef
+
+
+def _asset_area_ratio(asset: dict[str, Any], fpw: float, fph: float) -> float:
+    bb = asset.get("bbox") or [0, 0, 0, 0]
+    if len(bb) < 4:
+        return 1.0
+    pw = float(asset.get("page_width") or fpw)
+    ph = float(asset.get("page_height") or fph)
+    return ((float(bb[2]) - float(bb[0])) * (float(bb[3]) - float(bb[1]))) / max(1e-6, pw * ph)
+
+
+def _group_is_seam4_non_figure(
+    group: dict[str, Any],
+    page: int,
+    page_blocks: list[dict[str, Any]],
+    total_pages: int,
+    arbiter: Any,
+) -> bool:
+    """Return True if all assets in ``group`` are small (<0.08) and Seam 4 scores p_real < 0.20."""
+    mbs = group.get("media_blocks") or []
+    if not mbs or arbiter is None or getattr(arbiter, "mode", "off") != "hybrid":
+        return False
+    fpw, fph = infer_page_dims(page_blocks or mbs)
+    if any(_asset_area_ratio(a, fpw, fph) >= 0.08 for a in mbs):
+        return False
+    need_eval = [a for a in mbs if "_seam4_p_real" not in a]
+    if need_eval:
+        score_fn = resolve_arbiter_method(arbiter, "score_assets_real_figure_batch")
+        if score_fn is None:
+            return False
+        probs = score_fn(page, need_eval, page_blocks, total_pages)
+        if not probs:
+            return False
+        for a, p_val in zip(need_eval, probs, strict=False):
+            a["_seam4_p_real"] = float(p_val)
+    return all(float(a.get("_seam4_p_real", 1.0)) < 0.20 for a in mbs)
 
 
 class PrimarySamePagePass:
@@ -58,6 +95,7 @@ class PrimarySamePagePass:
         arbiter = getattr(state, "arbiter", None)
         arb_active = arbiter is not None and getattr(arbiter, "mode", "off") != "off"
         arb_hybrid = arb_active and getattr(arbiter, "mode", "off") == "hybrid"
+        total_pages = max((resource_page(b) or 0 for b in state.corpus.blocks), default=1)
 
         for legend in state.candidate_index.deduped_legends:
             page = resource_page(legend)
@@ -68,6 +106,7 @@ class PrimarySamePagePass:
             if legend.get("_figure_continuation"):
                 continue
 
+            legend_fig_no = extract_figure_number(str(legend.get("text", "")))
             page_groups = [g for g in state.candidate_index.candidate_groups if resource_page(g) == page]
             is_complex_page = len(page_groups) >= 2 or numbered_count_by_page.get(page, 0) >= 2
             cand_evals: list[tuple[dict[str, Any], dict[str, Any], bool, float]] = []
@@ -75,6 +114,10 @@ class PrimarySamePagePass:
             batch_indices: list[int] = []
 
             for group in page_groups:
+                if legend_fig_no is None and _group_is_seam4_non_figure(
+                    group, page, page_blocks_map.get(page, []), total_pages, arbiter
+                ):
+                    continue
                 gt = group.get("group_type", "")
                 n_assets = len(group.get("media_blocks", []))
                 if (
@@ -924,11 +967,35 @@ class ContinuationCaptionPass:
             proposals.extend(same_page_proposals)
 
             if not same_page_proposals:
+                # Pages that carry their own distinct figure legend must not be raided by a
+                # neighboring page's continuation caption.
+                other_fig_nums_by_page: dict[int, set[int]] = {}
+                for leg in state.candidate_index.deduped_legends:
+                    if leg.get("_figure_continuation"):
+                        continue
+                    lpg = resource_page(leg)
+                    lfn = extract_figure_number(str(leg.get("text", "")))
+                    if lpg is not None and lfn is not None and lfn != base_number:
+                        other_fig_nums_by_page.setdefault(lpg, set()).add(lfn)
+
                 for offset in (-1, 1):
                     np = page + offset
                     if np < 1 or has_strong_interruption(np, state.corpus.blocks):
                         continue
-                    np_groups = [g for g in state.candidate_index.candidate_groups if resource_page(g) == np]
+                    if other_fig_nums_by_page.get(np):
+                        continue
+                    np_groups = [
+                        g
+                        for g in state.candidate_index.candidate_groups
+                        if resource_page(g) == np
+                        and not any(
+                            bid is not None
+                            and state.ledger.owner_of_asset(page=np, block_id=str(bid)) is not None
+                            for bid in (g.get("asset_block_ids") or ())
+                        )
+                    ]
+                    if not np_groups:
+                        continue
                     for group in np_groups:
                         proposals.append(
                             ClaimProposal(
@@ -965,6 +1032,7 @@ class ContinuationCaptionPass:
                                 },
                             )
                         )
+                    break
         return proposals
 
     def _materialize_match(self, state: Any, proposal: ClaimProposal) -> dict[str, Any]:

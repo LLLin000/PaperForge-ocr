@@ -1524,7 +1524,11 @@ def score_legend_to_group(
     gt = group.get("group_type", "")
     if gt == "distance_cluster":
         num_assets = len(group.get("media_blocks", []))
-        if group.get("safe_auto_match") and num_assets >= 2:
+        if (
+            group.get("safe_auto_match")
+            and num_assets >= 2
+            and extract_figure_number(str(legend.get("text") or "")) is not None
+        ):
             if not (page_numbered_legend_count > 1 and is_short_numbered_figure_caption(legend)):
                 return {
                     "score": 0.85,
