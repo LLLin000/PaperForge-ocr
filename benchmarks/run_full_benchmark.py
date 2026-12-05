@@ -121,7 +121,11 @@ def render_benchmark_report(results: dict[str, Any]) -> str:
     lat_seq = a3["latency_and_rss"]["uncontended_sequential_slice"]
     lat_full = a3["latency_and_rss"]["full_blind_pool"]
     lat_v2_post = lat_seq.get("v2_postprocess_only") or lat_seq["v2_pdfium"]
+    lat_v2_rebuild = lat_seq.get("v2_rebuild_cached") or lat_v2_post
     lat_v2_crop = lat_seq.get("v2_full_with_crop") or lat_seq["v2_pdfium"]
+
+    def _speedup(before_ms: float, after_ms: float) -> str:
+        return f"{before_ms / after_ms:.2f}x" if after_ms > 0 else "—"
 
     b4_e1 = b4["e1_eval"]
     b4_bl = b4["blind_100"]
@@ -148,6 +152,7 @@ def render_benchmark_report(results: dict[str, Any]) -> str:
         f"| **Blind-100 `audit_bundle_consistency` Pass** | `96/100` (`96.00%`) | **`{a3['v2_consistency_pass_count']}/{a3['sampled_papers']}` (`{_pct(a3['v2_consistency_pass_count'] / max(1, a3['sampled_papers']))}`)** | `{a3['v2_consistency_pass_count'] - 96:+d}` |",
         f"| **Blind-100 olmOCR 8-Assertion All-Pass** | `95/100` (`95.00%`) | **`{b5['all_8_assertions_pass_count']}/{b5['papers_evaluated']}` (`{_pct(b5['all_8_assertions_pass_rate'])}`)** | `{b5['all_8_assertions_pass_count'] - 95:+d}` |",
         f"| **Sequential (`workers=1`) `v2_postprocess_only` P50 / Mean (`ms/pg`)** | `N/A (not split)` (v1: `212.49 / 285.54`) | **`{lat_v2_post['p50_ms_per_page']:.2f} / {lat_v2_post['mean_ms_per_page']:.2f}`** | `—` |",
+        f"| **Sequential (`workers=1`) `v2_rebuild_cached` P50 / Mean (`ms/pg`)** | `N/A (no L2 cache)` | **`{lat_v2_rebuild['p50_ms_per_page']:.2f} / {lat_v2_rebuild['mean_ms_per_page']:.2f}`** | `—` |",
         f"| **Sequential (`workers=1`) `v2_full_with_crop` P50 / Mean (`ms/pg`)** | `1497.78 / 1524.44` | **`{lat_v2_crop['p50_ms_per_page']:.2f} / {lat_v2_crop['mean_ms_per_page']:.2f}`** | `{lat_v2_crop['p50_ms_per_page'] - 1497.78:+.2f}` P50 |",
         f"| **E1 Eval Role Macro-F1 (v2 vs v1-silver)** | `0.9746` | **`{_f4(a1['v2_live_vs_silver']['macro_f1'])}`** | `{_signed_f4(a1['v2_live_vs_silver']['macro_f1'] - 0.9746)}` |",
         f"| **SoM `same_figure` Multi-Panel F1** | `0.7702` | **`{_f4(a2_v2['metrics']['same_figure']['f1'])}`** | `{_signed_f4(a2_v2['metrics']['same_figure']['f1'] - 0.7702)}` |",
@@ -155,6 +160,15 @@ def render_benchmark_report(results: dict[str, Any]) -> str:
         f"| **SoM `caption_match` F1** | `0.7610` | **`{_f4(a2_v2['metrics']['caption_match']['f1'])}`** | `{_signed_f4(a2_v2['metrics']['caption_match']['f1'] - 0.7610)}` |",
         f"| **SoM `complete_figure` Exact-Match F1** | `0.6381` | **`{_f4(a2_v2['metrics']['complete_figure']['f1'])}`** | `{_signed_f4(a2_v2['metrics']['complete_figure']['f1'] - 0.6381)}` |",
         f"| **SoM `table_pairing` F1** | `0.4865` | **`{_f4(a2_v2['metrics']['table_pairing']['f1'])}`** | `{_signed_f4(a2_v2['metrics']['table_pairing']['f1'] - 0.4865)}` |",
+        "",
+        "### 0.1 Performance Optimization Before vs After (`da632d0` → Optimized Engine)",
+        "",
+        "| 测量模式 (`PdfiumBackend`, `fitz` blocked) | Before (`da632d0`) P50 / Mean (`ms/pg`) | After P50 / Mean (`ms/pg`) | Speedup (P50 / Mean) | Peak RSS (Before → After) |",
+        "|---|---:|---:|---:|---:|",
+        f"| **Cold `v2_postprocess_only` (`workers=1`, `materialize=False`, 20p)** | `1197.74 / 1254.61` | **`{lat_v2_post['p50_ms_per_page']:.2f} / {lat_v2_post['mean_ms_per_page']:.2f}`** | **`{_speedup(1197.74, lat_v2_post['p50_ms_per_page'])}` / `{_speedup(1254.61, lat_v2_post['mean_ms_per_page'])}`** | `208.8 → {lat_v2_post['peak_rss_mb']:.1f} MB` |",
+        f"| **Warm `v2_rebuild_cached` (`workers=1`, L2 evidence cache, 20p)** | `1197.74 / 1254.61` | **`{lat_v2_rebuild['p50_ms_per_page']:.2f} / {lat_v2_rebuild['mean_ms_per_page']:.2f}`** | **`{_speedup(1197.74, lat_v2_rebuild['p50_ms_per_page'])}` / `{_speedup(1254.61, lat_v2_rebuild['mean_ms_per_page'])}`** | `208.8 → {lat_v2_rebuild['peak_rss_mb']:.1f} MB` |",
+        f"| **Cold `v2_full_with_crop` (`workers=1`, `materialize=True`, 20p)** | `1239.41 / 1304.57` | **`{lat_v2_crop['p50_ms_per_page']:.2f} / {lat_v2_crop['mean_ms_per_page']:.2f}`** | **`{_speedup(1239.41, lat_v2_crop['p50_ms_per_page'])}` / `{_speedup(1304.57, lat_v2_crop['mean_ms_per_page'])}`** | `254.8 → {lat_v2_crop['peak_rss_mb']:.1f} MB` |",
+        f"| **Blind-100 Full Pool (`v2 PdfiumBackend`, `materialize=True`)** | `1358.38 / 1379.18` | **`{lat_full['v2_pdfium']['p50_ms_per_page']:.2f} / {lat_full['v2_pdfium']['mean_ms_per_page']:.2f}`** | **`{_speedup(1358.38, lat_full['v2_pdfium']['p50_ms_per_page'])}` / `{_speedup(1379.18, lat_full['v2_pdfium']['mean_ms_per_page'])}`** | `283.0 → {lat_full['v2_pdfium']['peak_rss_mb']:.1f} MB` |",
         "",
         "---",
         "",
@@ -383,6 +397,7 @@ def render_benchmark_report(results: dict[str, Any]) -> str:
             "|---|---:|---:|---:|---:|---:|",
             f"| **无争用单进程 (`workers=1`) — Legacy v1 (`PyMuPDF`, 无资产裁剪)** | `{lat_seq['v1']['count']}` | `{lat_seq['v1']['p50_ms_per_page']:.2f}` | `{lat_seq['v1']['mean_ms_per_page']:.2f}` | `{lat_seq['v1']['p95_ms_per_page']:.2f}` | `{lat_seq['v1']['peak_rss_mb']:.1f}` |",
             f"| **无争用单进程 (`workers=1`) — PaperForge-ocr v2 (`v2_postprocess_only`, `materialize_assets=False`)** | `{lat_v2_post['count']}` | `{lat_v2_post['p50_ms_per_page']:.2f}` | `{lat_v2_post['mean_ms_per_page']:.2f}` | `{lat_v2_post['p95_ms_per_page']:.2f}` | `{lat_v2_post['peak_rss_mb']:.1f}` |",
+            f"| **无争用单进程 (`workers=1`) — PaperForge-ocr v2 (`v2_rebuild_cached`, warm L2 evidence cache)** | `{lat_v2_rebuild['count']}` | `{lat_v2_rebuild['p50_ms_per_page']:.2f}` | `{lat_v2_rebuild['mean_ms_per_page']:.2f}` | `{lat_v2_rebuild['p95_ms_per_page']:.2f}` | `{lat_v2_rebuild['peak_rss_mb']:.1f}` |",
             f"| **无争用单进程 (`workers=1`) — PaperForge-ocr v2 (`v2_full_with_crop`, `materialize_assets=True`)** | `{lat_v2_crop['count']}` | `{lat_v2_crop['p50_ms_per_page']:.2f}` | `{lat_v2_crop['mean_ms_per_page']:.2f}` | `{lat_v2_crop['p95_ms_per_page']:.2f}` | `{lat_v2_crop['peak_rss_mb']:.1f}` |",
             f"| **Blind-100 全量汇总 (`v1`)** | `{lat_full['v1']['count']}` | `{lat_full['v1']['p50_ms_per_page']:.2f}` | `{lat_full['v1']['mean_ms_per_page']:.2f}` | `{lat_full['v1']['p95_ms_per_page']:.2f}` | `{lat_full['v1']['peak_rss_mb']:.1f}` |",
             f"| **Blind-100 全量汇总 (`v2 PdfiumBackend`, `materialize_assets=True`)** | `{lat_full['v2_pdfium']['count']}` | `{lat_full['v2_pdfium']['p50_ms_per_page']:.2f}` | `{lat_full['v2_pdfium']['mean_ms_per_page']:.2f}` | `{lat_full['v2_pdfium']['p95_ms_per_page']:.2f}` | `{lat_full['v2_pdfium']['peak_rss_mb']:.1f}` |",

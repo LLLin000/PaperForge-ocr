@@ -1,7 +1,7 @@
 {
   "schema_version": "1.0",
   "environment": {
-    "recorded_at_utc": "2026-12-05T03:01:38Z",
+    "recorded_at_utc": "2026-12-05T04:04:42Z",
     "python_version": "3.14.0",
     "os": "Windows 11",
     "cpu_count": 16,
@@ -1421,47 +1421,54 @@
         "uncontended_sequential_slice": {
           "v1": {
             "count": 20,
-            "p50_ms_per_page": 194.7,
-            "mean_ms_per_page": 259.66,
-            "p95_ms_per_page": 675.46,
-            "peak_rss_mb": 362.2
+            "p50_ms_per_page": 188.91,
+            "mean_ms_per_page": 254.19,
+            "p95_ms_per_page": 678.84,
+            "peak_rss_mb": 361.45
           },
           "v2_postprocess_only": {
             "count": 20,
-            "p50_ms_per_page": 1197.74,
-            "mean_ms_per_page": 1254.61,
-            "p95_ms_per_page": 1587.53,
-            "peak_rss_mb": 208.82
+            "p50_ms_per_page": 215.76,
+            "mean_ms_per_page": 239.47,
+            "p95_ms_per_page": 398.51,
+            "peak_rss_mb": 210.25
+          },
+          "v2_rebuild_cached": {
+            "count": 20,
+            "p50_ms_per_page": 106.12,
+            "mean_ms_per_page": 119.41,
+            "p95_ms_per_page": 205.49,
+            "peak_rss_mb": 210.25
           },
           "v2_full_with_crop": {
             "count": 20,
-            "p50_ms_per_page": 1239.41,
-            "mean_ms_per_page": 1304.57,
-            "p95_ms_per_page": 1679.54,
-            "peak_rss_mb": 254.85
+            "p50_ms_per_page": 262.96,
+            "mean_ms_per_page": 290.0,
+            "p95_ms_per_page": 500.95,
+            "peak_rss_mb": 215.23
           },
           "v2_pdfium": {
             "count": 20,
-            "p50_ms_per_page": 1239.41,
-            "mean_ms_per_page": 1304.57,
-            "p95_ms_per_page": 1679.54,
-            "peak_rss_mb": 254.85
+            "p50_ms_per_page": 262.96,
+            "mean_ms_per_page": 290.0,
+            "p95_ms_per_page": 500.95,
+            "peak_rss_mb": 215.23
           }
         },
         "full_blind_pool": {
           "v1": {
             "count": 100,
-            "p50_ms_per_page": 221.99,
-            "mean_ms_per_page": 313.35,
-            "p95_ms_per_page": 810.48,
-            "peak_rss_mb": 512.59
+            "p50_ms_per_page": 203.67,
+            "mean_ms_per_page": 302.03,
+            "p95_ms_per_page": 722.13,
+            "peak_rss_mb": 544.28
           },
           "v2_pdfium": {
             "count": 100,
-            "p50_ms_per_page": 1358.38,
-            "mean_ms_per_page": 1379.18,
-            "p95_ms_per_page": 1926.75,
-            "peak_rss_mb": 282.96
+            "p50_ms_per_page": 308.15,
+            "mean_ms_per_page": 344.85,
+            "p95_ms_per_page": 595.97,
+            "peak_rss_mb": 256.95
           }
         }
       },
@@ -1648,15 +1655,7 @@
         }
       ]
     },
-    "secondary_fixtures_regression": {
-      "note": "Secondary regression check on 4 fixture papers (includes 1 E1 train and 1 E1 eval paper; separated from unseen generalization metrics).",
-      "fixtures_count": 0,
-      "v1_passed": 0,
-      "v1_total": 0,
-      "v2_passed": 0,
-      "v2_total": 0,
-      "per_fixture": []
-    }
+    "secondary_fixtures_regression": null
   },
   "track_b": {
     "schema_version": "1.0",

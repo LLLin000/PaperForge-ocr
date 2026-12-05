@@ -1,6 +1,6 @@
 # PaperForge-ocr Two-Track Benchmark Report / 双轨基准评测报告
 
-> **Generated**: `2026-12-05T03:01:38Z` | **Python**: `3.14.0` | **OS**: `Windows 11` (16 CPUs, 33.8 GB RAM) | **v2 PDF Backend**: `PdfiumBackend (fitz/pymupdf explicitly blocked)`
+> **Generated**: `2026-12-05T04:04:42Z` | **Python**: `3.14.0` | **OS**: `Windows 11` (16 CPUs, 33.8 GB RAM) | **v2 PDF Backend**: `PdfiumBackend (fitz/pymupdf explicitly blocked)`
 
 本报告通过严格无泄漏（Zero Train Leakage）的双轨实证评测，回答两个核心工程问题：
 - **Track A (Migration Integrity / 迁移一致性与稳定性验证)**：独立抽离后的 `PaperForge-ocr (v2)`（Apache-2.0 `PdfiumBackend`）相比原宿主仓库 `Legacy PaperForge (v1)`（`PyMuPDF`），在未见过期刊与盲测语料上是否做到零退化、更高一致性与更高稳定性？
@@ -18,14 +18,24 @@
 | **E1 Eval `R→L` Backward Jumps / 100 trans (v2)** | `12.79` (`44` 次) | **`0.00` (`0` 次)** | `-12.79` |
 | **Blind-100 `audit_bundle_consistency` Pass** | `96/100` (`96.00%`) | **`100/100` (`100.00%`)** | `+4` |
 | **Blind-100 olmOCR 8-Assertion All-Pass** | `95/100` (`95.00%`) | **`99/100` (`99.00%`)** | `+4` |
-| **Sequential (`workers=1`) `v2_postprocess_only` P50 / Mean (`ms/pg`)** | `N/A (not split)` (v1: `212.49 / 285.54`) | **`1197.74 / 1254.61`** | `—` |
-| **Sequential (`workers=1`) `v2_full_with_crop` P50 / Mean (`ms/pg`)** | `1497.78 / 1524.44` | **`1239.41 / 1304.57`** | `-258.37` P50 |
+| **Sequential (`workers=1`) `v2_postprocess_only` P50 / Mean (`ms/pg`)** | `N/A (not split)` (v1: `212.49 / 285.54`) | **`215.76 / 239.47`** | `—` |
+| **Sequential (`workers=1`) `v2_rebuild_cached` P50 / Mean (`ms/pg`)** | `N/A (no L2 cache)` | **`106.12 / 119.41`** | `—` |
+| **Sequential (`workers=1`) `v2_full_with_crop` P50 / Mean (`ms/pg`)** | `1497.78 / 1524.44` | **`262.96 / 290.00`** | `-1234.82` P50 |
 | **E1 Eval Role Macro-F1 (v2 vs v1-silver)** | `0.9746` | **`0.9768`** | `+0.0022` |
 | **SoM `same_figure` Multi-Panel F1** | `0.7702` | **`0.7652`** | `-0.0050` |
 | **SoM `inner_text` Containment F1** | `0.6794` | **`0.6729`** | `-0.0065` |
 | **SoM `caption_match` F1** | `0.7610` | **`0.7522`** | `-0.0088` |
 | **SoM `complete_figure` Exact-Match F1** | `0.6381` | **`0.6381`** | `+0.0000` |
 | **SoM `table_pairing` F1** | `0.4865` | **`0.6341`** | `+0.1476` |
+
+### 0.1 Performance Optimization Before vs After (`da632d0` → Optimized Engine)
+
+| 测量模式 (`PdfiumBackend`, `fitz` blocked) | Before (`da632d0`) P50 / Mean (`ms/pg`) | After P50 / Mean (`ms/pg`) | Speedup (P50 / Mean) | Peak RSS (Before → After) |
+|---|---:|---:|---:|---:|
+| **Cold `v2_postprocess_only` (`workers=1`, `materialize=False`, 20p)** | `1197.74 / 1254.61` | **`215.76 / 239.47`** | **`5.55x` / `5.24x`** | `208.8 → 210.2 MB` |
+| **Warm `v2_rebuild_cached` (`workers=1`, L2 evidence cache, 20p)** | `1197.74 / 1254.61` | **`106.12 / 119.41`** | **`11.29x` / `10.51x`** | `208.8 → 210.2 MB` |
+| **Cold `v2_full_with_crop` (`workers=1`, `materialize=True`, 20p)** | `1239.41 / 1304.57` | **`262.96 / 290.00`** | **`4.71x` / `4.50x`** | `254.8 → 215.2 MB` |
+| **Blind-100 Full Pool (`v2 PdfiumBackend`, `materialize=True`)** | `1358.38 / 1379.18` | **`308.15 / 344.85`** | **`4.41x` / `4.00x`** | `283.0 → 256.9 MB` |
 
 ---
 
@@ -117,7 +127,6 @@
 | `dup_fig_nums` | `1` | `1` | **0** | 100 | 0 |
 
 - **正文字符保留率 (`v2 / v1` across `99` 篇)**: Median **`1.0239`**, P10 `1.0028`, Min `0.9373` (`<0.99`: 3 篇, `>1.01`: 70 篇).
-- **Secondary Fixtures Regression Check (`0` fixture papers, 含 train/eval 样本仅作回归对照)**: v1 `0/0` → v2 `0/0`.
 
 ---
 
@@ -196,11 +205,12 @@
 
 | 测量模式与引擎 | 样本数 | P50 (ms/page) | Mean (ms/page) | P95 (ms/page) | Peak RSS (MB) |
 |---|---:|---:|---:|---:|---:|
-| **无争用单进程 (`workers=1`) — Legacy v1 (`PyMuPDF`, 无资产裁剪)** | `20` | `194.70` | `259.66` | `675.46` | `362.2` |
-| **无争用单进程 (`workers=1`) — PaperForge-ocr v2 (`v2_postprocess_only`, `materialize_assets=False`)** | `20` | `1197.74` | `1254.61` | `1587.53` | `208.8` |
-| **无争用单进程 (`workers=1`) — PaperForge-ocr v2 (`v2_full_with_crop`, `materialize_assets=True`)** | `20` | `1239.41` | `1304.57` | `1679.54` | `254.8` |
-| **Blind-100 全量汇总 (`v1`)** | `100` | `221.99` | `313.35` | `810.48` | `512.6` |
-| **Blind-100 全量汇总 (`v2 PdfiumBackend`, `materialize_assets=True`)** | `100` | `1358.38` | `1379.18` | `1926.75` | `283.0` |
+| **无争用单进程 (`workers=1`) — Legacy v1 (`PyMuPDF`, 无资产裁剪)** | `20` | `188.91` | `254.19` | `678.84` | `361.4` |
+| **无争用单进程 (`workers=1`) — PaperForge-ocr v2 (`v2_postprocess_only`, `materialize_assets=False`)** | `20` | `215.76` | `239.47` | `398.51` | `210.2` |
+| **无争用单进程 (`workers=1`) — PaperForge-ocr v2 (`v2_rebuild_cached`, warm L2 evidence cache)** | `20` | `106.12` | `119.41` | `205.49` | `210.2` |
+| **无争用单进程 (`workers=1`) — PaperForge-ocr v2 (`v2_full_with_crop`, `materialize_assets=True`)** | `20` | `262.96` | `290.00` | `500.95` | `215.2` |
+| **Blind-100 全量汇总 (`v1`)** | `100` | `203.67` | `302.03` | `722.13` | `544.3` |
+| **Blind-100 全量汇总 (`v2 PdfiumBackend`, `materialize_assets=True`)** | `100` | `308.15` | `344.85` | `595.97` | `256.9` |
 
 > **Engineering Note (Apples-to-Apples Latency Split)**: Legacy `v1` does not crop/materialize PDF figure or table assets during post-processing. Accordingly, `v2_postprocess_only` (`materialize_assets=False`) provides the direct apples-to-apples post-processing comparison against `v1`, while `v2_full_with_crop` (`materialize_assets=True`) includes full PDF page rasterization + PNG/JPG asset cropping and disk write.
 

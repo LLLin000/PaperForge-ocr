@@ -74,3 +74,25 @@
     - Sequential (`workers=1`, 20 papers): `v2_postprocess_only` P50 **`1197.74` ms/pg** (Peak RSS **`208.8` MB**), `v2_full_with_crop` P50 `1497.78` → **`1239.41` ms/pg** (`254.8` MB) vs v1 `194.70` ms/pg (`362.2` MB).
     - E1 Role Macro-F1: `0.9746` → **`0.9768`**; SoM `table_pairing` F1: `0.4865` → **`0.6341`** (`+0.1476`), `same_figure` `0.7652`, `inner_text` `0.6729`, `caption_match` `0.7522`, `complete_figure` `0.6381`.
     - 80-paper zone/archetype audit: overall zone accuracy `0.9641` → **`0.9679`**, `FRONTMATTER` F1 `0.4494` → **`0.5995`**; 20-paper `author_bio` audit: bio-caption false positives reduced **`6 → 2`** (`0` portraits leaked into `matched_figures`).
+
+## 2026-12-05 — Single-Open PDF Caching, Hot-Loop Vectorization & L2 Evidence Cache (Verified & Complete)
+- **Single-Pass PDF Extraction & Bounded Per-Page Caching (`pdf/pdfium.py`, `evidence/pdf_spans.py`, `evidence/__init__.py`)**:
+  - Replaced redundant per-char `BBox`/`PdfCharSpan` allocations in `PdfiumDocumentHandle._extract_raw_chars` with lightweight primitive tuples, hoisted `ctypes.byref` buffers, `ctypes.addressof(tobj.contents)` pointer caching, and inline `rot == 0` / horizontal-matrix fast paths.
+  - Added bounded LRU caches on `PdfiumDocumentHandle` (`_raw_chars_cache` cap 4; `_spans_cache`, `_lines_cache`, `_words_cache`, `_vectors_cache` cap 128; `_native_hints_cache`) cleared on `close()`, plus `pdf_lines_from_evidences` and `prewarm_words_pages` to eliminate duplicate PDF scans across `extract_document_evidence`, `backfill_span_metadata_from_pdf`, `backfill_missing_text_from_pdf`, and blueprint line extraction.
+  - Added raw float AABB early-exit in `_span_hits_bbox` / `_bbox_overlap_ratio` and lazy span indexing in `backfill_span_metadata_from_pdf`.
+- **ONNX/NPZ Singleton & Direct Crop Materialization (`arbiter/hybrid.py`, `materialization/objects.py`)**:
+  - Keyed `_BUNDLE_CACHE` by `(models_dir, allow_onnx, manifest/npz/onnx mtime_ns+size)` with double-checked `_BUNDLE_LOAD_LOCK` across calls, shared preloaded `pdf_hints` and `vector_layouts`, and precomputed normalized page/asset boxes per batch.
+  - Routed single-crop pages (`use_disk_page_cache=False`, `page_crop_counts <= 1`) directly to `crop_region_rgb(dpi=144.0)` instead of full-page `render_page_rgb`.
+- **Immutable L2 Evidence Cache & In-Memory Raw Pass-Through (`runtime/pipeline.py`, `storage/bundle.py`, `storage/__init__.py`)**:
+  - Passed in-memory `_raw_doc` from `parse_document` to `derive_document`, added `dump_compact_json` for `evidence/*.json`, and added `evidence/evidence_cache.json` keyed by `cache_version + raw_hash + pdf_fingerprint + pdf_backend + pdf_backend_version` so warm `derive_document()` rebuilds skip PDF scanning cleanly and invalidate automatically on `pdf_fingerprint` or `raw_hash` changes.
+- **Performance Regression Tests & Full Re-Benchmark (`tests/test_performance_contracts.py`, `benchmarks/*`, `docs/BENCHMARK_REPORT.md`, `docs/benchmark_results.json`)**:
+  - Added `tests/test_performance_contracts.py` verifying single-open PDF handle reuse & bounded LRU caches, ONNX `InferenceSession` + NPZ singleton caching, and byte-identical L2 evidence cache rebuild + `pdf_fingerprint`/`raw_hash`/corrupt-cache invalidation.
+  - Added `v2_rebuild_cached` measurement to `benchmarks/eval_migration_vs_legacy.py` and Section `0.1` Before-vs-After table to `benchmarks/run_full_benchmark.py`.
+  - **Verified (`PdfiumBackend`-only, `fitz`/`pymupdf` blocked)**:
+    - `ruff check src tests benchmarks ml`: **0 errors**; `pytest -v`: **97/97 passed** (`test_architecture_guards.py` 5/5).
+    - **Before (`da632d0`) → After Speedup (20p sequential `workers=1`)**:
+      - Cold `v2_postprocess_only`: `1197.74 / 1254.61` → **`215.76 / 239.47 ms/pg`** (**5.55x / 5.24x faster**, Peak RSS `208.8 → 210.2 MB`; faster Mean/P95 than Legacy v1 PyMuPDF `254.19 / 678.84`).
+      - Warm `v2_rebuild_cached`: `1197.74 / 1254.61` → **`106.12 / 119.41 ms/pg`** (**11.29x / 10.51x faster**, Peak RSS `210.2 MB`).
+      - Cold `v2_full_with_crop`: `1239.41 / 1304.57` → **`262.96 / 290.00 ms/pg`** (**4.71x / 4.50x faster**, Peak RSS `254.8 → 215.2 MB`).
+      - Blind-100 Full Pool (`v2`): `1358.38 / 1379.18` → **`308.15 / 344.85 ms/pg`** (**4.41x / 4.00x faster**, Peak RSS `283.0 → 256.9 MB`).
+    - **Zero Accuracy / Consistency Regression**: Blind-100 `audit_bundle_consistency` **`100/100`**, `zero_double_owned_assets` **`100/100`**, `chrome_suppression_in_markdown` **`100/100`**, olmOCR all-8 **`99/100`**, `R→L` jumps **`0.55`** (Blind-100) / **`0.00`** (E1), E1 Role Macro-F1 **`0.9768`**, SoM `table_pairing` **`0.6341`** / `complete_figure` **`0.6381`** / `inner_text` **`0.6729`**.

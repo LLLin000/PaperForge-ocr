@@ -549,6 +549,27 @@ def _run_worker_v2(manifest_path: Path, out_dir: Path) -> int:
                     options=opts,
                 )
                 elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                cold_peak_rss_mb = _peak_rss_mb()
+
+                rebuild_elapsed_ms: float | None = None
+                rebuild_peak_rss_mb: float | None = None
+                rebuild_match: bool | None = None
+                if bool(item.get("measure_rebuild", False)):
+                    t_reb = time.perf_counter()
+                    res_reb = derive_document(
+                        bundle_dir,
+                        pdf_path=pdf_path if has_pdf else None,
+                        options=opts,
+                    )
+                    rebuild_elapsed_ms = (time.perf_counter() - t_reb) * 1000.0
+                    rebuild_peak_rss_mb = _peak_rss_mb()
+                    md1_reb = res.markdown_export.markdown if res.markdown_export else ""
+                    md2_reb = res_reb.markdown_export.markdown if res_reb.markdown_export else ""
+                    rebuild_match = (
+                        res.result_hash == res_reb.result_hash
+                        and hashlib.sha256(md1_reb.encode("utf-8")).hexdigest()
+                        == hashlib.sha256(md2_reb.encode("utf-8")).hexdigest()
+                    )
 
                 raw_file = bundle_dir / "raw" / "raw_document.json"
                 raw_sha_before = hashlib.sha256(raw_file.read_bytes()).hexdigest() if raw_file.is_file() else ""
@@ -600,7 +621,15 @@ def _run_worker_v2(manifest_path: Path, out_dir: Path) -> int:
                     "pages": len(res.raw_document.pages),
                     "elapsed_ms": round(elapsed_ms, 2),
                     "ms_per_page": round(elapsed_ms / max(1, len(res.raw_document.pages)), 2),
-                    "process_peak_rss_mb": _peak_rss_mb(),
+                    "process_peak_rss_mb": cold_peak_rss_mb,
+                    "rebuild_elapsed_ms": round(rebuild_elapsed_ms, 2) if rebuild_elapsed_ms is not None else None,
+                    "rebuild_ms_per_page": (
+                        round(rebuild_elapsed_ms / max(1, len(res.raw_document.pages)), 2)
+                        if rebuild_elapsed_ms is not None
+                        else None
+                    ),
+                    "rebuild_peak_rss_mb": rebuild_peak_rss_mb,
+                    "rebuild_determinism_match": rebuild_match,
                     "consistency_passed": bool(res.consistency.passed),
                     "consistency_errors": list(res.consistency.errors),
                     "consistency_warnings_count": int(res.consistency.warning_count),
@@ -1130,11 +1159,13 @@ def evaluate_blind_migration(
     v1_timing_ms: list[float] = []
     v2_timing_ms: list[float] = []
     v2_nomat_timing_ms: list[float] = []
+    v2_rebuild_timing_ms: list[float] = []
     v1_all_ms: list[float] = []
     v2_all_ms: list[float] = []
     v1_timing_peak_rss = 0.0
     v2_timing_peak_rss = 0.0
     v2_nomat_timing_peak_rss = 0.0
+    v2_rebuild_timing_peak_rss = 0.0
     v1_all_peak_rss = 0.0
     v2_all_peak_rss = 0.0
 
@@ -1177,6 +1208,12 @@ def evaluate_blind_migration(
                     v2_nomat_timing_peak_rss,
                     float(r2_nm.get("process_peak_rss_mb") or 0.0),
                 )
+                if r2_nm.get("rebuild_ms_per_page") is not None:
+                    v2_rebuild_timing_ms.append(float(r2_nm["rebuild_ms_per_page"]))
+                    v2_rebuild_timing_peak_rss = max(
+                        v2_rebuild_timing_peak_rss,
+                        float(r2_nm.get("rebuild_peak_rss_mb") or 0.0),
+                    )
 
         if r1.get("status") != "ok" or r2.get("status") != "ok":
             continue
@@ -1275,6 +1312,7 @@ def evaluate_blind_migration(
             "uncontended_sequential_slice": {
                 "v1": {**_latency_stats(v1_timing_ms), "peak_rss_mb": v1_timing_peak_rss},
                 "v2_postprocess_only": {**_latency_stats(v2_nomat_timing_ms), "peak_rss_mb": v2_nomat_timing_peak_rss},
+                "v2_rebuild_cached": {**_latency_stats(v2_rebuild_timing_ms), "peak_rss_mb": v2_rebuild_timing_peak_rss},
                 "v2_full_with_crop": {**_latency_stats(v2_timing_ms), "peak_rss_mb": v2_timing_peak_rss},
                 "v2_pdfium": {**_latency_stats(v2_timing_ms), "peak_rss_mb": v2_timing_peak_rss},
             },
@@ -1399,7 +1437,7 @@ def run_track_a(
 
     timing_items = [it for it in blind_items if it["key"] in timing_keys]
     timing_items_nomat = [
-        {**it, "materialize": False, "check_determinism": False}
+        {**it, "materialize": False, "check_determinism": False, "measure_rebuild": True}
         for it in timing_items
     ]
     non_timing_blind = [it for it in blind_items if it["key"] not in timing_keys]
