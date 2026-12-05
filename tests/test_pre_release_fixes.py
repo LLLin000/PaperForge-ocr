@@ -397,6 +397,71 @@ def test_panel_labels_adjacent_to_table_claimed_and_orphan_demoted_without_audit
     assert any("unowned_inner_text" in err for err in strict_report.errors)
 
 
+def test_plural_figs_prefix_parses_main_not_supplementary() -> None:
+    plural_marker = extract_figure_marker("Figs. 2-A through 2-D show preoperative and postoperative views.")
+    assert plural_marker["number"] == 2
+    assert plural_marker["namespace"] == "main"
+    assert plural_marker["prefix"] is None
+    assert plural_marker["has_s"] is False
+
+    supp_marker = extract_figure_marker("Fig. S2. Supplementary sensitivity analysis.")
+    assert supp_marker["number"] == 2
+    assert supp_marker["namespace"] == "supplementary"
+    assert supp_marker["prefix"] == "S"
+    assert supp_marker["has_s"] is True
+
+    blocks: list[dict[str, Any]] = [
+        {
+            "block_id": "f2_img",
+            "page": 4,
+            "page_width": 1200.0,
+            "page_height": 1600.0,
+            "raw_label": "image",
+            "role": "figure_asset",
+            "bbox": [100.0, 120.0, 900.0, 520.0],
+            "text": "",
+        },
+        {
+            "block_id": "f2_cap",
+            "page": 4,
+            "page_width": 1200.0,
+            "page_height": 1600.0,
+            "raw_label": "figure_title",
+            "role": "figure_caption",
+            "bbox": [100.0, 530.0, 900.0, 590.0],
+            "text": "Figs. 2-A through 2-D. Sequential clinical radiographs.",
+        },
+        {
+            "block_id": "fs2_img",
+            "page": 6,
+            "page_width": 1200.0,
+            "page_height": 1600.0,
+            "raw_label": "image",
+            "role": "figure_asset",
+            "bbox": [100.0, 120.0, 900.0, 520.0],
+            "text": "",
+        },
+        {
+            "block_id": "fs2_cap",
+            "page": 6,
+            "page_width": 1200.0,
+            "page_height": 1600.0,
+            "raw_label": "figure_title",
+            "role": "figure_caption",
+            "bbox": [100.0, 530.0, 900.0, 590.0],
+            "text": "Fig. S2. Supplementary sensitivity analysis.",
+        },
+    ]
+    inv = build_figure_inventory(blocks)
+    by_cap = {f["legend_block_id"]: f for f in inv["matched_figures"]}
+    assert by_cap["f2_cap"]["figure_number"] == 2
+    assert by_cap["f2_cap"]["figure_namespace"] == "main"
+    assert by_cap["f2_cap"]["figure_id"] == "figure_002"
+    assert by_cap["fs2_cap"]["figure_number"] == 2
+    assert by_cap["fs2_cap"]["figure_namespace"] == "supplementary"
+    assert by_cap["fs2_cap"]["figure_id"] == "figure_s002"
+
+
 # ---------------------------------------------------------------------------
 # 4. Figure 7. Cont. continuation & lowercase Figure 4a/4b vs inline prose
 # ---------------------------------------------------------------------------

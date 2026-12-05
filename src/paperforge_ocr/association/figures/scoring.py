@@ -32,8 +32,8 @@ _TABLE_PREFIX_PATTERN = re.compile(
 )
 
 _FIGURE_NUMBER_PATTERN = re.compile(
-    r"(?:Figure|Fig\.?|Supplementary\s+Figure|Supplementary\s+Fig\.?|"
-    r"Extended\s+Data\s+Figure|Extended\s+Data\s+Fig\.?|图|圖|ͼ)"
+    r"(?:Figure|Figs?\.?|Supplementary\s+Figure|Supplementary\s+Figs?\.?|"
+    r"Extended\s+Data\s+Figure|Extended\s+Data\s+Figs?\.?|图|圖|ͼ)"
     r"\s*(?:(?P<prefix>[A-Z])\.?\s*)?"
     r"(?>(?P<number>\d+(?:\.\d+)?(?:[-–—]\d+(?:\.\d+)?)?)"
     r"(?P<alpha_suffix>[A-Za-z](?![A-Za-z]))?)"
