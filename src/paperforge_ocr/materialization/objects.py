@@ -121,7 +121,7 @@ def render_table_object_markdown(table: dict[str, Any]) -> str:
         if assistive.lower().startswith("<table"):
             for line in table_html_to_lines(assistive):
                 if line.strip():
-                    parts.append(line)
+                    parts.append(normalize_ocr_math_text(line))
         else:
             parts.append(normalize_ocr_math_text(assistive))
     if table.get("page"):
@@ -823,6 +823,20 @@ def _write_table_object_task(
         attempts.append(result)
         was_cropped = result.success
 
+    assistive = str(data.get("assistive_text", "") or "").strip()
+    if not was_cropped and not assistive:
+        rec = _materialization_record(
+            kind="table",
+            object_id=tbl_id,
+            asset_path=asset_path_rel,
+            render_path="",
+            pdf_path=pdf_path,
+            attempts=attempts,
+            no_attempt_reason="source_asset_unavailable",
+        )
+        rec["status"] = "skipped"
+        return rec
+
     md = render_table_object_markdown(
         {
             "table_id": tbl_id,
@@ -834,7 +848,7 @@ def _write_table_object_task(
             "formal_table_number": data.get("formal_table_number"),
             "note_texts": data.get("note_texts", []),
             "note_match_reason": data.get("note_match_reason", ""),
-            "assistive_text": data.get("assistive_text", ""),
+            "assistive_text": assistive,
         }
     )
     _write_object_markdown(md, render_dir / f"{tbl_id}.md")
@@ -1272,7 +1286,7 @@ def _build_object_tasks(
         _add_orphan(asset)
 
     for i, table in enumerate(table_inventory.get("tables", [])):
-        tbl_id = f"table_{i + 1:03d}"
+        tbl_id = str(table.get("table_id") or f"table_{i + 1:03d}")
         page = table.get("page", 0)
         page_width, page_height = _page_dims(page)
         crop_bbox = table.get("render_bbox") or table.get("asset_bbox", [0, 0, 0, 0])
@@ -1486,6 +1500,15 @@ def extract_and_write_objects(
 
     figure_ids = {str(data["fig_id"]) for task_type, data in tasks if task_type == "figure"}
     table_ids = {str(data["tbl_id"]) for task_type, data in tasks if task_type == "table"}
+    table_render_ids = {
+        str(data["tbl_id"])
+        for task_type, data in tasks
+        if task_type == "table"
+        and (
+            (data.get("has_asset") and _is_valid_bbox(data.get("crop_bbox")) and pdf_path is not None and pdf_path.exists())
+            or bool(str(data.get("assistive_text") or "").strip())
+        )
+    }
     orphan_ids = {str(data["orphan_id"]) for task_type, data in tasks if task_type == "orphan"}
 
     def _has_asset(data: dict[str, Any]) -> bool:
@@ -1509,7 +1532,7 @@ def extract_and_write_objects(
         + [str(asset_root / "tables" / f"{oid}.jpg") for oid in sorted(table_asset_ids)]
         + [str(asset_root / "orphans" / f"{oid}.jpg") for oid in sorted(orphan_ids)],
         "render": [str(render_root / "figures" / f"{oid}.md") for oid in sorted(figure_ids | orphan_ids)]
-        + [str(render_root / "tables" / f"{oid}.md") for oid in sorted(table_ids)],
+        + [str(render_root / "tables" / f"{oid}.md") for oid in sorted(table_render_ids)],
     }
     all_targets = manifest["assets"] + manifest["render"]
     if len(set(all_targets)) != len(all_targets):
@@ -1661,7 +1684,7 @@ def extract_and_write_objects(
         staged_render_ids = {path.stem for path in (stage_render / "figures").glob("*.md")} | {
             path.stem for path in (stage_render / "tables").glob("*.md")
         }
-        missing_render = (figure_ids | table_ids | orphan_ids) - staged_render_ids
+        missing_render = (figure_ids | table_render_ids | orphan_ids) - staged_render_ids
         if missing_render:
             raise MaterializationError(f"staged markdown missing for: {sorted(missing_render)}")
 

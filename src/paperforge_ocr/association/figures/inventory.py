@@ -501,7 +501,7 @@ def _finalize_figure_identities(figure_inventory: dict[str, Any]) -> None:
         else:
             prefix = marker["prefix"]
             numeric_label = label[len(prefix) :] if prefix and label.startswith(prefix) else label
-            numeric_match = re.fullmatch(r"(\d+)([A-Z]?)", numeric_label)
+            numeric_match = re.fullmatch(r"(\d+)([A-Za-z]?)", numeric_label)
             if numeric_match:
                 suffix = "" if numeric_match.group(2) == "A" else numeric_match.group(2)
                 base_id = (

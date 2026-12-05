@@ -306,7 +306,8 @@ def audit_bundle_consistency(
         for tid, tbl in sorted(tbl_by_id.items()):
             rec = prov_tbls.get(tid)
             if rec is None:
-                errors.append(f"table_missing_from_provenance:{tid}")
+                if tbl.get("has_asset") or str(tbl.get("assistive_text") or "").strip():
+                    errors.append(f"table_missing_from_provenance:{tid}")
             elif tbl.get("has_asset") and rec.get("status") != "materialized":
                 if rec.get("pdf_input") == "available":
                     errors.append(f"table_materialization_failed:{tid}:{rec.get('reason')}")

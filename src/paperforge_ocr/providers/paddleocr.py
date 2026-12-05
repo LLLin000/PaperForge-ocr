@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import json
+import urllib.error
+import urllib.request
+import uuid
 from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -171,6 +174,92 @@ def normalize_paddleocr_payload(
     )
 
 
+class _UrllibResponse:
+    """Minimal ``requests.Response``-compatible adapter backed by stdlib ``urllib.request``."""
+
+    def __init__(self, status_code: int, body: bytes) -> None:
+        self.status_code = status_code
+        self._body = body
+        self.text = body.decode("utf-8", errors="replace")
+
+    def json(self) -> Any:
+        return json.loads(self.text)
+
+    def raise_for_status(self) -> None:
+        if self.status_code >= 400:
+            raise PaddleOCRProviderError(f"HTTP {self.status_code}: {self.text[:200]}")
+
+
+def _encode_multipart_formdata(
+    fields: Mapping[str, str], files: Mapping[str, Any]
+) -> tuple[bytes, str]:
+    boundary = f"----paperforgeocr-{uuid.uuid4().hex}"
+    chunks: list[bytes] = []
+    for name, val in fields.items():
+        chunks.append(
+            (
+                f"--{boundary}\r\n"
+                f'Content-Disposition: form-data; name="{name}"\r\n\r\n'
+                f"{val}\r\n"
+            ).encode()
+        )
+    for field_name, file_obj in files.items():
+        filename = Path(getattr(file_obj, "name", "document.pdf") or "document.pdf").name
+        content = file_obj.read()
+        if isinstance(content, str):
+            content = content.encode()
+        chunks.append(
+            (
+                f"--{boundary}\r\n"
+                f'Content-Disposition: form-data; name="{field_name}"; filename="{filename}"\r\n'
+                "Content-Type: application/octet-stream\r\n\r\n"
+            ).encode()
+        )
+        chunks.append(content)
+        chunks.append(b"\r\n")
+    chunks.append(f"--{boundary}--\r\n".encode())
+    return b"".join(chunks), f"multipart/form-data; boundary={boundary}"
+
+
+class _UrllibSession:
+    """Zero-dependency HTTP session fallback when ``requests`` is not installed."""
+
+    def _send(self, req: urllib.request.Request, *, timeout: int) -> _UrllibResponse:
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return _UrllibResponse(int(getattr(resp, "status", 200) or 200), resp.read())
+        except urllib.error.HTTPError as exc:
+            body = exc.read() if exc.fp is not None else str(exc).encode("utf-8", errors="replace")
+            return _UrllibResponse(int(exc.code), body)
+        except urllib.error.URLError as exc:
+            raise PaddleOCRProviderError(f"HTTP request failed: {exc.reason}") from exc
+
+    def post(
+        self,
+        url: str,
+        *,
+        headers: Mapping[str, str] | None = None,
+        data: Mapping[str, str] | None = None,
+        files: Mapping[str, Any] | None = None,
+        timeout: int = 120,
+    ) -> _UrllibResponse:
+        body, content_type = _encode_multipart_formdata(data or {}, files or {})
+        req_headers = dict(headers or {})
+        req_headers["Content-Type"] = content_type
+        req = urllib.request.Request(url, data=body, headers=req_headers, method="POST")
+        return self._send(req, timeout=timeout)
+
+    def get(
+        self,
+        url: str,
+        *,
+        headers: Mapping[str, str] | None = None,
+        timeout: int = 120,
+    ) -> _UrllibResponse:
+        req = urllib.request.Request(url, headers=dict(headers or {}), method="GET")
+        return self._send(req, timeout=timeout)
+
+
 class PaddleOCRTransport:
     """Optional HTTP transport client for PaddleOCR AI Studio async jobs API."""
 
@@ -191,9 +280,12 @@ class PaddleOCRTransport:
 
     def _get_session(self) -> Any:
         if self._session is None:
-            import requests
+            try:
+                import requests
 
-            self._session = requests.Session()
+                self._session = requests.Session()
+            except ImportError:
+                self._session = _UrllibSession()
         return self._session
 
     def _headers(self) -> dict[str, str]:

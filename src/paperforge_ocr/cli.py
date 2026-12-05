@@ -13,7 +13,7 @@ from typing import Any
 
 from paperforge_ocr import __version__
 from paperforge_ocr.arbiter import DEFAULT_MODELS_DIR
-from paperforge_ocr.compat import export_paperforge_v2
+from paperforge_ocr.export import project_bundle
 from paperforge_ocr.ir import export_ir_schemas
 from paperforge_ocr.providers import list_providers, resolve_provider
 from paperforge_ocr.runtime import EngineOptions, derive_document, parse_document
@@ -207,25 +207,32 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
     return 0 if info.get("raw_exists") else 1
 
 
-def _cmd_export_v2(args: argparse.Namespace) -> int:
-    res = export_paperforge_v2(args.bundle, args.output)
+def _cmd_export(args: argparse.Namespace) -> int:
+    res = project_bundle(
+        args.bundle,
+        args.output,
+        format=args.format,
+        mirror_root_markdown=args.mirror_root_markdown,
+        asset_prefix=args.asset_prefix,
+    )
     payload = {
         "doc_id": res.doc_id,
         "bundle_dir": str(res.bundle_dir),
-        "target_dir": str(res.target_dir),
+        "output_dir": str(res.output_dir),
+        "format": res.format,
         "bundle_result_hash": res.bundle_result_hash,
-        "v2_result_hash": res.v2_result_hash,
         "figure_count": res.figure_count,
         "table_count": res.table_count,
         "asset_count": res.asset_count,
+        "files_written": list(res.files_written),
         "paths": dict(res.paths),
     }
     if args.json:
         _print_json(payload)
     else:
         print(
-            f"Exported V2 {res.doc_id} -> {res.target_dir} "
-            f"(v2_hash={res.v2_result_hash[:12]}, figures={res.figure_count}, "
+            f"Exported ({res.format}) {res.doc_id} -> {res.output_dir} "
+            f"(hash={res.bundle_result_hash[:12]}, figures={res.figure_count}, "
             f"tables={res.table_count}, assets={res.asset_count})"
         )
     return 0
@@ -266,7 +273,15 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_parse = sub.add_parser("parse", help="Parse a source payload/PDF into a DocumentBundle.")
     p_parse.add_argument("source", help="Input payload path (ocr_payload.json / blocks.raw.jsonl / raw_document.json) or PDF.")
-    p_parse.add_argument("--bundle", "-b", required=True, help="Output DocumentBundle directory.")
+    p_parse.add_argument(
+        "--bundle",
+        "-b",
+        "--output",
+        "-o",
+        dest="bundle",
+        required=True,
+        help="Output DocumentBundle directory.",
+    )
     p_parse.add_argument("--doc-id", default=None, help="Override document identifier.")
     p_parse.add_argument("--provider", default="preparsed", help="OCR provider name (default: preparsed).")
     _add_engine_flags(p_parse)
@@ -291,14 +306,37 @@ def build_parser() -> argparse.ArgumentParser:
     p_providers.set_defaults(func=_cmd_providers)
 
     p_schema = sub.add_parser("schema", help="Export 5-Layer IR JSON Schema.")
-    p_schema.add_argument("--out", default=None, help="Optional output file path (stdout if omitted).")
+    p_schema.add_argument(
+        "--output",
+        "-o",
+        "--out",
+        dest="out",
+        default=None,
+        help="Optional output file path (stdout if omitted).",
+    )
     p_schema.set_defaults(func=_cmd_schema)
 
-    p_v2 = sub.add_parser("export-v2", help="Project a DocumentBundle to PaperForge V2 directory layout.")
-    p_v2.add_argument("bundle", help="Source DocumentBundle directory.")
-    p_v2.add_argument("--output", "-o", required=True, help="Target PaperForge V2 output directory.")
-    p_v2.add_argument("--json", action="store_true", help="Emit machine-readable JSON output.")
-    p_v2.set_defaults(func=_cmd_export_v2)
+    p_export = sub.add_parser("export", help="Project a DocumentBundle to a standalone GFM or Obsidian layout.")
+    p_export.add_argument("bundle", help="Source DocumentBundle directory.")
+    p_export.add_argument("--output", "-o", required=True, help="Target output directory.")
+    p_export.add_argument(
+        "--format",
+        choices=("gfm", "obsidian"),
+        default="gfm",
+        help="Markdown link format (default: gfm).",
+    )
+    p_export.add_argument(
+        "--mirror-root-markdown",
+        action="store_true",
+        help="Also write fulltext.md at the root of the output directory.",
+    )
+    p_export.add_argument(
+        "--asset-prefix",
+        default="assets",
+        help="Asset path prefix used in GFM image links (default: assets).",
+    )
+    p_export.add_argument("--json", action="store_true", help="Emit machine-readable JSON output.")
+    p_export.set_defaults(func=_cmd_export)
 
     return parser
 

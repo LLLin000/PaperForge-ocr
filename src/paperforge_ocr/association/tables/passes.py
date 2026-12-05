@@ -17,6 +17,7 @@ from paperforge_ocr.association.pairing.solver import solve_optimal_bipartite_as
 from paperforge_ocr.association.pairing.types import ClaimProposal, PassReport, ResourceRef
 from paperforge_ocr.association.tables.scoring import (
     _TABLE_PREFIX_PATTERN,
+    assign_deterministic_table_ids,
     score_table_match,
     table_has_rotated_content,
 )
@@ -293,6 +294,7 @@ class TableSamePagePass:
                 "caption_text": record["caption_text"],
                 "table_number": record["table_number"],
                 "formal_table_number": record["formal_table_number"],
+                "table_namespace": record.get("table_namespace") or "main",
                 "asset_block_id": top_asset.get("block_id", ""),
                 "asset_bbox": top_asset.get("bbox", [0, 0, 0, 0]),
                 "assistive_text": str(top_asset.get("text", "") or ""),
@@ -498,6 +500,7 @@ class TableSamePagePass:
                     record["status"] = "ambiguous"
                     continue
             self._emit_match(state, report, record, top_asset, top_score)
+        assign_deterministic_table_ids(state.matches, sort_tables=True)
         return report
 
 
@@ -618,6 +621,7 @@ class TableAdjacentPagePass:
                     "caption_text": record["caption_text"],
                     "table_number": record["table_number"],
                     "formal_table_number": record["formal_table_number"],
+                    "table_namespace": record.get("table_namespace") or "main",
                     "asset_block_id": top_asset.get("block_id", ""),
                     "asset_bbox": top_asset.get("bbox", [0, 0, 0, 0]),
                     "assistive_text": str(top_asset.get("text", "") or ""),
@@ -656,6 +660,7 @@ class TableAdjacentPagePass:
                 },
             )
             record["status"] = "matched"
+        assign_deterministic_table_ids(state.matches, sort_tables=True)
         return report
 
 

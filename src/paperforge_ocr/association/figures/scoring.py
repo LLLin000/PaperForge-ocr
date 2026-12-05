@@ -34,7 +34,20 @@ _TABLE_PREFIX_PATTERN = re.compile(
 _FIGURE_NUMBER_PATTERN = re.compile(
     r"(?:Figure|Fig\.?|Supplementary\s+Figure|Supplementary\s+Fig\.?|"
     r"Extended\s+Data\s+Figure|Extended\s+Data\s+Fig\.?|图|圖|ͼ)"
-    r"\s*(?:(?P<prefix>[A-Z])\.?\s*)?(?P<number>\d+(?:\.\d+)?(?:[-–—]\d+(?:\.\d+)?)?)(?P<alpha_suffix>(?-i:[A-Z]))?",
+    r"\s*(?:(?P<prefix>[A-Z])\.?\s*)?"
+    r"(?>(?P<number>\d+(?:\.\d+)?(?:[-–—]\d+(?:\.\d+)?)?)"
+    r"(?P<alpha_suffix>[A-Za-z](?![A-Za-z]))?)"
+    r"(?!(?:\s*[,–—-]\s*[A-Za-z])*\s+"
+    r"(?:shows?|illustrates?|demonstrates?|depicts?|presents?|compares?|summarizes?|indicates?|reveals?|are|is|was|were|in|and)\b)",
+    flags=re.IGNORECASE,
+)
+
+_FIGURE_INLINE_PROSE_PATTERN = re.compile(
+    r"^\s*(?:Figure|Fig\.?|Supplementary\s+Figure|Supplementary\s+Fig\.?|"
+    r"Extended\s+Data\s+Figure|Extended\s+Data\s+Fig\.?)\s*"
+    r"(?:[A-Z]\.?\s*)?\d+(?:\.\d+)?(?:[-–—]\d+(?:\.\d+)?)?"
+    r"(?:[A-Za-z](?:\s*[,–—-]\s*[A-Za-z])*)?\s+"
+    r"(?:shows?|illustrates?|demonstrates?|depicts?|presents?|compares?|summarizes?|indicates?|reveals?|are|is|was|were|in|and)\b",
     flags=re.IGNORECASE,
 )
 
@@ -57,7 +70,7 @@ _TRUNCATED_LEGEND_ONLY_PATTERN = re.compile(
 )
 
 _FIGURE_CONTINUATION_PATTERN = re.compile(
-    r"\(\s*cont(?:inued)?\.?\s*\)|\bcontinued\b",
+    r"\(\s*cont(?:inued)?\.?\s*\)|\bcontinued\b|\bcont\.(?=\s|$|[:\-–—])|\bcont\s*$",
     re.IGNORECASE,
 )
 
@@ -221,6 +234,8 @@ def is_formal_legend(text: str, block: dict[str, Any] | None = None, page_width:
     if not text:
         return False
     if has_table_prefix(text):
+        return False
+    if _FIGURE_INLINE_PROSE_PATTERN.match(text):
         return False
     if _FIGURE_NUMBER_PATTERN.search(text):
         return True

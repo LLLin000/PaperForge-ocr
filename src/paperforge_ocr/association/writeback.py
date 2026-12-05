@@ -27,6 +27,8 @@ _RE_PAGE_NUM_OR_MARKER = re.compile(
     re.I,
 )
 
+_RE_PANEL_LABEL = re.compile(r"^\(?[A-Za-z]\)?[\.:]?$")
+
 _INNER_TEXT_SKIP_ROLES = frozenset(
     {
         "figure_asset",
@@ -380,11 +382,13 @@ def apply_object_writebacks(
             fig.setdefault("consumed_block_ids", []).extend(fig_consumed)
             consumed_block_ids.setdefault(figure_id, []).extend(fig_consumed)
 
-    # --- Table asset writeback ---
-    for tbl in table_inventory.get("tables", []):
-        table_id = str(tbl.get("table_id", ""))
+    # --- Table asset & caption writeback ---
+    for idx, tbl in enumerate(table_inventory.get("tables", [])):
+        table_id = str(tbl.get("table_id") or f"table_{idx + 1:03d}")
+        if not tbl.get("table_id"):
+            tbl["table_id"] = table_id
         tbl_consumed: list[str] = []
-        asset_bid = str(tbl.get("asset_block_id", ""))
+        asset_bid = str(tbl.get("asset_block_id") or "")
         tbl_asset_page = tbl.get("asset_page")
         if tbl_asset_page is None:
             segs = tbl.get("segments") or []
@@ -393,7 +397,7 @@ def apply_object_writebacks(
             else:
                 tbl_asset_page = resource_page(tbl) or 0
         tbl_page = int(tbl_asset_page or 0)
-        block = block_by_page_and_id.get((tbl_page, asset_bid))
+        block = block_by_page_and_id.get((tbl_page, asset_bid)) if asset_bid else None
         if block is not None and not block.get("_object_writeback_phase"):
             block["role"] = "table_html"
             _mark_owned(block, family="table", owner_id=table_id, owner_role="asset", reason="matched_asset")
@@ -410,9 +414,39 @@ def apply_object_writebacks(
             )
             applied.append({"block_id": asset_bid, "role": "table_html"})
             tbl_consumed.append(asset_bid)
+
+        cap_bid = str(tbl.get("caption_block_id") or "")
+        cap_page = int(resource_page(tbl) or 0)
+        cap_block = block_by_page_and_id.get((cap_page, cap_bid)) if cap_bid else None
+        if tbl.get("has_asset") and cap_block is not None and not cap_block.get("_object_writeback_phase"):
+            cap_block["_object_owner_family"] = "table"
+            cap_block["_object_owner_id"] = table_id
+            cap_block["_object_owner_role"] = "caption"
+            cap_block["_object_association_reason"] = "matched_caption"
+            cap_block["_object_writeback_phase"] = "post_inventory"
+            claims.append(
+                {
+                    "owner_family": "table",
+                    "owner_id": table_id,
+                    "owner_role": "caption",
+                    "association_reason": "matched_caption",
+                    "confidence": 1.0,
+                    "source_phase": "post_inventory",
+                    "source_block_ids": [cap_bid],
+                }
+            )
+            applied.append({"block_id": cap_bid, "role": str(cap_block.get("role") or "table_caption")})
+            if cap_bid not in tbl_consumed:
+                tbl_consumed.append(cap_bid)
+
         if tbl_consumed:
-            tbl.setdefault("consumed_block_ids", []).extend(tbl_consumed)
-            consumed_block_ids.setdefault(table_id, []).extend(tbl_consumed)
+            existing_tbl_consumed = set(tbl.setdefault("consumed_block_ids", []))
+            for cbid in tbl_consumed:
+                if cbid not in existing_tbl_consumed:
+                    tbl["consumed_block_ids"].append(cbid)
+                    existing_tbl_consumed.add(cbid)
+                if cbid not in consumed_block_ids.setdefault(table_id, []):
+                    consumed_block_ids[table_id].append(cbid)
 
     attach_ownership_conflicts(figure_inventory, table_inventory)
 
@@ -758,6 +792,89 @@ def apply_object_writebacks(
             )
             applied.append({"block_id": bid_str, "role": "figure_inner_text"})
 
+    # --- Claim remaining unowned pre-tagged panel labels near matched tables on the same page ---
+    matched_tables_by_page: dict[int, list[tuple[dict[str, Any], list[float]]]] = {}
+    for idx, tbl in enumerate(table_inventory.get("tables", [])):
+        if not tbl.get("has_asset"):
+            continue
+        treg = tbl.get("render_bbox") or tbl.get("asset_bbox")
+        if not treg or len(treg) < 4:
+            continue
+        tpg = tbl.get("asset_page")
+        if tpg is None:
+            segs = tbl.get("segments") or []
+            if segs and isinstance(segs[0], dict) and segs[0].get("page"):
+                tpg = segs[0].get("page")
+            else:
+                tpg = resource_page(tbl) or 0
+        tpg_int = int(tpg or 0)
+        if tpg_int > 0:
+            if not tbl.get("table_id"):
+                tbl["table_id"] = f"table_{idx + 1:03d}"
+            matched_tables_by_page.setdefault(tpg_int, []).append((tbl, [float(x) for x in treg[:4]]))
+
+    for tpg, tbl_entries in matched_tables_by_page.items():
+        same_page_blocks = page_blocks_by_page.get(tpg, [])
+        fpw, fph = infer_page_dims(same_page_blocks)
+        for block in same_page_blocks:
+            if (
+                block.get("_object_writeback_phase")
+                or block.get("_object_owner_id")
+                or str(block.get("role") or "") != "figure_inner_text"
+            ):
+                continue
+            txt_panel = str(block.get("text") or "").strip()
+            if not (_RE_PANEL_LABEL.match(txt_panel) or str(block.get("seed_role") or "") == "figure_inner_text"):
+                continue
+            bid = block.get("block_id")
+            bb = block.get("bbox") or []
+            if bid is None or len(bb) < 4:
+                continue
+            pw = float(block.get("page_width") or fpw)
+            ph = float(block.get("page_height") or fph)
+            x_lim = max(80.0, pw * 0.08) if pw > 10.0 else 0.08
+            y_lim = max(80.0, ph * 0.08) if ph > 10.0 else 0.08
+            bx0, by0, bx1, by1 = float(bb[0]), float(bb[1]), float(bb[2]), float(bb[3])
+
+            best_tbl: dict[str, Any] | None = None
+            best_dist = float("inf")
+            for tbl, treg in tbl_entries:
+                tx0, ty0, tx1, ty1 = treg
+                xg = max(0.0, max(bx0 - tx1, tx0 - bx1))
+                yg = max(0.0, max(by0 - ty1, ty0 - by1))
+                if xg <= x_lim and yg <= y_lim:
+                    dist = xg + yg
+                    if dist < best_dist:
+                        best_dist = dist
+                        best_tbl = tbl
+            if best_tbl is None:
+                continue
+            table_id = str(best_tbl.get("table_id") or "")
+            _mark_owned(
+                block,
+                family="table",
+                owner_id=table_id,
+                owner_role="panel_label",
+                reason="panel_label_adjacent_table",
+            )
+            bid_str = str(bid)
+            if bid_str not in best_tbl.setdefault("consumed_block_ids", []):
+                best_tbl["consumed_block_ids"].append(bid_str)
+            if bid_str not in consumed_block_ids.setdefault(table_id, []):
+                consumed_block_ids[table_id].append(bid_str)
+            claims.append(
+                {
+                    "owner_family": "table",
+                    "owner_id": table_id,
+                    "owner_role": "panel_label",
+                    "association_reason": "panel_label_adjacent_table",
+                    "confidence": 0.85,
+                    "source_phase": "post_inventory",
+                    "source_block_ids": [bid_str],
+                }
+            )
+            applied.append({"block_id": bid_str, "role": "figure_inner_text"})
+
     # --- Claim remaining unowned inner_text / contained blocks for unresolved figure clusters ---
     clusters_by_page: dict[int, list[tuple[dict[str, Any], list[float]]]] = {}
     for idx, cluster in enumerate(figure_inventory.get("unresolved_clusters", []) or ()):
@@ -838,6 +955,29 @@ def apply_object_writebacks(
                 }
             )
             applied.append({"block_id": bid_str, "role": "figure_inner_text"})
+
+    # --- Demote remaining unclaimable seed-tagged panel labels cleanly ---
+    for block in structured_blocks:
+        if (
+            block.get("_object_writeback_phase")
+            or block.get("_object_owner_id")
+            or block.get("_object_consumed")
+            or block.get("_figure_contained")
+        ):
+            continue
+        if str(block.get("role") or "") != "figure_inner_text":
+            continue
+        txt_panel = str(block.get("text") or "").strip()
+        if _RE_PANEL_LABEL.match(txt_panel) or str(block.get("seed_role") or "") == "figure_inner_text":
+            block["_object_consumed"] = False
+            block["role"] = "noise"
+            block["role_candidate"] = "noise"
+            block["render_default"] = False
+            block["index_default"] = False
+            block["_demoted_reason"] = "unclaimed_panel_label"
+            skipped.append(
+                {"block_id": str(block.get("block_id", "")), "score": 0.0, "reason": "unclaimed_panel_label"}
+            )
 
     # --- Ensure figure crop_bbox expands to cover all claimed inner_text blocks ---
     for fig in figure_inventory.get("matched_figures", []):

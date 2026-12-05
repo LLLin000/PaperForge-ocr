@@ -339,9 +339,15 @@ def build_structure_tree(
         and str(e.get("role") or "") not in _NON_BODY_PREAMBLE_ROLES
     ]
     if pre_body_events:
+        first_event = pre_body_events[0]
         pre_ids = [f"p{e['page']}:{e['block_id']}" for e in pre_body_events]
         pre_pages = [int(e["page"]) for e in pre_body_events if e.get("page") is not None]
-        first_pg = min(pre_pages) if pre_pages else 1
+        anchor_pg = (
+            int(first_event["page"])
+            if first_event.get("page") is not None
+            else (min(pre_pages) if pre_pages else 1)
+        )
+        first_pg = min(pre_pages) if pre_pages else anchor_pg
         last_pg = max(pre_pages) if pre_pages else first_pg
         root_nodes.insert(
             0,
@@ -350,8 +356,8 @@ def build_structure_tree(
                 "kind": "section",
                 "title": "Opening",
                 "level": 2,
-                "block_id": pre_body_events[0]["block_id"],
-                "page": first_pg,
+                "block_id": first_event["block_id"],
+                "page": anchor_pg,
                 "page_span": [first_pg, last_pg],
                 "synthetic": True,
                 "own_block_ids": pre_ids,

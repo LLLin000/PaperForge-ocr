@@ -62,7 +62,7 @@ RE_TBL_CAP = re.compile(
     r"^\s*(?:supplementary\s+)?(?:table|tbl\.?|表|附表|续表)\s*[sS]?\d+", re.I
 )
 RE_BODY_VERB_AFTER_FIG = re.compile(
-    r"^\s*(?:fig(?:ure|\.)?|table|tbl\.?)\s*[sS]?\d+(?:\s*\([a-zA-Z0-9,\s\-–]+\)|[a-zA-Z])?\s+"
+    r"^\s*(?:fig(?:ure|\.)?|table|tbl\.?)\s*[sS]?\d+(?:\s*\([a-zA-Z0-9,\s\-–]+\)|[a-zA-Z](?:\s*[,–—-]\s*[a-zA-Z])*)?\s+"
     r"(?:shows?|demonstrates?|illustrates?|presents?|summarizes?|depicts?|reveals?|compares?|indicates?|displays?|lists?|is\s+shown|was\s+used|can\s+be)\b",
     re.I,
 )

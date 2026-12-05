@@ -406,7 +406,13 @@ def load_readiness_policy(
         if path.suffix.lower() == ".json":
             override = json.loads(raw_text) or {}
         else:
-            import yaml
+            try:
+                import yaml
+            except ImportError as exc:
+                raise ImportError(
+                    "PyYAML is required to load YAML readiness policies; "
+                    "install with `pip install paperforge-ocr[yaml]` or pass a .json policy file."
+                ) from exc
 
             override = yaml.safe_load(raw_text) or {}
         merged = _deep_merge(merged, override)

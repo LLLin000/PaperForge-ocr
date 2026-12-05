@@ -129,13 +129,15 @@ def _html_table_to_gfm(html_text: str) -> list[str]:
     parsed_rows: list[list[str]] = []
     for row in rows_raw:
         cells = [
-            " ".join(unescape(re.sub(r"<[^>]+>", " ", body)).split()).replace("|", "\\|")
+            normalize_ocr_math_text(
+                " ".join(unescape(re.sub(r"<[^>]+>", " ", body)).split())
+            ).replace("|", "\\|")
             for _tag, body in _RE_CELL.findall(row)
         ]
         if any(cells):
             parsed_rows.append(cells)
     if not parsed_rows:
-        return [ln for ln in table_html_to_lines(html_text) if ln.strip()]
+        return [normalize_ocr_math_text(ln) for ln in table_html_to_lines(html_text) if ln.strip()]
 
     max_cols = max(len(r) for r in parsed_rows)
     if max_cols <= 1:

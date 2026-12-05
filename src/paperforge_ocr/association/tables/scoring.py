@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
 from typing import Any
 
 from paperforge_ocr.association._helpers import match_role, resource_page
@@ -11,9 +12,16 @@ _TABLE_NUM_TOKEN = r"(?:[A-Z]\d+(?:\.\d+)?|\d+(?:\.\d+)?|[IVXLCDM]+)"
 
 _TABLE_PREFIX_PATTERN = re.compile(
     rf"^(?:Table|Supplementary\s+Table|Extended\s+Data\s+Table|表|(?:\ufffc|\ufffd\ufffd))\s*"
-    rf"(?:S\.?\s*)?({_TABLE_NUM_TOKEN})\b",
+    rf"(?:(?P<s_prefix>S)\.?\s*)?(?P<token>{_TABLE_NUM_TOKEN})\b",
     flags=re.IGNORECASE,
 )
+
+_TABLE_NAMESPACE_RANK: dict[str, int] = {
+    "main": 0,
+    "supplementary": 1,
+    "extended_data": 2,
+    "appendix": 3,
+}
 
 _CONTINUATION_PATTERN = re.compile(r"\(cont(?:inued)?\.?\)", re.IGNORECASE)
 
@@ -52,7 +60,135 @@ def _parse_table_number_token(token: str) -> int | None:
 
 def extract_table_number(text: str) -> int | None:
     m = _TABLE_PREFIX_PATTERN.search(str(text or ""))
-    return _parse_table_number_token(m.group(1)) if m else None
+    return _parse_table_number_token(m.group("token")) if m else None
+
+
+def extract_table_marker(text: str) -> dict[str, Any]:
+    """Extract normalized namespace, number, and prefix metadata from a table caption."""
+    raw = str(text or "")
+    m = _TABLE_PREFIX_PATTERN.search(raw)
+    if not m:
+        return {
+            "namespace": "main",
+            "number": None,
+            "alpha_prefix": None,
+        }
+    token = m.group("token") or ""
+    s_prefix = bool(m.group("s_prefix"))
+    lower = raw.lower()
+    alpha_prefix: str | None = None
+    alpha_match = re.fullmatch(r"([A-Za-z])\d+(?:\.\d+)?", token)
+    if alpha_match:
+        letter = alpha_match.group(1).upper()
+        if letter == "S":
+            s_prefix = True
+        else:
+            alpha_prefix = letter
+
+    if "extended data" in lower or "extended table" in lower:
+        namespace = "extended_data"
+    elif s_prefix or "supplementary" in lower or "supporting" in lower or "additional file" in lower:
+        namespace = "supplementary"
+    elif alpha_prefix:
+        namespace = "appendix"
+    else:
+        namespace = "main"
+
+    return {
+        "namespace": namespace,
+        "number": _parse_table_number_token(token),
+        "alpha_prefix": alpha_prefix,
+    }
+
+
+def extract_table_namespace(text: str) -> str:
+    return str(extract_table_marker(text)["namespace"])
+
+
+def format_table_id(namespace: str, number: int, alpha_prefix: str | None = None) -> str:
+    """Format canonical table ID matching the figure ID namespace convention."""
+    if namespace == "supplementary":
+        return f"table_s{number:03d}"
+    if namespace == "extended_data":
+        return f"table_ed{number:03d}"
+    if namespace == "appendix":
+        return f"table_{(alpha_prefix or 'x').lower()}{number:03d}"
+    return f"table_{number:03d}"
+
+
+def table_sort_key(table: Mapping[str, Any]) -> tuple[int, float, int, str]:
+    """Deterministic sort key: ``(table_namespace_rank, table_number_or_inf, page, first_block_id)``."""
+    marker = extract_table_marker(str(table.get("caption_text") or table.get("caption") or ""))
+    ns = str(table.get("table_namespace") or marker["namespace"] or "main")
+    ns_rank = _TABLE_NAMESPACE_RANK.get(ns, 4)
+    raw_num = table.get("formal_table_number")
+    if raw_num is None:
+        raw_num = table.get("table_number")
+    if raw_num is None:
+        raw_num = marker["number"]
+    try:
+        num_key = float(raw_num) if raw_num is not None else float("inf")
+    except (TypeError, ValueError):
+        num_key = float("inf")
+    page_key = int(table.get("page") or 0)
+    first_bid = str(table.get("caption_block_id") or table.get("asset_block_id") or "")
+    return (ns_rank, num_key, page_key, first_bid)
+
+
+def assign_deterministic_table_ids(
+    tables: list[dict[str, Any]],
+    *,
+    sort_tables: bool = True,
+) -> list[dict[str, Any]]:
+    """Sort tables deterministically and assign unique non-empty ``table_id`` on every entry."""
+    if sort_tables:
+        tables.sort(key=table_sort_key)
+
+    # Assign canonical IDs to matched tables first so unmatched duplicates never steal table_001..N.
+    ordered_for_ids = [t for t in tables if t.get("has_asset")] + [
+        t for t in tables if not t.get("has_asset")
+    ]
+    used_ids: set[str] = set()
+    for tbl in ordered_for_ids:
+        marker = extract_table_marker(str(tbl.get("caption_text") or tbl.get("caption") or ""))
+        ns = str(tbl.get("table_namespace") or marker["namespace"] or "main")
+        tbl["table_namespace"] = ns
+
+        raw_num = tbl.get("formal_table_number")
+        if raw_num is None:
+            raw_num = tbl.get("table_number")
+        if raw_num is None:
+            raw_num = marker["number"]
+        try:
+            num_int = int(raw_num) if raw_num is not None else None
+        except (TypeError, ValueError):
+            num_int = None
+
+        page = int(tbl.get("page") or 0)
+        raw_bid = str(tbl.get("caption_block_id") or tbl.get("asset_block_id") or "")
+        safe_bid = re.sub(r"[^a-zA-Z0-9_-]+", "-", raw_bid).strip("-") or "unknown"
+
+        if num_int is not None and num_int > 0:
+            base_id = format_table_id(ns, num_int, alpha_prefix=marker["alpha_prefix"])
+        else:
+            base_id = f"table_{ns}_p{page:03d}_b{safe_bid}"
+
+        tid = base_id
+        if tid in used_ids:
+            if tbl.get("is_continuation") and f"{base_id}_cont" not in used_ids:
+                tid = f"{base_id}_cont"
+            else:
+                tid = f"{base_id}_p{page:03d}_b{safe_bid}"
+        seq = 2
+        while tid in used_ids:
+            tid = f"{base_id}_{seq}"
+            seq += 1
+        used_ids.add(tid)
+        tbl["table_id"] = tid
+
+    if sort_tables:
+        tables.sort(key=table_sort_key)
+    return tables
 
 
 def is_continuation_caption(text: str) -> bool:

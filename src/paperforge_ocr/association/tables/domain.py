@@ -7,7 +7,9 @@ from typing import Any
 
 from paperforge_ocr.association._helpers import match_role, resource_page
 from paperforge_ocr.association.tables.scoring import (
+    assign_deterministic_table_ids,
     extract_base_table_number,
+    extract_table_marker,
     extract_table_number,
     is_continuation_caption,
     is_insufficient_table_caption_evidence,
@@ -103,13 +105,15 @@ class TableCandidateIndex:
         caption_records = []
         for caption in captions:
             text = str(caption.get("text", "") or "")
+            marker = extract_table_marker(text)
             caption_records.append(
                 {
                     "caption": caption,
                     "caption_block_id": str(caption.get("block_id", "")),
                     "caption_text": text,
-                    "table_number": extract_table_number(text),
+                    "table_number": record_num if (record_num := extract_table_number(text)) is not None else marker["number"],
                     "formal_table_number": extract_base_table_number(text),
+                    "table_namespace": marker["namespace"],
                     "is_continuation": is_continuation_caption(text),
                     "is_validation_first_candidate": is_validation_first_table_candidate(caption),
                     "is_weak_truncated": is_insufficient_table_caption_evidence(caption),
@@ -160,6 +164,7 @@ def assemble_table_inventory(
                 "caption_text": record["caption_text"],
                 "table_number": record["table_number"],
                 "formal_table_number": record["formal_table_number"],
+                "table_namespace": record.get("table_namespace") or "main",
                 "asset_block_id": None,
                 "asset_bbox": [],
                 "assistive_text": "",
@@ -195,12 +200,13 @@ def assemble_table_inventory(
         for _, asset in page_assets
         if str(asset.get("block_id", "")) not in used_asset_ids
     ]
+    tables = assign_deterministic_table_ids(list(state.matches) + unmatched_table_entries, sort_tables=True)
     return {
-        "tables": list(state.matches) + unmatched_table_entries,
+        "tables": tables,
         "held_tables": held_tables,
         "unmatched_captions": unmatched_captions,
         "unmatched_assets": unmatched_assets,
         "official_table_count": len(
-            [t for t in state.matches if t.get("has_asset") and not t.get("is_continuation")]
+            [t for t in tables if t.get("has_asset") and not t.get("is_continuation")]
         ),
     }
