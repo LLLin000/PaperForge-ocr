@@ -860,6 +860,9 @@ def derive_document(
             "fingerprints": fingerprints,
             "degradations": list(health_summary.degradations),
             "consistency_passed": consistency.passed,
+            "ocr_engine_version": str(health_dict.get("ocr_engine_version") or ""),
+            "stage_versions": dict(health_dict.get("stage_versions") or {}),
+            "signal_flags": int(health_dict.get("signal_flags") or 0),
         }
         result_hash, manifest = bundle.write_derived_atomic(stage_dir, manifest_extra=manifest_extra)
         stage_dir = None

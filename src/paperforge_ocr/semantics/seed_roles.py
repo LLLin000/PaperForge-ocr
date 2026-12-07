@@ -21,6 +21,7 @@ from paperforge_ocr.evidence.blueprint import (
     RE_H3_NUM,
     RE_TBL_CAP,
     RE_TOP_LEVEL_ANCHOR,
+    ROMAN_NUMERAL_TOKEN,
     norm_box,
 )
 
@@ -54,17 +55,20 @@ _PREPROOF_RE = re.compile(
     re.I,
 )
 _ROMAN_TBL_CAP_RE = re.compile(
-    r"^\s*(?:[Ss]upplementary\s+)?(?:[Tt]able|TABLE|[Tt][Bb][Ll]\.?|TBL\.?)\s+"
-    r"(?:[IVXLCDM]{1,6})(?=\s*[:.\-–—]|\s+[A-Z0-9]|\s*$)"
+    rf"^\s*(?:[Ss]upplementary\s+)?(?:[Tt]able|TABLE|[Tt][Bb][Ll]\.?|TBL\.?)\s+"
+    rf"{ROMAN_NUMERAL_TOKEN}(?=\s*[:.\-–—]|\s+[A-Z0-9]|\s*$)"
 )
 _ROMAN_TBL_BODY_VERB_RE = re.compile(
-    r"^\s*(?:[Tt]able|[Tt][Bb][Ll]\.?)\s+[IVXLCDM]{1,6}\s+"
+    rf"^\s*(?:[Tt]able|[Tt][Bb][Ll]\.?)\s+{ROMAN_NUMERAL_TOKEN}\s+"
     r"(?:shows?|demonstrates?|illustrates?|presents?|summarizes?|depicts?|reveals?|compares?|indicates?|displays?|lists?|is\s+shown|was\s+used|can\s+be)\b",
     re.I,
 )
 _PANEL_LABEL_RE = re.compile(r"^\(?[A-Za-z]\)?[\.:]?$")
-_FRONTIERS_FIG_RE = re.compile(r"^FIGURE\s+\d+[A-Za-z]?\s*\|\s+.+", re.I)
-_CAPTION_DELIM_RE = re.compile(r"^\s*(?:supplementary\s+|extended\s+data\s+)?(?:figure|fig\.?)\s*[sS]?\d+[a-z]?\s*[.:|—–-]", re.I)
+_FRONTIERS_FIG_RE = re.compile(rf"^FIGURE\s+(?:\d+[A-Za-z]?|{ROMAN_NUMERAL_TOKEN})\s*\|\s+.+", re.I)
+_CAPTION_DELIM_RE = re.compile(
+    rf"^\s*(?:supplementary\s+|extended\s+data\s+)?(?:figure|fig\.?)\s*(?:[sS]?\d+[a-z]?|{ROMAN_NUMERAL_TOKEN})\s*[.:|—–-]",
+    re.I,
+)
 _REF_HEAD_RE = re.compile(
     r"^(?:references?(?:\s+and\s+(?:notes?|further\s+reading))?|bibliography|cited\s+references?|works?\s+cited|literature\s+cited|reference\s+list|参考文献)\s*:?\s*$",
     re.I,
@@ -72,7 +76,10 @@ _REF_HEAD_RE = re.compile(
 _REF_ITEM_RE = re.compile(
     r"^\s*(?:\[\d+\]\s+\S|\(\d+\)\s+[A-Z]|\d+\.\s+[A-Z][A-Za-z'\-]+|[A-Z][A-Za-z'\-]+(?:\s+[A-Z]{1,3})?,.*\(\d{4}[a-z]?\))"
 )
-_FIG_DESC_OPEN_RE = re.compile(r"^(?:this\s+fig(?:ure|\.)?|the\s+fig(?:ure|\.)?|fig(?:ure|\.)?\s*\d+)\b", re.I)
+_FIG_DESC_OPEN_RE = re.compile(
+    rf"^(?:this\s+fig(?:ure|\.)?|the\s+fig(?:ure|\.)?|fig(?:ure|\.)?\s*(?:\d+|{ROMAN_NUMERAL_TOKEN}))\b",
+    re.I,
+)
 _ROMAN_HEAD_RE = re.compile(r"^\s*[IVXLCDM]{1,4}\.\s+[A-Z]")
 _ALPHA_SUB_RE = re.compile(r"^\s*[A-Z]\.\s+[A-Z]")
 _HEADING_NUM_DEPTH_RE = re.compile(r"^\s*(\d+(?:\.\d+)*)")
@@ -164,10 +171,127 @@ def _heading_role_for_text(text: str) -> str:
     return "subsection_heading"
 
 
+def _non_space_spans(b: dict[str, Any]) -> list[dict[str, Any]]:
+    spans = b.get("span_metadata")
+    if not isinstance(spans, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for s in spans:
+        if not isinstance(s, dict):
+            continue
+        if "text" in s and not str(s.get("text") or "").strip():
+            continue
+        if str(s.get("font") or "").lower().startswith("dummy-space"):
+            continue
+        if s.get("size") is None:
+            continue
+        out.append(s)
+    return out
+
+
+def _dominant_font_size(b: dict[str, Any]) -> float | None:
+    counts: dict[float, int] = {}
+    for s in _non_space_spans(b):
+        sz = round(float(s["size"]), 2)
+        w = max(len(str(s.get("text") or "").strip()), 1)
+        counts[sz] = counts.get(sz, 0) + w
+    if not counts:
+        return None
+    return max(counts, key=lambda k: counts[k])
+
+
+def _dominant_font_name(b: dict[str, Any]) -> str | None:
+    counts: dict[str, int] = {}
+    for s in _non_space_spans(b):
+        fn = str(s.get("font") or "").strip()
+        if not fn:
+            continue
+        w = max(len(str(s.get("text") or "").strip()), 1)
+        counts[fn] = counts.get(fn, 0) + w
+    if not counts:
+        return None
+    return max(counts, key=lambda k: counts[k])
+
+
+def _font_styles_compatible(a: dict[str, Any], b: dict[str, Any]) -> bool:
+    sa, sb = _dominant_font_size(a), _dominant_font_size(b)
+    if sa is not None and sb is not None and abs(sa - sb) > 0.6:
+        return False
+    fa, fb = _dominant_font_name(a), _dominant_font_name(b)
+    if fa is not None and fb is not None and fa.lower() != fb.lower():
+        return False
+    return True
+
+
+def _split_multilevel_paragraph_titles(rows: list[dict[str, Any]]) -> None:
+    """Split single `paragraph_title` blocks that contain multiple headings at distinct font sizes."""
+    expanded: list[dict[str, Any]] = []
+    for row in rows:
+        label = str(row.get("raw_label") or row.get("block_label") or "").lower()
+        raw_text = str(row.get("text") or row.get("block_content") or "")
+        spans = _non_space_spans(row)
+        if label != "paragraph_title" or "\n" not in raw_text or len(spans) < 2:
+            expanded.append(row)
+            continue
+
+        runs: list[list[dict[str, Any]]] = [[spans[0]]]
+        cur_size = float(spans[0]["size"])
+        for sp in spans[1:]:
+            sp_size = float(sp["size"])
+            if abs(sp_size - cur_size) > 0.6:
+                runs.append([sp])
+                cur_size = sp_size
+            else:
+                runs[-1].append(sp)
+
+        if len(runs) < 2:
+            expanded.append(row)
+            continue
+
+        lines = [ln.strip() for ln in raw_text.split("\n") if ln.strip()]
+        has_span_text = all(bool(str(s.get("text") or "").strip()) for s in spans)
+        if len(lines) != len(runs) and not has_span_text:
+            expanded.append(row)
+            continue
+
+        bbox = row.get("bbox")
+        has_bbox = isinstance(bbox, list) and len(bbox) >= 4
+        n_runs = len(runs)
+        for idx, run in enumerate(runs):
+            if len(lines) == n_runs:
+                seg_text = lines[idx]
+            else:
+                seg_text = " ".join(str(s.get("text") or "").strip() for s in run).strip()
+            if not seg_text:
+                continue
+            part = dict(row)
+            part["text"] = seg_text
+            if "block_content" in part:
+                part["block_content"] = seg_text
+            part["span_metadata"] = run
+            if idx > 0:
+                if part.get("id") is not None:
+                    part["id"] = f"{part['id']}_sub{idx}"
+                if part.get("block_id") is not None:
+                    part["block_id"] = f"{part['block_id']}_sub{idx}"
+            if has_bbox:
+                x0, y0, x1, y1 = bbox[0], bbox[1], bbox[2], bbox[3]
+                h = y1 - y0
+                part["bbox"] = [
+                    x0,
+                    y0 + (h * idx) / n_runs,
+                    x1,
+                    y0 + (h * (idx + 1)) / n_runs,
+                ]
+            expanded.append(part)
+    rows[:] = expanded
+
+
 def merge_adjacent_headings(rows: list[dict[str, Any]]) -> None:
     """Merge consecutive `paragraph_title` blocks split by OCR line wraps in the same column."""
+    _split_multilevel_paragraph_titles(rows)
     for row in rows:
-        if str(row.get("raw_label") or "").lower() == "paragraph_title":
+        if str(row.get("raw_label") or row.get("block_label") or "").lower() == "paragraph_title":
             row["text"] = str(row.get("text") or "").replace("\n", " ")
 
     def _col(b: dict[str, Any]) -> int:
@@ -194,13 +318,14 @@ def merge_adjacent_headings(rows: list[dict[str, Any]]) -> None:
     while i < len(rows) - 1:
         cur, nxt = rows[i], rows[i + 1]
         if (
-            str(cur.get("raw_label") or "").lower() == "paragraph_title"
-            and str(nxt.get("raw_label") or "").lower() == "paragraph_title"
+            str(cur.get("raw_label") or cur.get("block_label") or "").lower() == "paragraph_title"
+            and str(nxt.get("raw_label") or nxt.get("block_label") or "").lower() == "paragraph_title"
             and cur.get("page") == nxt.get("page")
             and _col(cur) == _col(nxt)
             and -0.005 <= _norm_vgap(cur, nxt) <= 0.022
             and _heading_depth(str(cur.get("text") or "")) >= _heading_depth(str(nxt.get("text") or ""))
             and _case_style(cur) == _case_style(nxt)
+            and _font_styles_compatible(cur, nxt)
         ):
             cur["text"] = f"{str(cur.get('text') or '').strip()} {str(nxt.get('text') or '').strip()}".strip()
             ba, bb = cur.get("bbox"), nxt.get("bbox")

@@ -421,6 +421,22 @@ def build_ocr_health(
         report["figure_reader_coverage_gap_count"] = rc.get("gap_count", 0)
         report["figure_reader_coverage_ratio"] = rc.get("ratio", 1.0)
 
+    from paperforge_ocr.versioning import (
+        compute_paper_signal_flags,
+        get_stage_versions,
+        load_engine_manifest,
+    )
+
+    manifest = load_engine_manifest()
+    report["ocr_engine_version"] = str(manifest.get("engine_version") or "0.1.2")
+    report["stage_versions"] = get_stage_versions()
+    report["signal_flags"] = compute_paper_signal_flags(
+        report,
+        structured_blocks=structured_blocks,
+        figure_inventory=figure_inventory,
+        table_inventory=table_inventory,
+    )
+
     return report
 
 

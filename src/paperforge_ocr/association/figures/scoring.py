@@ -19,7 +19,7 @@ from paperforge_ocr.association._helpers import (
     vec_has_separator_between,
 )
 from paperforge_ocr.association.pairing.solver import solve_correlation_clustering
-from paperforge_ocr.evidence.blueprint import norm_box
+from paperforge_ocr.evidence.blueprint import ROMAN_NUMERAL_TOKEN, norm_box, roman_to_int
 
 TABLE_LIKE_RAW = frozenset({"table", "table_image"})
 
@@ -42,17 +42,29 @@ _FIGURE_NUMBER_PATTERN = re.compile(
     flags=re.IGNORECASE,
 )
 
+_FIGURE_ROMAN_PATTERN = re.compile(
+    rf"(?:Figure|Figs?\.?|Supplementary\s+Figure|Supplementary\s+Figs?\.?|"
+    rf"Extended\s+Data\s+Figure|Extended\s+Data\s+Figs?\.?)"
+    rf"\s+(?:(?P<prefix>(?-i:[A-Z]))(?:\s*\.\s*|\s+))?"
+    rf"(?P<roman>{ROMAN_NUMERAL_TOKEN})"
+    rf"(?=\s*[:.\|—–-]|\s+[A-Z0-9]|\s*$)"
+    rf"(?!(?:\s*[,–—-]\s*[A-Za-z])*\s+"
+    rf"(?:shows?|illustrates?|demonstrates?|depicts?|presents?|compares?|summarizes?|indicates?|reveals?|are|is|was|were|in|and)\b)",
+    flags=re.IGNORECASE,
+)
+
 _FIGURE_INLINE_PROSE_PATTERN = re.compile(
-    r"^\s*(?:Figure|Fig\.?|Supplementary\s+Figure|Supplementary\s+Fig\.?|"
-    r"Extended\s+Data\s+Figure|Extended\s+Data\s+Fig\.?)\s*"
-    r"(?:[A-Z]\.?\s*)?\d+(?:\.\d+)?(?:[-–—]\d+(?:\.\d+)?)?"
-    r"(?:[A-Za-z](?:\s*[,–—-]\s*[A-Za-z])*)?\s+"
+    rf"^\s*(?:Figure|Fig\.?|Supplementary\s+Figure|Supplementary\s+Fig\.?|"
+    rf"Extended\s+Data\s+Figure|Extended\s+Data\s+Fig\.?)\s*"
+    rf"(?:[A-Z]\.?\s*)?(?:\d+(?:\.\d+)?(?:[-–—]\d+(?:\.\d+)?)?|{ROMAN_NUMERAL_TOKEN})"
+    rf"(?:[A-Za-z](?:\s*[,–—-]\s*[A-Za-z])*)?\s+"
     r"(?:shows?|illustrates?|demonstrates?|depicts?|presents?|compares?|summarizes?|indicates?|reveals?|are|is|was|were|in|and)\b",
     flags=re.IGNORECASE,
 )
 
 _FIGURE_NUMBER_SCORE_PATTERN = re.compile(
-    r"\b(?:fig(?:ure)?\.?|extended data fig(?:ure)?\.?|supplementary fig(?:ure)?\.?|图|圖|ͼ|\uFFFD{1,2})\s*(?:[A-Z]\.?\s*)?\d+",
+    rf"\b(?:fig(?:ure)?\.?|extended data fig(?:ure)?\.?|supplementary fig(?:ure)?\.?|图|圖|ͼ|\uFFFD{{1,2}})\s*"
+    rf"(?:(?:[A-Z]\.?\s*)?\d+|{ROMAN_NUMERAL_TOKEN}(?=\s*[:.\|—–-]|\s+[A-Z0-9]|\s*$))",
     re.I,
 )
 
@@ -113,13 +125,17 @@ def has_table_prefix(text: str) -> bool:
 
 
 def extract_figure_number(text: str) -> int | None:
-    m = _FIGURE_NUMBER_PATTERN.search(str(text or ""))
+    raw = str(text or "")
+    m = _FIGURE_NUMBER_PATTERN.search(raw)
     if m:
         number_match = re.match(r"\d+(?:\.\d+)?", m.group("number") or "")
         try:
             return int(float(number_match.group(0))) if number_match else None
         except (ValueError, TypeError):
             pass
+    rm = _FIGURE_ROMAN_PATTERN.search(raw)
+    if rm:
+        return roman_to_int(rm.group("roman"))
     return None
 
 
@@ -139,7 +155,8 @@ def extract_figure_namespace(text: str, prefix: str | None = None) -> str:
 def extract_figure_marker(text: str) -> dict[str, Any]:
     raw = str(text or "")
     m = _FIGURE_NUMBER_PATTERN.search(raw)
-    if not m:
+    rm = None if m else _FIGURE_ROMAN_PATTERN.search(raw)
+    if not m and not rm:
         return {
             "namespace": "main",
             "number": None,
@@ -154,24 +171,32 @@ def extract_figure_marker(text: str) -> dict[str, Any]:
             "has_s_prefix": False,
             "marker_text": "",
         }
-    prefix_raw = m.group("prefix")
+    active_m = m or rm
+    assert active_m is not None
+    prefix_raw = active_m.group("prefix")
     prefix = (prefix_raw or "").upper() or None
-    number_raw = m.group("number")
-    number_match = re.match(r"\d+(?:\.\d+)?", number_raw or "")
-    try:
-        number = int(float(number_match.group(0))) if number_match else None
-    except (ValueError, TypeError):
-        number = None
+    if m:
+        number_raw = m.group("number")
+        number_match = re.match(r"\d+(?:\.\d+)?", number_raw or "")
+        try:
+            number = int(float(number_match.group(0))) if number_match else None
+        except (ValueError, TypeError):
+            number = None
+        alpha_suffix = m.group("alpha_suffix") or ""
+    else:
+        roman_tok = rm.group("roman") if rm else ""
+        number = roman_to_int(roman_tok)
+        number_raw = str(number) if number is not None else roman_tok
+        alpha_suffix = ""
 
     namespace = extract_figure_namespace(raw, prefix)
-    alpha_suffix = m.group("alpha_suffix") or ""
     figure_label = f"{prefix or ''}{(number_raw or '').replace('–', '-').replace('—', '-')}{alpha_suffix}"
     marker_prefix = "Figure"
-    if re.search(r"supplementary", m.group(0), re.IGNORECASE):
+    if re.search(r"supplementary", active_m.group(0), re.IGNORECASE):
         marker_prefix = "Supplementary Figure"
-    elif re.search(r"extended\s+data", m.group(0), re.IGNORECASE):
+    elif re.search(r"extended\s+data", active_m.group(0), re.IGNORECASE):
         marker_prefix = "Extended Data Figure"
-    elif any(char in m.group(0) for char in "图圖ͼ"):
+    elif any(char in active_m.group(0) for char in "图圖ͼ"):
         marker_prefix = "图"
     return {
         "namespace": namespace,
@@ -185,7 +210,7 @@ def extract_figure_marker(text: str) -> dict[str, Any]:
         "has_alpha_prefix": prefix is not None and prefix != "S",
         "raw_prefix": prefix or "",
         "has_s_prefix": prefix == "S",
-        "marker_text": m.group(0) or "",
+        "marker_text": active_m.group(0) or "",
     }
 
 
@@ -237,7 +262,7 @@ def is_formal_legend(text: str, block: dict[str, Any] | None = None, page_width:
         return False
     if _FIGURE_INLINE_PROSE_PATTERN.match(text):
         return False
-    if _FIGURE_NUMBER_PATTERN.search(text):
+    if _FIGURE_NUMBER_PATTERN.search(text) or _FIGURE_ROMAN_PATTERN.search(text):
         return True
     if block is not None:
         bbox = block.get("bbox") or block.get("block_bbox")

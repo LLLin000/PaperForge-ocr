@@ -44,6 +44,22 @@ def collect_page_footnote_prior(structured_blocks: list[dict[str, Any]]) -> dict
     return result
 
 
+def classify_table_asset_family(block: dict[str, Any]) -> str:
+    """Classify a candidate block as table_like, figure_like, or ambiguous."""
+    raw_label = str(block.get("raw_label", "") or "").strip().lower()
+    role = match_role(block)
+    explicit_role = str(block.get("role", "") or "").strip()
+    if (
+        raw_label in {"table", "table_image"}
+        or role in {"table_html", "table_asset"}
+        or block.get("asset_family_hint") == "table_like"
+    ):
+        return "table_like"
+    if role == "figure_asset" or explicit_role == "figure_asset" or raw_label in {"chart", "figure"}:
+        return "figure_like"
+    return "ambiguous"
+
+
 @dataclass
 class TableCorpus:
     """Immutable table-relevant facts extracted from structured blocks."""
@@ -65,11 +81,16 @@ class TableCorpus:
         raw_assets: list[dict[str, Any]] = []
         for block in blocks:
             role = match_role(block)
-            raw_label = str(block.get("raw_label", "") or "").strip()
             if role not in ("table_asset", "table_html", "media_asset", "figure_asset"):
                 continue
-            if role == "figure_asset" and raw_label != "table":
+            family = classify_table_asset_family(block)
+            if family == "figure_like":
                 continue
+            if family == "table_like":
+                block["asset_family_hint"] = "table_like"
+                block.setdefault("asset_family_confidence", 0.70)
+            else:
+                block.setdefault("asset_family_hint", "ambiguous")
             raw_assets.append(block)
 
         page_footnote_prior = collect_page_footnote_prior(blocks)
@@ -136,12 +157,23 @@ def assemble_table_inventory(
     state: Any, candidate_index: TableCandidateIndex
 ) -> dict[str, Any]:
     """Project settled pairing state into the canonical table inventory dict."""
-    matched_caption_ids = {t.get("caption_block_id", "") for t in state.matches if t.get("has_asset")}
-    used_asset_ids = {
-        str(t.get("asset_block_id", ""))
+    matched_caption_keys = {
+        (resource_page(t) or 0, str(t.get("caption_block_id", "")))
         for t in state.matches
-        if t.get("has_asset") and t.get("asset_block_id")
+        if t.get("has_asset")
     }
+    used_asset_keys: set[tuple[int, str]] = set()
+    for t in state.matches:
+        if not t.get("has_asset"):
+            continue
+        t_pg = resource_page(t) or 0
+        if t.get("asset_block_id"):
+            used_asset_keys.add((t_pg, str(t.get("asset_block_id", ""))))
+        for seg in t.get("segments") or []:
+            if isinstance(seg, dict) and seg.get("asset_block_id"):
+                used_asset_keys.add(
+                    (resource_page(seg) or t_pg, str(seg.get("asset_block_id", "")))
+                )
     held_tables = [
         record["held_table"]
         for record in candidate_index.caption_records
@@ -150,11 +182,14 @@ def assemble_table_inventory(
     unmatched_captions = [
         record["caption"]
         for record in candidate_index.caption_records
-        if record["caption_block_id"] not in matched_caption_ids and record.get("status") != "held"
+        if (resource_page(record["caption"]) or 0, record["caption_block_id"])
+        not in matched_caption_keys
+        and record.get("status") != "held"
     ]
     unmatched_table_entries: list[dict[str, Any]] = []
     for record in candidate_index.caption_records:
-        if record["caption_block_id"] in matched_caption_ids or record.get("status") == "held":
+        cap_key = (resource_page(record["caption"]) or 0, record["caption_block_id"])
+        if cap_key in matched_caption_keys or record.get("status") == "held":
             continue
         caption = record["caption"]
         unmatched_table_entries.append(
@@ -198,7 +233,7 @@ def assemble_table_inventory(
         asset
         for page_assets in candidate_index.assets_by_page.values()
         for _, asset in page_assets
-        if str(asset.get("block_id", "")) not in used_asset_ids
+        if (resource_page(asset) or 0, str(asset.get("block_id", ""))) not in used_asset_keys
     ]
     tables = assign_deterministic_table_ids(list(state.matches) + unmatched_table_entries, sort_tables=True)
     return {

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "paperforge-ocr"
-version = "0.1.1"
+version = "0.1.2"
 description = "Standalone academic document parsing, layout, ML arbitration, and object association engine"
 readme = "README.md"
 license = "Apache-2.0"
@@ -52,7 +52,12 @@ paperforge-ocr = "paperforge_ocr.cli:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-paperforge_ocr = ["arbiter/models/*.json", "arbiter/models/*.onnx", "arbiter/models/*.npz"]
+paperforge_ocr = [
+    "engine_manifest.json",
+    "arbiter/models/*.json",
+    "arbiter/models/*.onnx",
+    "arbiter/models/*.npz",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -7,6 +7,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from paperforge_ocr.association._helpers import match_role, resource_page
+from paperforge_ocr.evidence.blueprint import roman_to_int
 
 _TABLE_NUM_TOKEN = r"(?:[A-Z]\d+(?:\.\d+)?|\d+(?:\.\d+)?|[IVXLCDM]+)"
 
@@ -33,20 +34,6 @@ _TRUNCATED_TABLE_ONLY_PATTERN = re.compile(
 )
 
 
-def _roman_to_int(roman: str) -> int | None:
-    roman_values = {"I": 1, "V": 5, "X": 10, "L": 50, "C": 100, "D": 500, "M": 1000}
-    s = roman.strip().upper()
-    if not re.fullmatch(r"[IVXLCDM]+", s):
-        return None
-    total = 0
-    prev = 0
-    for c in reversed(s):
-        val = roman_values.get(c, 0)
-        total = total - val if val < prev else total + val
-        prev = val
-    return total
-
-
 def _parse_table_number_token(token: str) -> int | None:
     token = token.strip().rstrip(".")
     if re.fullmatch(r"[A-Z]\d+(?:\.\d+)?", token, re.IGNORECASE):
@@ -54,7 +41,7 @@ def _parse_table_number_token(token: str) -> int | None:
     if re.fullmatch(r"\d+(?:\.\d+)?", token):
         return int(float(token))
     if re.fullmatch(r"[IVXLCDM]+", token, re.IGNORECASE):
-        return _roman_to_int(token)
+        return roman_to_int(token)
     return None
 
 
@@ -308,6 +295,12 @@ def score_table_match(
         if same_page and asset_bbox[1] >= caption_bbox[3]:
             score += 0.25
             evidence.append("asset_below_caption")
+            gap = float(asset_bbox[1]) - float(caption_bbox[3])
+            gap_norm = gap / ph if ph > 10.0 else gap
+            if gap_norm > 0.12:
+                penalty = min(0.15, round((gap_norm - 0.12) * 0.5, 4))
+                score -= penalty
+                evidence.append("distant_below_caption")
         elif asset_page is not None and caption_page is not None and asset_page == caption_page - 1:
             top_thresh = ph * 0.10 if ph > 0 else 160.0
             bot_thresh = ph * 0.56 if ph > 0 else 900.0
@@ -321,6 +314,16 @@ def score_table_match(
     if is_continuation and same_page:
         score += 0.15
         evidence.append("continuation_same_page")
+
+    asset_raw = str(asset.get("raw_label", "") or "").strip()
+    asset_role = match_role(asset)
+    if (
+        asset.get("asset_family_hint") == "table_like"
+        or asset_raw in {"table", "table_image"}
+        or asset_role in {"table_html", "table_asset"}
+    ):
+        score += 0.15
+        evidence.append("table_family")
 
     score = max(0.0, min(1.0, score))
     if is_continuation and score >= 0.6:

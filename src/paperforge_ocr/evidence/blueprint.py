@@ -55,14 +55,36 @@ _ROLE_TO_COARSE_CLASS = {
     "reference_item": "reference",
 }
 
+ROMAN_NUMERAL_TOKEN = r"(?-i:I{1,3}|IV|VI{0,3}|IX|X{1,3})"
+
+
+def roman_to_int(roman: str) -> int | None:
+    """Convert an uppercase Roman numeral string (I..XXX+) to int, or None if invalid."""
+    roman_values = {"I": 1, "V": 5, "X": 10, "L": 50, "C": 100, "D": 500, "M": 1000}
+    s = (roman or "").strip().upper()
+    if not s or not re.fullmatch(r"[IVXLCDM]+", s):
+        return None
+    total = 0
+    prev = 0
+    for ch in reversed(s):
+        val = roman_values.get(ch, 0)
+        total = total - val if val < prev else total + val
+        prev = val
+    return total if total > 0 else None
+
+
 RE_FIG_CAP = re.compile(
-    r"^\s*(?:supplementary\s+|extended\s+data\s+)?fig(?:ure|\.)?\s*[sS]?\d+", re.I
+    rf"^\s*(?:supplementary\s+|extended\s+data\s+)?fig(?:ure|\.)?\s*"
+    rf"(?:[sS]?\d+|{ROMAN_NUMERAL_TOKEN}(?=\s*[:.\|—–-]|\s+[A-Z0-9]|\s*$))",
+    re.I,
 )
 RE_TBL_CAP = re.compile(
-    r"^\s*(?:supplementary\s+)?(?:table|tbl\.?|表|附表|续表)\s*[sS]?\d+", re.I
+    rf"^\s*(?:supplementary\s+)?(?:table|tbl\.?|表|附表|续表)\s*"
+    rf"(?:[sS]?\d+|{ROMAN_NUMERAL_TOKEN}(?=\s*[:.\|—–-]|\s+[A-Z0-9]|\s*$))",
+    re.I,
 )
 RE_BODY_VERB_AFTER_FIG = re.compile(
-    r"^\s*(?:fig(?:ure|\.)?|table|tbl\.?)\s*[sS]?\d+(?:\s*\([a-zA-Z0-9,\s\-–]+\)|[a-zA-Z](?:\s*[,–—-]\s*[a-zA-Z])*)?\s+"
+    rf"^\s*(?:fig(?:ure|\.)?|table|tbl\.?)\s*(?:[sS]?\d+|{ROMAN_NUMERAL_TOKEN})(?:\s*\([a-zA-Z0-9,\s\-–]+\)|[a-zA-Z](?:\s*[,–—-]\s*[a-zA-Z])*)?\s+"
     r"(?:shows?|demonstrates?|illustrates?|presents?|summarizes?|depicts?|reveals?|compares?|indicates?|displays?|lists?|is\s+shown|was\s+used|can\s+be)\b",
     re.I,
 )
