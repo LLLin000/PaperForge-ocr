@@ -63,7 +63,10 @@ _ROMAN_TBL_BODY_VERB_RE = re.compile(
     r"(?:shows?|demonstrates?|illustrates?|presents?|summarizes?|depicts?|reveals?|compares?|indicates?|displays?|lists?|is\s+shown|was\s+used|can\s+be)\b",
     re.I,
 )
-_PANEL_LABEL_RE = re.compile(r"^\(?[A-Za-z]\)?[\.:]?$")
+_PANEL_LABEL_RE = re.compile(
+    r"^(?:\(?[A-Za-z]\)?[\.:]?|(?:Fig(?:ure)?\.?)\s*\d+\s*[-–—.]?\s*[A-Za-z])$",
+    re.I,
+)
 _FRONTIERS_FIG_RE = re.compile(rf"^FIGURE\s+(?:\d+[A-Za-z]?|{ROMAN_NUMERAL_TOKEN})\s*\|\s+.+", re.I)
 _CAPTION_DELIM_RE = re.compile(
     rf"^\s*(?:supplementary\s+|extended\s+data\s+)?(?:figure|fig\.?)\s*(?:[sS]?\d+[a-z]?|{ROMAN_NUMERAL_TOKEN})\s*[.:|—–-]",
@@ -94,6 +97,44 @@ _PAGE1_ARTICLE_TYPES = frozenset(
         "brief communication",
         "rapid communication",
     }
+)
+_EXPLICIT_SUBHEAD_PREFIX_RE = re.compile(
+    r"^\s*(?:[\(（]\s*(?:\d+|[A-Za-z]|[一二三四五六七八九十]+)\s*[\)）]|\d+(?:\.\d+)*\.?\s+\S|[A-Za-z]\.\s+\S|[一二三四五六七八九十]+[、.])"
+)
+_MULTILINE_SPLIT_HEAD_RE = re.compile(
+    r"^\s*(?:\d+(?:\.\d+){0,2}\.?\s+\S|[一二三四五六七八九十]+[、.]\s*\S)"
+)
+_CJK_CHAR_RE = re.compile(r"[\u4e00-\u9fff]")
+
+
+def _is_cjk_dominant(text: str) -> bool:
+    if not text:
+        return False
+    cjk_cnt = len(_CJK_CHAR_RE.findall(text))
+    return cjk_cnt >= max(2, int(len(text) * 0.25))
+
+
+_PAGE1_CALLOUT_HEADS = frozenset(
+    {
+        "key points",
+        "highlights",
+        "graphical abstract",
+        "authors",
+        "author",
+        "article info",
+        "contents",
+        "keywords",
+        "key words",
+        "summary",
+        "in brief",
+        "editor's note",
+        "editorial note",
+    }
+)
+_EDITORIAL_HISTORY_RE = re.compile(
+    r"^(?:article\s+history\s*:|contents\s+lists\s+available\s+at\b|journal\s+homepage\s*:|"
+    r"received\s+(?:\d{1,2}\s+)?[a-z]+\s+\d{4}\b.{0,120}\b(?:revised|accepted|published|available\s+online)\b)",
+    re.I | re.S,
 )
 _COVER_MARKERS = (
     "just accepted",
@@ -317,13 +358,19 @@ def merge_adjacent_headings(rows: list[dict[str, Any]]) -> None:
     i = 0
     while i < len(rows) - 1:
         cur, nxt = rows[i], rows[i + 1]
+        cur_txt = str(cur.get("text") or "").strip()
+        nxt_txt = str(nxt.get("text") or "").strip()
         if (
             str(cur.get("raw_label") or cur.get("block_label") or "").lower() == "paragraph_title"
             and str(nxt.get("raw_label") or nxt.get("block_label") or "").lower() == "paragraph_title"
             and cur.get("page") == nxt.get("page")
             and _col(cur) == _col(nxt)
             and -0.005 <= _norm_vgap(cur, nxt) <= 0.022
-            and _heading_depth(str(cur.get("text") or "")) >= _heading_depth(str(nxt.get("text") or ""))
+            and _heading_depth(cur_txt) >= _heading_depth(nxt_txt)
+            and not _EXPLICIT_SUBHEAD_PREFIX_RE.match(nxt_txt)
+            and cur_txt.lower().rstrip(":") not in (_PAGE1_CALLOUT_HEADS | {"abstract", "summary", "introduction"})
+            and not cur_txt.endswith(("?", "？", ".", "!", ":", "："))
+            and not nxt_txt.endswith(("?", "？"))
             and _case_style(cur) == _case_style(nxt)
             and _font_styles_compatible(cur, nxt)
         ):
@@ -331,6 +378,7 @@ def merge_adjacent_headings(rows: list[dict[str, Any]]) -> None:
             ba, bb = cur.get("bbox"), nxt.get("bbox")
             if isinstance(ba, list) and isinstance(bb, list) and len(ba) >= 4 and len(bb) >= 4:
                 cur["bbox"] = [min(ba[0], bb[0]), min(ba[1], bb[1]), max(ba[2], bb[2]), max(ba[3], bb[3])]
+            nxt["_merged_into"] = str(cur.get("block_id") or "")
             nxt["text"] = ""
             nxt["raw_label"] = "footer"
             i += 2
@@ -391,6 +439,9 @@ def assign_seed_role(
     x0, y0, x1, y1 = norm_box(block, pw, ph)
     page_num = int(block.get("page", 1) or 1)
 
+    if block.get("_merged_into"):
+        return RoleAssignment("noise", 0.99, ["merged into preceding heading"])
+
     ocr_status = block.get("_ocr_raw_status")
     if ocr_status in ("missing_text_unrecovered", "missing_text_rejected"):
         return RoleAssignment("ocr_raw_error", 0.99, [f"unrecovered empty text: {block.get('_ocr_raw_error_type', 'unknown')}"])
@@ -417,6 +468,14 @@ def assign_seed_role(
     if _PREPROOF_RE.match(text) and ((page_num == 1 and len(text) <= 80) or y0 < 0.06):
         return RoleAssignment("frontmatter_noise", 0.95, ["journal pre-proof/accepted cover marker"])
 
+    if (
+        page_num == 1
+        and len(text) <= 400
+        and raw_label in {"", "text", "aside_text", "header", "paragraph_title"}
+        and _EDITORIAL_HISTORY_RE.match(text)
+    ):
+        return RoleAssignment("frontmatter_noise", 0.95, ["page-1 editorial history/journal chrome"])
+
     if text and _PANEL_LABEL_RE.match(text):
         return RoleAssignment("figure_inner_text", 0.88, [f"panel label: {text}"])
 
@@ -441,8 +500,27 @@ def assign_seed_role(
     if raw_label == "table_title":
         return RoleAssignment("table_caption", 0.85, ["table_title raw_label"])
 
-    if raw_label == "doc_title" and page_num <= 2 and len(text) > 10:
-        return RoleAssignment("paper_title", 0.80, ["doc_title on page 1-2"])
+    if raw_label == "doc_title" and page_num <= 2 and text:
+        lower_dt = text.lower().strip().rstrip(":")
+        if page_num == 1 and lower_dt in _PAGE1_ARTICLE_TYPES:
+            return RoleAssignment("frontmatter_noise", 0.90, [f"page-1 article-type doc_title: {lower_dt}"])
+        if len(text) <= 28 and y0 < 0.25:
+            my_cjk = _is_cjk_dominant(text)
+            for ob in pblocks:
+                if ob is block:
+                    continue
+                if str(ob.get("block_label") or ob.get("raw_label") or "").strip().lower() != "doc_title":
+                    continue
+                ob_txt = str(ob.get("block_content") or ob.get("text") or "").strip()
+                _, ob_y0, _, _ = norm_box(ob, pw, ph)
+                if (
+                    ob_y0 > y0
+                    and len(ob_txt) >= max(25, len(text) * 2)
+                    and _is_cjk_dominant(ob_txt) == my_cjk
+                ):
+                    return RoleAssignment("frontmatter_noise", 0.88, ["short kicker doc_title above primary title"])
+        if len(text) > 10:
+            return RoleAssignment("paper_title", 0.80, ["doc_title on page 1-2"])
 
     if raw_label == "abstract":
         return RoleAssignment("abstract_body", 0.85, ["abstract raw_label"])
@@ -461,7 +539,20 @@ def assign_seed_role(
     if raw_label == "paragraph_title":
         if page_num == 1 and lower in _PAGE1_ARTICLE_TYPES:
             return RoleAssignment("frontmatter_noise", 0.85, [f"page-1 article-type label: {lower}"])
-        if page_num == 1 and y0 < 0.25 and not _heading_depth(text) and not RE_TOP_LEVEL_ANCHOR.match(text):
+        has_doc_title = any(
+            str(ob.get("block_label") or ob.get("raw_label") or "").strip().lower() == "doc_title"
+            and len(str(ob.get("block_content") or ob.get("text") or "").strip()) > 10
+            for ob in pblocks
+        )
+        if (
+            page_num == 1
+            and y0 < 0.25
+            and not has_doc_title
+            and len(text) >= 15
+            and lower not in _PAGE1_CALLOUT_HEADS
+            and not _heading_depth(text)
+            and not RE_TOP_LEVEL_ANCHOR.match(text)
+        ):
             return RoleAssignment("paper_title", 0.72, ["page-1 top paragraph_title"])
         return RoleAssignment(_heading_role_for_text(text), 0.78, [f"paragraph_title heading: {text[:50]}"])
 
@@ -488,6 +579,164 @@ def assign_seed_role(
     return RoleAssignment("unknown_structural", 0.40, [f"unmapped raw_label={raw_label}"])
 
 
+def _reconcile_page_figure_table_contexts(pblocks: list[dict[str, Any]], pw: float, ph: float) -> None:
+    """Resolve raw `figure_title` mislabels against adjacent table/figure geometry."""
+    tables = [b for b in pblocks if str(b.get("raw_label") or "").lower() == "table" or str(b.get("role") or "") == "table_html"]
+    table_nums = [
+        b for b in pblocks
+        if str(b.get("role") or "") == "table_caption" and len(str(b.get("text") or "").strip()) <= 24
+    ]
+    media_boxes = [
+        b for b in pblocks
+        if str(b.get("raw_label") or "").lower() in {"image", "chart", "figure"}
+    ]
+
+    for row in pblocks:
+        if str(row.get("raw_label") or "").lower() != "figure_title":
+            continue
+        if str(row.get("role") or "") not in {"figure_caption", "figure_caption_candidate"}:
+            continue
+        txt = str(row.get("text") or "").strip()
+        if has_figure_prefix(txt) or has_table_prefix(txt):
+            continue
+        rx0, ry0, rx1, ry1 = norm_box(row, pw, ph)
+        rw = max(1e-6, rx1 - rx0)
+
+        # Case A: Split Table Caption ("Table 2" followed by unnumbered title row directly above <table>)
+        near_tbl_num = any(
+            abs(rx0 - norm_box(tb, pw, ph)[0]) <= 0.15
+            and -0.005 <= (ry0 - norm_box(tb, pw, ph)[3]) <= 0.030
+            for tb in table_nums
+        )
+        near_tbl_above = False
+        for tbl in tables:
+            tx0, ty0, tx1, _ = norm_box(tbl, pw, ph)
+            h_ov = max(0.0, min(rx1, tx1) - max(rx0, tx0))
+            if (h_ov / min(rw, max(1e-6, tx1 - tx0))) >= 0.40 and -0.005 <= (ty0 - ry1) <= 0.035:
+                near_tbl_above = True
+                break
+        if near_tbl_num or near_tbl_above:
+            row["role"] = "table_caption"
+            row["seed_role"] = "table_caption"
+            row["role_confidence"] = 0.90
+            row["render_default"] = True
+            row.setdefault("evidence", []).append("split/table-adjacent raw figure_title -> table_caption")
+            continue
+
+        # Case B: Short unnumbered figure_title trapped inside figure media region -> figure_inner_text
+        if len(txt) <= 42 and not txt.endswith((".", "。")) and media_boxes:
+            rcx, rcy = (rx0 + rx1) * 0.5, (ry0 + ry1) * 0.5
+            for mb in media_boxes:
+                mx0, my0, mx1, my1 = norm_box(mb, pw, ph)
+                if (mx0 - 0.02) <= rcx <= (mx1 + 0.02) and (my0 - 0.01) <= rcy <= (my1 + 0.01):
+                    row["role"] = "figure_inner_text"
+                    row["seed_role"] = "figure_inner_text"
+                    row["role_confidence"] = 0.88
+                    row["render_default"] = False
+                    row.setdefault("evidence", []).append("short unnumbered figure_title inside media -> figure_inner_text")
+                    break
+
+
+def _split_first_line_spans(
+    row: dict[str, Any],
+    first_ln: str,
+) -> tuple[bool, list[dict[str, Any]], list[dict[str, Any]]]:
+    """Detect first-line style transition and partition `span_metadata` into head vs tail spans."""
+    spans = _non_space_spans(row)
+    if len(spans) < 2:
+        return False, [], []
+    first_comp = re.sub(r"\s+", "", first_ln)
+    if not first_comp:
+        return False, [], []
+
+    head_spans: list[dict[str, Any]] = []
+    tail_spans: list[dict[str, Any]] = []
+    acc = 0
+    target_len = len(first_comp)
+    for sp in spans:
+        sp_txt = re.sub(r"\s+", "", str(sp.get("text") or ""))
+        if not sp_txt:
+            tail_spans.append(sp)
+            continue
+        if acc < target_len:
+            head_spans.append(sp)
+            acc += len(sp_txt)
+        else:
+            tail_spans.append(sp)
+    if not head_spans or not tail_spans:
+        return False, [], []
+
+    head_bold = sum(1 for s in head_spans if s.get("is_bold")) / len(head_spans)
+    tail_bold = sum(1 for s in tail_spans if s.get("is_bold")) / len(tail_spans)
+    if head_bold >= 0.80 and tail_bold <= 0.25:
+        return True, head_spans, tail_spans
+
+    head_sizes = sorted(float(s["size"]) for s in head_spans)
+    tail_sizes = sorted(float(s["size"]) for s in tail_spans)
+    head_med = head_sizes[len(head_sizes) // 2]
+    tail_med = tail_sizes[len(tail_sizes) // 2]
+    return head_med >= tail_med + 0.6, head_spans, tail_spans
+
+
+def _split_inline_multiline_heading_prose(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Split raw `text` blocks whose first line is a standalone section heading followed by `\n` prose."""
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        rl = str(row.get("raw_label") or "").lower()
+        txt = str(row.get("text") or "").strip()
+        if rl == "text" and "\n" in txt and str(row.get("role") or "") == "body_paragraph":
+            first_ln, rest = txt.split("\n", 1)
+            first_ln = first_ln.strip()
+            rest = rest.strip()
+            valid_head_shape = (
+                4 <= len(first_ln) <= 60
+                and len(rest) >= 25
+                and not first_ln.endswith((".", "。", "?", "!", ";", "；", ",", "，", ":", "："))
+            )
+            if valid_head_shape:
+                has_spans = len(_non_space_spans(row)) >= 2
+                has_trans, head_spans, tail_spans = _split_first_line_spans(row, first_ln)
+                l2_transition = has_trans and (
+                    first_ln[0].isupper() or first_ln[0].isdigit() or bool(_CJK_CHAR_RE.match(first_ln[0]))
+                )
+                regex_fallback = (not has_spans) and bool(_MULTILINE_SPLIT_HEAD_RE.match(first_ln))
+                if l2_transition or regex_fallback:
+                    head_row = dict(row)
+                    head_row["text"] = first_ln
+                    if "block_content" in head_row:
+                        head_row["block_content"] = first_ln
+                    if l2_transition and head_spans:
+                        head_row["span_metadata"] = head_spans
+                    head_role = _heading_role_for_text(first_ln)
+                    head_row["role"] = head_role
+                    head_row["seed_role"] = head_role
+                    head_row["role_confidence"] = 0.86
+                    head_row["render_default"] = True
+                    head_row.setdefault("evidence", []).append(
+                        "split multiline raw text first-line heading (l2_style)"
+                        if l2_transition
+                        else "split multiline raw text first-line heading (numbered)"
+                    )
+
+                    body_row = dict(row)
+                    if row.get("block_id") is not None:
+                        body_row["block_id"] = f"{row['block_id']}__body2"
+                    body_row["text"] = rest
+                    if "block_content" in body_row:
+                        body_row["block_content"] = rest
+                    if l2_transition and tail_spans:
+                        body_row["span_metadata"] = tail_spans
+                    body_row["role"] = "body_paragraph"
+                    body_row["seed_role"] = "body_paragraph"
+                    body_row["render_default"] = True
+                    body_row.setdefault("evidence", []).append("split multiline raw text trailing prose")
+                    out.append(head_row)
+                    out.append(body_row)
+                    continue
+        out.append(row)
+    return out
+
+
 def assign_seed_roles(raw_blocks: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Run pre-seed heading merge and deterministic seed-role assignment on raw blocks."""
     rows = [dict(b) for b in raw_blocks]
@@ -510,6 +759,9 @@ def assign_seed_roles(raw_blocks: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 row["evidence"] = list(row.get("evidence") or []) + res.evidence
             row["render_default"] = res.role not in (_NON_RENDER_ROLES | CANDIDATE_ROLES)
             row["index_default"] = res.role not in (CANDIDATE_ROLES | {"noise", "frontmatter_noise", "table_html", "formula_number", "ocr_raw_error"})
+        _reconcile_page_figure_table_contexts(pblocks, pw, ph)
+
+    rows = _split_inline_multiline_heading_prose(rows)
 
     if has_preproof_cover_page_one(rows):
         annotate_cover_page_drop(rows, reason="preproof_marker")

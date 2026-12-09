@@ -213,3 +213,39 @@ def test_ml_first_uncaging_rescues_non_unknown_while_pass1a_locks_invariants(
     assert uncaged_by_id["p1_intro"]["role"] == "section_heading"
     assert uncaged_by_id["p1_fig1"]["role"] == "figure_caption"
     assert uncaged_by_id["p3_ref_h"]["role"] == "reference_heading"
+
+
+def test_same_figure_context_features_and_arbiter_distinguish_side_by_side_vs_multipanel() -> None:
+    from paperforge_ocr.arbiter import extract_same_figure_context_features
+
+    pw, ph = 1200.0, 1600.0
+    # Layout A: two separate figures side-by-side in left/right columns with Figure 1 / Figure 2 captions below
+    left_chart = {"page": 3, "block_id": "2", "raw_label": "chart", "role": "figure_asset", "bbox": [80.0, 116.0, 546.0, 434.0], "page_width": pw, "page_height": ph, "text": ""}
+    left_cap = {"page": 3, "block_id": "3", "raw_label": "figure_title", "role": "figure_caption", "bbox": [66.0, 446.0, 559.0, 628.0], "page_width": pw, "page_height": ph, "text": "Figure 1. Effect on DNA content after 72 h."}
+    right_chart = {"page": 3, "block_id": "10", "raw_label": "chart", "role": "figure_asset", "bbox": [598.0, 114.0, 1063.0, 493.0], "page_width": pw, "page_height": ph, "text": ""}
+    right_cap = {"page": 3, "block_id": "11", "raw_label": "figure_title", "role": "figure_caption", "bbox": [584.0, 503.0, 1079.0, 744.0], "page_width": pw, "page_height": ph, "text": "Figure 2. PEF signal and NO release."}
+    sep_blocks = [left_chart, left_cap, right_chart, right_cap]
+
+    ctx_sep = extract_same_figure_context_features(left_chart, right_chart, sep_blocks, [left_chart, right_chart])
+    assert ctx_sep.shape == (16,)
+    assert ctx_sep[13] == 0.0  # same_nearest_cap == 0
+    assert ctx_sep[14] == 1.0  # distinct_local_caps == 1
+    assert ctx_sep[15] == 0.0  # shared_cap_spans_both == 0
+
+    # Layout B: two side-by-side panels sharing one wide caption across both columns
+    pan_l = {"page": 5, "block_id": "15", "raw_label": "image", "role": "figure_asset", "bbox": [122.0, 868.0, 542.0, 1455.0], "page_width": pw, "page_height": ph, "text": ""}
+    pan_r = {"page": 5, "block_id": "16", "raw_label": "image", "role": "figure_asset", "bbox": [554.0, 871.0, 1095.0, 1458.0], "page_width": pw, "page_height": ph, "text": ""}
+    shared_cap = {"page": 5, "block_id": "17", "raw_label": "figure_title", "role": "figure_caption", "bbox": [272.0, 1472.0, 938.0, 1492.0], "page_width": pw, "page_height": ph, "text": "Figure 7. X-ray diffraction pattern."}
+    shared_blocks = [pan_l, pan_r, shared_cap]
+
+    ctx_shared = extract_same_figure_context_features(pan_l, pan_r, shared_blocks, [pan_l, pan_r])
+    assert ctx_shared.shape == (16,)
+    assert ctx_shared[13] == 1.0  # same_nearest_cap == 1
+    assert ctx_shared[14] == 0.0  # distinct_local_caps == 0
+    assert ctx_shared[15] == 1.0  # shared_cap_spans_both == 1
+
+    arb = create_ocr_arbiter(mode="hybrid", allow_onnx=False)
+    p_sep = arb.score_same_figure_pair(3, left_chart, right_chart, sep_blocks)
+    p_shared = arb.score_same_figure_pair(5, pan_l, pan_r, shared_blocks)
+    assert p_sep is not None and p_sep < 0.50
+    assert p_shared is not None and p_shared > 0.58

@@ -493,6 +493,8 @@ class BlockRole(StrEnum):
     BACKMATTER_HEADING = "backmatter_heading"
     BACKMATTER_BODY = "backmatter_body"
     FRONTMATTER_NOISE = "frontmatter_noise"
+    FRONTMATTER_HEADING = "frontmatter_heading"
+    CALLOUT_BOX = "callout_box"
     PAGE_HEADER = "page_header"
     PAGE_FOOTER = "page_footer"
     WATERMARK = "watermark"

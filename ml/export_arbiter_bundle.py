@@ -213,6 +213,7 @@ def _load_feature_extractors():
     from paperforge_ocr.arbiter.hybrid import (
         extract_asset_geom_features,
         extract_pair_geom_features,
+        extract_same_figure_context_features,
         extract_seam1_block_features,
         extract_table_asset_geom_features,
     )
@@ -229,6 +230,7 @@ def _load_feature_extractors():
     return (
         extract_asset_geom_features,
         extract_pair_geom_features,
+        extract_same_figure_context_features,
         extract_seam1_block_features,
         extract_table_asset_geom_features,
         build_document_blueprint,
@@ -311,6 +313,7 @@ def main(argv: list[str] | None = None) -> None:
     (
         extract_asset_geom_features,
         extract_pair_geom_features,
+        extract_same_figure_context_features,
         extract_seam1_block_features,
         extract_table_asset_geom_features,
         build_document_blueprint,
@@ -541,6 +544,11 @@ def main(argv: list[str] | None = None) -> None:
             (i, j): extract_pair_geom_features(pblocks[i], pblocks[j], pblocks, asset_blocks_list, blueprint=doc_bp)
             for i, j in uniq_pairs
         }
+        ctx_cache = {
+            (i, j): extract_same_figure_context_features(pblocks[i], pblocks[j], pblocks, asset_blocks_list)
+            for tname, i, j, _, _ in pair_specs
+            if tname == "same_figure"
+        }
 
         for tname, i, j, y_val, v3_val in pair_specs:
             vi, vj, vu = cnn_vecs[i], cnn_vecs[j], union_map[(i, j)]
@@ -548,7 +556,10 @@ def main(argv: list[str] | None = None) -> None:
             l2_ij = float(np.linalg.norm(vi - vj))
             d = data[tname]
             d["split"].append(split_name)
-            d["Xg"].append(geom_cache[(i, j)])
+            xg_vec = geom_cache[(i, j)]
+            if tname == "same_figure":
+                xg_vec = np.concatenate([xg_vec, ctx_cache[(i, j)]]).astype(np.float32)
+            d["Xg"].append(xg_vec)
             d["Xc"].append(np.concatenate([[cos_ij, l2_ij], vi, vu]).astype(np.float32))
             d["y"].append(y_val)
             d["v3"].append(v3_val)
@@ -823,8 +834,10 @@ def main(argv: list[str] | None = None) -> None:
             "seam1_role_struct": int(X_r_tr.shape[1]),
             "seam1_role_svd": int(L_r_tr.shape[1]),
             "seam1_role_total": int(X_role_tr.shape[1]),
-            "pair_geom": int(store["same_figure__geom_dim"][0]),
-            "pair_vis_total": int(metrics["same_figure"]["vis_dim"]),
+            "pair_geom": int(store["caption_match__geom_dim"][0]),
+            "pair_vis_total": int(metrics["caption_match"]["vis_dim"]),
+            "same_figure_geom": int(store["same_figure__geom_dim"][0]),
+            "same_figure_vis_total": int(metrics["same_figure"]["vis_dim"]),
             "asset_real_fig_geom": int(aXg_tr.shape[1]),
             "asset_real_fig_vis_total": int(aXv_tr.shape[1]),
             "asset_is_table_geom": int(tXg_tr.shape[1]),

@@ -33,6 +33,7 @@ _CONSUMED_FRONTMATTER_ROLES: frozenset[str] = frozenset(
         "affiliation",
         "email",
         "correspondence",
+        "keywords",
     }
 )
 
@@ -43,6 +44,7 @@ _NON_RENDER_ROLES: frozenset[str] = frozenset(
         "page_footer",
         "watermark",
         "frontmatter_noise",
+        "frontmatter_heading",
         "frontmatter_support",
         "non_body_insert",
         "author_bio_asset",
@@ -388,11 +390,9 @@ def _collect_frontmatter_lines(
 
     affiliations: list[str] = []
     emails: list[str] = []
+    keywords: list[str] = []
     seen: set[str] = set()
     for blk in blocks:
-        pg = int(blk.get("page") or 0)
-        if pg > 2:
-            continue
         role = str(blk.get("role") or "")
         if role not in _CONSUMED_FRONTMATTER_ROLES:
             continue
@@ -415,6 +415,10 @@ def _collect_frontmatter_lines(
             low = txt.lower()
             if low.startswith(("doi:", "doi ")) or ("/" in txt and "\n" not in txt):
                 doi = txt
+        elif role == "keywords":
+            cleaned_kw = re.sub(r"^(?:keywords?|key\s+words?|index\s+terms?|关键词|关键字)\s*[:：]?\s*", "", txt, flags=re.I).strip()
+            if cleaned_kw:
+                keywords.append(cleaned_kw)
 
     meta_lines: list[str] = []
     if authors_display:
@@ -425,6 +429,8 @@ def _collect_frontmatter_lines(
         meta_lines.append(f"- **Year:** {year}")
     if doi:
         meta_lines.append(f"- **DOI:** {doi}")
+    for kw in keywords:
+        meta_lines.append(f"- **Keywords:** {kw}")
     for aff in affiliations:
         meta_lines.append(f"- **Affiliation:** {aff}")
     for email in emails:
@@ -439,6 +445,7 @@ def _determine_emitted_as(role: str) -> str:
         "backmatter_body": "backmatter",
         "tail_candidate_body": "body",
         "structured_insert": "structured_insert",
+        "callout_box": "callout_box",
         "non_body_insert": "structured_insert",
         "backmatter_boundary_heading": "backmatter_heading",
         "backmatter_heading": "backmatter_heading",
@@ -457,12 +464,36 @@ def _build_consumed_lookup(
     consumed_keys: set[tuple[int | None, str]] = set()
     consumed_unkeyed: set[str] = set()
 
-    page_by_bid: dict[str, int] = {}
+    valid_page_blocks: set[tuple[int, str]] = set()
     for b in blocks:
         bid = b.get("block_id")
         pg = b.get("page")
         if bid is not None and pg is not None:
-            page_by_bid.setdefault(str(bid), int(pg))
+            valid_page_blocks.add((int(pg), str(bid)))
+
+    def _add_on_candidate_pages(cid: Any, candidate_pages: Sequence[Any]) -> None:
+        if cid is None or cid == "":
+            return
+        cid_str = str(cid)
+        ordered_pages: list[int] = []
+        seen_pages: set[int] = set()
+        for pg in candidate_pages:
+            if pg is None:
+                continue
+            pg_int = int(pg)
+            if pg_int not in seen_pages:
+                seen_pages.add(pg_int)
+                ordered_pages.append(pg_int)
+        if not ordered_pages:
+            consumed_unkeyed.add(cid_str)
+            return
+        for pg_int in ordered_pages:
+            if (pg_int, cid_str) in valid_page_blocks:
+                consumed_keys.add((pg_int, cid_str))
+                return
+        key = _page_block_key(ordered_pages[0], cid_str)
+        if key:
+            consumed_keys.add(key)
 
     for fig in figure_inventory.get("matched_figures") or ():
         if fig.get("association_status") in {"RESERVED", "HOLD"}:
@@ -473,27 +504,71 @@ def _build_consumed_lookup(
             key = _page_block_key(lpg, lbid)
             if key:
                 consumed_keys.add(key)
-        for cid in fig.get("consumed_block_ids") or ():
-            if cid is not None and cid != "":
-                cpg = page_by_bid.get(str(cid), lpg)
-                key = _page_block_key(cpg, cid)
+        matched_asset_ids: set[str] = set()
+        asset_pages: list[Any] = []
+        for asset in fig.get("matched_assets") or ():
+            if not isinstance(asset, Mapping):
+                continue
+            abid = asset.get("block_id")
+            apg = asset.get("page") if asset.get("page") is not None else lpg
+            if apg is not None:
+                asset_pages.append(apg)
+            if abid is not None and abid != "":
+                matched_asset_ids.add(str(abid))
+                key = _page_block_key(apg, abid)
                 if key:
                     consumed_keys.add(key)
+        fig_pages = [*asset_pages, fig.get("page"), lpg]
+        for iid in fig.get("inner_text_block_ids") or ():
+            _add_on_candidate_pages(iid, fig_pages)
+        for cid in fig.get("consumed_block_ids") or ():
+            if cid is None or cid == "":
+                continue
+            cid_str = str(cid)
+            if cid_str in matched_asset_ids or (lbid is not None and cid_str == str(lbid)):
+                continue
+            _add_on_candidate_pages(cid_str, fig_pages)
 
     for tbl in table_inventory.get("tables") or ():
         tpg = tbl.get("page")
-        for cid in tbl.get("consumed_block_ids") or ():
-            if cid is not None and cid != "":
-                cpg = page_by_bid.get(str(cid), tpg)
-                key = _page_block_key(cpg, cid)
+        cap_bid = tbl.get("caption_block_id")
+        if cap_bid is not None and cap_bid != "":
+            key = _page_block_key(tpg, cap_bid)
+            if key:
+                consumed_keys.add(key)
+        asset_bid = tbl.get("asset_block_id")
+        asset_pg = tbl.get("asset_page")
+        seg_pages: list[Any] = []
+        known_asset_ids: set[str] = set()
+        for seg in tbl.get("segments") or ():
+            if not isinstance(seg, Mapping):
+                continue
+            spg = seg.get("page") if seg.get("page") is not None else tpg
+            if spg is not None:
+                seg_pages.append(spg)
+            sbid = seg.get("asset_block_id")
+            if sbid is not None and sbid != "":
+                known_asset_ids.add(str(sbid))
+                key = _page_block_key(spg, sbid)
                 if key:
                     consumed_keys.add(key)
+        if asset_bid is not None and asset_bid != "":
+            eff_apg = asset_pg if asset_pg is not None else (seg_pages[0] if seg_pages else tpg)
+            known_asset_ids.add(str(asset_bid))
+            key = _page_block_key(eff_apg, asset_bid)
+            if key:
+                consumed_keys.add(key)
+        note_pages = [asset_pg, *seg_pages, tpg]
         for nid in tbl.get("note_block_ids") or ():
-            if nid is not None and nid != "":
-                npg = page_by_bid.get(str(nid), tpg)
-                key = _page_block_key(npg, nid)
-                if key:
-                    consumed_keys.add(key)
+            _add_on_candidate_pages(nid, note_pages)
+        tbl_pages = [tpg, asset_pg, *seg_pages]
+        for cid in tbl.get("consumed_block_ids") or ():
+            if cid is None or cid == "":
+                continue
+            cid_str = str(cid)
+            if cid_str in known_asset_ids or (cap_bid is not None and cid_str == str(cap_bid)):
+                continue
+            _add_on_candidate_pages(cid_str, tbl_pages)
 
     for item in reader_payload.get("consumed_caption_block_ids") or ():
         if isinstance(item, Mapping):
@@ -570,13 +645,18 @@ def render_fulltext_markdown(
         )
         emitted_order += 1
 
-    # 1. Title & clean GFM frontmatter metadata (NO [!info] callouts)
+    # 1. Title & clean folded GFM frontmatter metadata block (NO [!info] callouts)
     title, meta_lines = _collect_frontmatter_lines(blocks_in, meta_in, fm_in)
     if title:
         lines.append(f"# {title}")
         lines.append("")
     if meta_lines:
+        lines.append("<details>")
+        lines.append("<summary>Document Metadata</summary>")
+        lines.append("")
         lines.extend(meta_lines)
+        lines.append("")
+        lines.append("</details>")
         lines.append("")
 
     # 2. Abstract section (pure read-only projection)
@@ -826,7 +906,7 @@ def render_fulltext_markdown(
         # Never emit inner_text or consumed blocks (Design Rule 3)
         if role == "figure_inner_text" or block.get("_object_consumed"):
             continue
-        if role in _CONSUMED_FRONTMATTER_ROLES and (pg_int or 0) <= 2:
+        if role in _CONSUMED_FRONTMATTER_ROLES:
             continue
         if bkey is not None and bkey in consumed_keys:
             continue
@@ -834,7 +914,7 @@ def render_fulltext_markdown(
             continue
         if bkey is not None and bkey in abstract_keys:
             continue
-        if role != "structured_insert" and not block.get("render_default", True):
+        if role not in {"structured_insert", "callout_box"} and not block.get("render_default", True):
             continue
         if role in _NON_RENDER_ROLES:
             continue
@@ -884,18 +964,41 @@ def render_fulltext_markdown(
                 }
             )
             _record_block_event(block, start_ln, len(lines), "heading")
-        elif role == "structured_insert":
+        elif role in {"structured_insert", "callout_box"}:
             src_txt = str(block.get("_container_text") or raw_text).strip()
-            if src_txt.lower().startswith("<table"):
-                insert_lines = _html_table_to_gfm(src_txt)
+            if role == "callout_box":
+                if src_txt.lower().startswith("<table"):
+                    cb_lines = [f"> {ln}" for ln in _html_table_to_gfm(src_txt)]
+                else:
+                    raw_lines = [normalize_ocr_math_text(ln) for ln in src_txt.splitlines() if ln.strip()]
+                    if len(raw_lines) >= 2:
+                        cb_lines = [f"> **{raw_lines[0]}**", *(f"> {ln}" for ln in raw_lines[1:])]
+                    elif len(raw_lines) == 1:
+                        cb_lines = [f"> {raw_lines[0]}"]
+                    else:
+                        cb_lines = []
+                if cb_lines:
+                    start_ln = len(lines)
+                    lines.extend(cb_lines)
+                    lines.append("")
+                    _record_block_event(block, start_ln, len(lines), "callout_box")
             else:
-                insert_lines = [normalize_ocr_math_text(ln) for ln in src_txt.splitlines() if ln.strip()]
-            if insert_lines:
-                start_ln = len(lines)
-                for ln in insert_lines:
-                    lines.append(f"> {ln}")
-                lines.append("")
-                _record_block_event(block, start_ln, len(lines), "structured_insert")
+                if src_txt.lower().startswith("<table"):
+                    insert_lines = _html_table_to_gfm(src_txt)
+                else:
+                    raw_lines = [normalize_ocr_math_text(ln) for ln in src_txt.splitlines() if ln.strip()]
+                    if len(raw_lines) >= 2:
+                        insert_lines = [f"> **{raw_lines[0]}**", *(f"> {ln}" for ln in raw_lines[1:])]
+                    elif len(raw_lines) == 1:
+                        insert_lines = [f"> {raw_lines[0]}"]
+                    else:
+                        insert_lines = []
+                if insert_lines:
+                    start_ln = len(lines)
+                    for ln in insert_lines:
+                        lines.append(f"> {ln}")
+                    lines.append("")
+                    _record_block_event(block, start_ln, len(lines), "structured_insert")
         elif role == "table_caption":
             if pg_int is not None and tables_by_page.get(pg_int):
                 next_tbl = next((t for t in tables_by_page[pg_int] if t["table_id"] not in emitted_tbl_ids), None)

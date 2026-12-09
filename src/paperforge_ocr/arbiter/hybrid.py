@@ -40,6 +40,7 @@ from paperforge_ocr.evidence.blueprint import (
     RE_TBL_CAP,
     RE_TOP_LEVEL_ANCHOR,
     ROLE_CLASSES,
+    ROMAN_NUMERAL_TOKEN,
     BlueprintAnalysis,
     build_document_blueprint,
     count_h_rules_in_box,
@@ -48,6 +49,7 @@ from paperforge_ocr.evidence.blueprint import (
     infer_authoritative_heading_level,
     norm_box,
     overlaps_table_band,
+    roman_to_int,
 )
 from paperforge_ocr.evidence.blueprint import (
     _infer_page_dims as infer_page_dims,
@@ -115,9 +117,62 @@ _RE_FORMAL_CAP_DELIM = re.compile(
     r"^\s*(?:supplementary\s+|extended\s+data\s+)?(?:fig(?:ure|\.)?|table|tbl\.?|表|附表|续表)\s*[sS]?\d+(?:[a-zA-Z])?\s*[.:|—–-]",
     re.I,
 )
+_RE_FIG_CAP_KEY = re.compile(
+    rf"^\s*(?:supplementary\s+|extended\s+data\s+)?fig(?:ure|\.)?\s*"
+    rf"(?:(?P<prefix>[A-Z])\.?\s*)?"
+    rf"(?:(?P<num>S?\d+(?:\.\d+)?)|(?P<roman>{ROMAN_NUMERAL_TOKEN}))"
+    rf"(?P<alpha>[a-zA-Z](?![a-zA-Z]))?"
+    rf"(?=\s*[(:.\|—–-]|\s+[A-Z0-9(]|\s*$)",
+    re.I,
+)
+_RE_ZH_FIG_CAP_KEY = re.compile(
+    r"^\s*(?:附图|图|圖|ͼ)\s*(?P<prefix>[A-Z])?\s*(?P<num>\d+(?:\.\d+)?)(?P<alpha>[a-zA-Z])?",
+)
 _RE_PAGE1_ARTICLE_TYPE = re.compile(
     r"^\s*(?:review(?:\s+article)?|research\s+article|original\s+article|"
     r"case\s+report|brief\s+communication|rapid\s+communication)\s*$",
+    re.I,
+)
+META_CALLOUT_CLASSES = ("body_prose", "meta_structured", "meta_noise", "callout_box", "heading")
+_RE_MC_DOI_URL = re.compile(r"(?:10\.\d{4,9}/\S+|\borcid\b|https?://|www\.|\bdoi\s*:|\bpii\s*:|\bissn\b)", re.I)
+_RE_MC_COPYRIGHT = re.compile(
+    r"(?:©|\(c\)\s*\d{4}|\bcopyright\b|\ball\s+rights\s+reserved\b|\bcreative\s+commons\b|"
+    r"\bopen\s+access\b|\bdistributed\s+under\s+the\s+terms\b|\belsevier\b|\bspringer\b|\bwiley\b)",
+    re.I,
+)
+_RE_MC_DATES = re.compile(
+    r"(?:\barticle\s+history\b|\bcontents\s+lists\s+available\b|\bjournal\s+homepage\b|"
+    r"\b(?:received|revised|accepted|published|available\s+online)\b.{0,80}\b(?:19|20)\d{2}\b)",
+    re.I | re.S,
+)
+_RE_MC_AFFIL = re.compile(
+    r"(?:\bdepartment\s+of\b|\buniversity\b|\bhospital\b|\binstitute\b|\bschool\s+of\b|"
+    r"\bcollege\b|\bcenter\s+for\b|\bcentre\s+for\b|\blaboratory\b|\bfaculty\s+of\b|"
+    r"学院|大学|医院|研究所|实验室)",
+    re.I,
+)
+_RE_MC_KEYWORDS = re.compile(r"^\s*(?:keywords?|key\s+words?|index\s+terms?|关键词|关键字)\s*[:：]?", re.I)
+_RE_MC_FUNDING_COI = re.compile(
+    r"\b(?:funding|conflicts?\s+of\s+interest|competing\s+interests?|acknowledg?ments?|"
+    r"author\s+contributions?|correspond(?:ence|ing)|ethics\s+approval|data\s+availability|"
+    r"financial\s+support|grant\s+(?:no|number))\b",
+    re.I,
+)
+_RE_MC_CALLOUT_KV = re.compile(
+    r"(?:^\s*(?:•|▪|■|►|\*\s+|\-\s+|(?:Question|Findings|Meaning)(?:\s*:|\s+(?-i:[A-Z]))|"
+    r"(?:Key\s+points?|Highlights?|Research\s+in\s+context|Added\s+value|Clinical\s+perspective|Box\s+\d+)\b))",
+    re.I | re.M,
+)
+_RE_MC_CALLOUT_EXPLICIT_CUE = re.compile(
+    r"(?:^\s*(?:(?:Question|Findings|Meaning)(?:\s*:|\s+(?-i:[A-Z]))|"
+    r"(?:Key\s+points?|Highlights?|Research\s+in\s+context|Added\s+value|"
+    r"Clinical\s+perspective|In\s+brief|Lay\s+summary|Box\s+\d+)\b))",
+    re.I | re.M,
+)
+_RE_BULLET_START = re.compile(r"^\s*(?:[•▪■►●]|[-*]\s+)")
+_RE_LIST_NUM_LINE = re.compile(r"^\s*(?:[•▪■►●]|[-*]\s+|\d+[\.\)]\s+)")
+_RE_CALLOUT_HEAD_BYPASS = re.compile(
+    r"^\s*(?:highlights?|key\s+points?|research\s+in\s+context|in\s+brief|lay\s+summary)\s*:?\s*$",
     re.I,
 )
 _LOCKED_ASSET_ROLES = frozenset(
@@ -515,6 +570,63 @@ def _tfidf_svd_transform(
     return out
 
 
+def _compute_page_layout_stats(
+    structured_blocks: list[dict[str, Any]],
+) -> tuple[dict[int, list[int]], dict[int, tuple[float, float]], dict[int, float], dict[int, float]]:
+    import numpy as np
+
+    by_page: dict[int, list[int]] = defaultdict(list)
+    for i, b in enumerate(structured_blocks):
+        by_page[int(b.get("page") or 1)].append(i)
+
+    page_dims: dict[int, tuple[float, float]] = {}
+    page_med_h: dict[int, float] = {}
+    page_med_w: dict[int, float] = {}
+    for pg, idxs in by_page.items():
+        fpw, fph = infer_page_dims([structured_blocks[i] for i in idxs])
+        page_dims[pg] = (fpw, fph)
+        hs, ws = [], []
+        for idx in idxs:
+            x0, y0, x1, y1 = norm_box(structured_blocks[idx], fpw, fph)
+            if x1 > x0 and y1 > y0:
+                ws.append(x1 - x0)
+                hs.append(y1 - y0)
+        page_med_h[pg] = float(np.median(hs)) if hs else 0.03
+        page_med_w[pg] = float(np.median(ws)) if ws else 0.40
+    return by_page, page_dims, page_med_h, page_med_w
+
+
+def _is_author_list_cue(text: str) -> bool:
+    """Detect structured author-byline blocks without overly broad prose false positives."""
+    if not text or len(text) > 500 or text.endswith("."):
+        return False
+    if _RE_MC_DATES.search(text) or _RE_MC_AFFIL.search(text):
+        return False
+    parts = [p.strip() for p in re.split(r"[,;]", text) if p.strip()]
+    if len(parts) < 2:
+        return False
+    name_hits = sum(
+        1 for p in parts if re.match(r"^[A-Z][a-zA-Z'\-]+(?:\s+[A-Z]\.?(?:[A-Z]\.?)?|\s+[A-Z][a-zA-Z'\-]+)", p)
+    )
+    has_sup_markers = bool(re.search(r"[a-zA-Z]\s*[,*†‡§\d]{1,3}(?:[,;\s]|$)", text))
+    return name_hits >= 2 and (len(parts) >= 3 or has_sup_markers)
+
+
+def _resolve_structured_meta_role(text: str) -> str:
+    """Map predicted `meta_structured` to the finest compatible engine metadata role."""
+    if _RE_MC_KEYWORDS.match(text):
+        return "keywords"
+    if "@" in text or re.search(r"\bcorrespond(?:ence|ing)\b", text, re.I):
+        return "correspondence"
+    if _RE_MC_DOI_URL.search(text) and len(text) <= 200:
+        return "doi"
+    if _RE_MC_AFFIL.search(text):
+        return "affiliation"
+    if _is_author_list_cue(text):
+        return "authors"
+    return "frontmatter_support"
+
+
 def extract_seam1_block_features(
     structured_blocks: list[dict[str, Any]],
     blueprint: BlueprintAnalysis | None = None,
@@ -529,24 +641,7 @@ def extract_seam1_block_features(
         return np.zeros((0, 51), dtype=np.float32), [], []
 
     max_page = max(1, bp.total_pages)
-    by_page: dict[int, list[int]] = defaultdict(list)
-    for i, b in enumerate(structured_blocks):
-        by_page[int(b.get("page") or 1)].append(i)
-
-    page_dims: dict[int, tuple[float, float]] = {}
-    page_med_h: dict[int, float] = {}
-    page_med_w: dict[int, float] = {}
-    for pg, idxs in by_page.items():
-        fpw, fph = infer_page_dims([structured_blocks[i] for i in idxs])
-        page_dims[pg] = (fpw, fph)
-        hs, ws = [], []
-        for i in idxs:
-            x0, y0, x1, y1 = norm_box(structured_blocks[i], fpw, fph)
-            if x1 > x0 and y1 > y0:
-                ws.append(x1 - x0)
-                hs.append(y1 - y0)
-        page_med_h[pg] = float(np.median(hs)) if hs else 0.03
-        page_med_w[pg] = float(np.median(ws)) if ws else 0.40
+    by_page, page_dims, page_med_h, page_med_w = _compute_page_layout_stats(structured_blocks)
 
     feats: list[list[float]] = []
     texts: list[str] = []
@@ -648,6 +743,282 @@ def extract_seam1_block_features(
                 cluster_spread,
                 is_chrome,
                 after_ref,
+            ]
+        )
+
+    return np.asarray(feats, dtype=np.float32), texts, styles
+
+
+def extract_meta_callout_features(
+    structured_blocks: list[dict[str, Any]],
+    blueprint: BlueprintAnalysis | None = None,
+    indices: list[int] | None = None,
+) -> tuple[Any, list[str], list[dict[str, Any]]]:
+    """Extract 65-dim topology, container, typography, callout-style, and neighbor sequence features."""
+    import numpy as np
+
+    bp = blueprint if blueprint is not None else build_document_blueprint(structured_blocks)
+    target_indices = list(range(len(structured_blocks))) if indices is None else list(indices)
+    if not target_indices:
+        return np.zeros((0, 65), dtype=np.float32), [], []
+
+    max_page = max(1, bp.total_pages)
+    _by_page, page_dims, page_med_h, page_med_w = _compute_page_layout_stats(structured_blocks)
+
+    abs_anchor_idx: dict[int, int] = {}
+    page_callout_cue: dict[int, float] = {}
+    for g_idx, blk in enumerate(structured_blocks):
+        pg_g = int(blk.get("page") or 1)
+        r_g = str(blk.get("role") or "")
+        rl_g = str(blk.get("raw_label") or "").lower()
+        t_g = str(blk.get("text") or "").strip()
+        if pg_g not in abs_anchor_idx and (r_g == "abstract_heading" or rl_g == "abstract"):
+            abs_anchor_idx[pg_g] = g_idx
+        if blk.get("_in_visual_container") or _RE_MC_CALLOUT_KV.search(t_g):
+            page_callout_cue[pg_g] = 1.0
+
+    style_cache: dict[int, dict[str, Any]] = {}
+
+    def _get_style(blk_i: int) -> dict[str, Any]:
+        st_c = style_cache.get(blk_i)
+        if st_c is None:
+            st_c = extract_pdf_style(structured_blocks[blk_i])
+            style_cache[blk_i] = st_c
+        return st_c
+
+    def _nb_cue(nb: dict[str, Any], nb_txt: str) -> float:
+        if (
+            _RE_MC_CALLOUT_KV.search(nb_txt)
+            or nb.get("_in_visual_container")
+            or _RE_BULLET_START.match(nb_txt)
+            or nb_txt.endswith(("?", "？"))
+        ):
+            return 1.0
+        return 0.0
+
+    def _neighbor_feats(nb_idx: int, cur_pg: int, cur_x0: float, cur_w: float, cur_dims: tuple[float, float]) -> list[float]:
+        if nb_idx < 0 or nb_idx >= len(structured_blocks):
+            return [0.0, 0.0, 0.0, 0.0, 0.0]
+        nb = structured_blocks[nb_idx]
+        if int(nb.get("page") or 1) != cur_pg:
+            return [0.0, 0.0, 0.0, 0.0, 0.0]
+        nb_x0, _, nb_x1, _ = norm_box(nb, *cur_dims)
+        nb_w = max(0.0, nb_x1 - nb_x0)
+        nb_txt = str(nb.get("text") or "").strip()
+        nb_rl = str(nb.get("raw_label") or "").lower()
+        nb_role = str(nb.get("role") or "")
+        nb_st = _get_style(nb_idx)
+        return [
+            1.0 if abs(cur_x0 - nb_x0) <= 0.04 else 0.0,
+            1.0 if abs(cur_w - nb_w) <= 0.10 else 0.0,
+            _nb_cue(nb, nb_txt),
+            1.0 if (nb_rl == "paragraph_title" or (nb_st["is_bold"] and 0 < len(nb_txt) <= 60)) else 0.0,
+            1.0 if (nb_role in ("abstract_heading", "abstract_body") or nb_rl == "abstract") else 0.0,
+        ]
+
+    feats: list[list[float]] = []
+    texts: list[str] = []
+    styles: list[dict[str, Any]] = []
+    for i in target_indices:
+        b = structured_blocks[i]
+        pg = int(b.get("page") or 1)
+        bid = str(b.get("block_id") or "")
+        fpw, fph = page_dims[pg]
+        x0, y0, x1, y1 = norm_box(b, fpw, fph)
+        w, h = max(0.0, x1 - x0), max(0.0, y1 - y0)
+        gap_above = gap_below = 1.0
+        if i > 0 and int(structured_blocks[i - 1].get("page") or 0) == pg:
+            _, _, _, py1 = norm_box(structured_blocks[i - 1], fpw, fph)
+            gap_above = max(-0.2, min(1.0, y0 - py1))
+        if i + 1 < len(structured_blocks) and int(structured_blocks[i + 1].get("page") or 0) == pg:
+            _, ny0, _, _ = norm_box(structured_blocks[i + 1], fpw, fph)
+            gap_below = max(-0.2, min(1.0, ny0 - y1))
+
+        text = str(b.get("text") or "").strip()
+        texts.append(text)
+        n_chars = len(text)
+        n_words = len(text.split())
+        lines = [ln for ln in text.splitlines() if ln.strip()]
+        n_lines = max(1, len(lines)) if text else 0
+
+        st = _get_style(i)
+        styles.append(st)
+        if st["rel_override"] is not None:
+            fs_ratio = st["rel_override"]
+        elif st["font_size"] is not None and bp.has_body_style and bp.body_font_size:
+            fs_ratio = max(0.4, min(3.5, st["font_size"] / bp.body_font_size))
+        else:
+            fs_ratio = 1.0
+        is_bold = 1.0 if (st["is_bold"] and not bp.body_is_bold) else 0.0
+        is_italic = 1.0 if (st["is_italic"] and not bp.body_is_italic) else 0.0
+        is_colored = 1.0 if (st["is_colored"] and not bp.body_is_colored) else 0.0
+        cid = bp.cluster_by_key.get((pg, bid))
+        cluster_spread = (bp.cluster_page_spread.get(cid, 0) / float(max_page)) if cid else 0.0
+
+        zone = bp.macro_zone_for(b)
+        rl_str = str(b.get("raw_label") or "").lower()
+
+        is_question = 1.0 if text.endswith(("?", "？")) else 0.0
+        is_bullet_start = 1.0 if _RE_BULLET_START.match(text) else 0.0
+        bullet_line_ratio = (
+            sum(1 for ln in lines if _RE_LIST_NUM_LINE.match(ln)) / float(len(lines))
+            if lines
+            else 0.0
+        )
+        is_short_title_like = 1.0 if (3 <= n_chars <= 48 and n_lines == 1 and not text.endswith((".", "。"))) else 0.0
+        is_abstract_rl = 1.0 if rl_str == "abstract" else 0.0
+        abs_idx = abs_anchor_idx.get(pg)
+        rel_to_abstract = (
+            (-1.0 if i < abs_idx else (1.0 if i > abs_idx else 0.0))
+            if abs_idx is not None
+            else 0.0
+        )
+
+        prev1_f = _neighbor_feats(i - 1, pg, x0, w, (fpw, fph))
+        next1_f = _neighbor_feats(i + 1, pg, x0, w, (fpw, fph))
+        prev2_cue = (
+            _nb_cue(structured_blocks[i - 2], str(structured_blocks[i - 2].get("text") or "").strip())
+            if (i - 2 >= 0 and int(structured_blocks[i - 2].get("page") or 0) == pg)
+            else 0.0
+        )
+        next2_cue = (
+            _nb_cue(structured_blocks[i + 2], str(structured_blocks[i + 2].get("text") or "").strip())
+            if (i + 2 < len(structured_blocks) and int(structured_blocks[i + 2].get("page") or 0) == pg)
+            else 0.0
+        )
+
+        # Callout anchor shadow + same-column contiguous bullet/Q&A run + bold lead-in phrase
+        def _same_col(b_a: tuple[float, float, float, float], b_b: tuple[float, float, float, float]) -> bool:
+            if abs(b_a[0] - b_b[0]) <= 0.08:
+                return True
+            w_a = max(1e-6, b_a[2] - b_a[0])
+            w_b = max(1e-6, b_b[2] - b_b[0])
+            ov = max(0.0, min(b_a[2], b_b[2]) - max(b_a[0], b_b[0]))
+            return (ov / min(w_a, w_b)) >= 0.50
+
+        in_callout_anchor_shadow = 0.0
+        cur_box = (x0, y0, x1, y1)
+        prev_top_y0 = y0
+        steps_back = 0
+        for back_j in range(i - 1, -1, -1):
+            ab = structured_blocks[back_j]
+            if int(ab.get("page") or 1) != pg:
+                break
+            ab_role = str(ab.get("role") or "")
+            ab_txt = str(ab.get("text") or "").strip()
+            if ab_role == "abstract_heading" or RE_H1_NUM.match(ab_txt) or RE_H2_NUM.match(ab_txt) or RE_TOP_LEVEL_ANCHOR.match(ab_txt):
+                break
+            abb = norm_box(ab, fpw, fph)
+            if not _same_col(cur_box, abb):
+                continue
+            if prev_top_y0 - abb[3] > 0.08:
+                break
+            steps_back += 1
+            if _RE_MC_CALLOUT_KV.search(ab_txt) or ab.get("_in_visual_container"):
+                in_callout_anchor_shadow = 1.0 / (1.0 + steps_back)
+                break
+            prev_top_y0 = abb[1]
+            if steps_back >= 8:
+                break
+
+        def _is_bullet_or_q(t_s: str) -> bool:
+            return bool(_RE_BULLET_START.match(t_s) or t_s.endswith(("?", "？")))
+
+        bullet_run_cnt = 1 if _is_bullet_or_q(text) else 0
+        if bullet_run_cnt > 0:
+            # Scan up to 4 same-column neighbors backward and forward
+            for step_dir in (-1, 1):
+                steps_s = 0
+                ref_y0, ref_y1 = y0, y1
+                j_cur = i + step_dir
+                while 0 <= j_cur < len(structured_blocks) and steps_s < 4:
+                    nb_s = structured_blocks[j_cur]
+                    if int(nb_s.get("page") or 1) != pg:
+                        break
+                    nbb = norm_box(nb_s, fpw, fph)
+                    j_cur += step_dir
+                    if not _same_col(cur_box, nbb):
+                        continue
+                    vgap_s = (ref_y0 - nbb[3]) if step_dir == -1 else (nbb[1] - ref_y1)
+                    if vgap_s > 0.06 or vgap_s < -0.02:
+                        break
+                    nb_t_s = str(nb_s.get("text") or "").strip()
+                    if not _is_bullet_or_q(nb_t_s):
+                        break
+                    bullet_run_cnt += 1
+                    steps_s += 1
+                    ref_y0, ref_y1 = nbb[1], nbb[3]
+        same_col_bullet_run_len = min(1.0, bullet_run_cnt / 5.0)
+
+        spans_raw = [
+            s for s in (b.get("span_metadata") or ())
+            if isinstance(s, dict) and str(s.get("text") or "").strip()
+        ]
+        if len(spans_raw) >= 2 and n_chars >= 45:
+            first_sp_txt = str(spans_raw[0].get("text") or "").strip()
+            tail_sps = spans_raw[1:]
+            tail_bold_ratio = sum(1 for s in tail_sps if s.get("is_bold")) / float(len(tail_sps))
+            has_bold_leadin_phrase = (
+                1.0
+                if (bool(spans_raw[0].get("is_bold")) and 3 <= len(first_sp_txt) <= 45 and tail_bold_ratio <= 0.25)
+                else 0.0
+            )
+        else:
+            has_bold_leadin_phrase = (
+                1.0
+                if re.match(r"^(?:Question|Findings|Meaning|Evidence\s+before|Added\s+value|Implications)\b", text, re.I)
+                else 0.0
+            )
+        has_page_callout = page_callout_cue.get(pg, 0.0)
+
+        feats.append(
+            [
+                1.0 if zone == "FRONTMATTER" else 0.0,
+                1.0 if zone == "ABSTRACT" else 0.0,
+                1.0 if zone == "BODY" else 0.0,
+                1.0 if zone == "REFERENCES" else 0.0,
+                1.0 if bp.is_before_first_body_section(b) else 0.0,
+                1.0 if bp.is_backmatter_meta_region(b) else 0.0,
+                float(pg - 1) / float(max(1, max_page - 1)),
+                x0, y0, x1, y1, w, h, w * h,
+                h / max(0.001, page_med_h[pg]),
+                w / max(0.001, page_med_w[pg]),
+                1.0 if (w <= 0.36 and (x1 <= 0.42 or x0 >= 0.58)) else 0.0,
+                1.0 if b.get("_in_visual_container") else 0.0,
+                1.0 if (b.get("_container_of") or b.get("_container_text")) else 0.0,
+                gap_above, gap_below,
+                1.0 if bp.matches_body_style(b) else 0.0,
+                fs_ratio, is_bold, is_italic, is_colored, cluster_spread,
+                math.log1p(n_chars),
+                math.log1p(n_words),
+                math.log1p(n_lines),
+                math.log1p(n_words / max(1, n_lines)),
+                1.0 if text.endswith((".", "!", "?", "。")) else 0.0,
+                1.0 if "@" in text else 0.0,
+                1.0 if _RE_MC_DOI_URL.search(text) else 0.0,
+                1.0 if _RE_MC_COPYRIGHT.search(text) else 0.0,
+                1.0 if _RE_MC_DATES.search(text) else 0.0,
+                1.0 if _RE_MC_AFFIL.search(text) else 0.0,
+                1.0 if _is_author_list_cue(text) else 0.0,
+                1.0 if _RE_MC_KEYWORDS.match(text) else 0.0,
+                1.0 if _RE_MC_FUNDING_COI.search(text) else 0.0,
+                1.0 if _RE_MC_CALLOUT_KV.search(text) else 0.0,
+                1.0 if rl_str == "paragraph_title" else 0.0,
+                1.0 if rl_str == "doc_title" else 0.0,
+                is_question,
+                is_bullet_start,
+                bullet_line_ratio,
+                is_short_title_like,
+                is_abstract_rl,
+                rel_to_abstract,
+                *prev1_f,
+                *next1_f,
+                prev2_cue,
+                next2_cue,
+                in_callout_anchor_shadow,
+                same_col_bullet_run_len,
+                has_bold_leadin_phrase,
+                has_page_callout,
             ]
         )
 
@@ -890,6 +1261,243 @@ def extract_pair_geom_features(
     )
 
 
+def _extract_formal_fig_caption_key(text: str) -> tuple[str, int, str] | None:
+    """Return canonical ``(namespace, number, alpha_suffix)`` for a formal figure caption."""
+    txt = str(text or "").strip()
+    if not txt or RE_TBL_CAP.match(txt) or RE_BODY_VERB_AFTER_FIG.match(txt):
+        return None
+    m = _RE_FIG_CAP_KEY.match(txt)
+    if m:
+        raw_num = m.group("num")
+        raw_roman = m.group("roman")
+        prefix = (m.group("prefix") or "").upper()
+        alpha = (m.group("alpha") or "").lower()
+        low = txt[:40].lower()
+        ns = "supplementary" if ("supplementary" in low or (raw_num and raw_num.upper().startswith("S"))) else (
+            "extended_data" if "extended data" in low else (prefix if prefix and prefix != "S" else "main")
+        )
+        if raw_num:
+            num_clean = raw_num.lstrip("sS")
+            try:
+                num = int(float(num_clean))
+            except (TypeError, ValueError):
+                return None
+        elif raw_roman:
+            num = roman_to_int(raw_roman)
+            if num is None:
+                return None
+        else:
+            return None
+        return (ns, num, alpha)
+    zm = _RE_ZH_FIG_CAP_KEY.match(txt)
+    if zm:
+        prefix = (zm.group("prefix") or "").upper()
+        alpha = (zm.group("alpha") or "").lower()
+        try:
+            num = int(float(zm.group("num")))
+        except (TypeError, ValueError):
+            return None
+        ns = prefix if prefix and prefix != "S" else ("supplementary" if prefix == "S" else "main")
+        return (ns, num, alpha)
+    return None
+
+
+def _norm_gap_rect(
+    a: tuple[float, float, float, float],
+    b: tuple[float, float, float, float],
+) -> tuple[float, float, float, float]:
+    ax0, ay0, ax1, ay1 = a
+    bx0, by0, bx1, by1 = b
+    ov_y = max(0.0, min(ay1, by1) - max(ay0, by0))
+    gap_x = max(0.0, max(ax0, bx0) - min(ax1, bx1))
+    ov_x = max(0.0, min(ax1, bx1) - max(ax0, bx0))
+    gap_y = max(0.0, max(ay0, by0) - min(ay1, by1))
+    if ov_y > 0.0 and gap_x > 0.0:
+        return (min(ax1, bx1), max(ay0, by0), max(ax0, bx0), min(ay1, by1))
+    if ov_x > 0.0 and gap_y > 0.0:
+        return (max(ax0, bx0), min(ay1, by1), min(ax1, bx1), max(ay0, by0))
+    return (min(ax0, bx0), min(ay0, by0), max(ax1, bx1), max(ay1, by1))
+
+
+def _box_overlap_frac(
+    rect: tuple[float, float, float, float],
+    box: tuple[float, float, float, float],
+) -> float:
+    ix0 = max(rect[0], box[0])
+    iy0 = max(rect[1], box[1])
+    ix1 = min(rect[2], box[2])
+    iy1 = min(rect[3], box[3])
+    inter = max(0.0, ix1 - ix0) * max(0.0, iy1 - iy0)
+    area = max(1e-6, (box[2] - box[0]) * (box[3] - box[1]))
+    return inter / area
+
+
+def _precompute_same_figure_context(
+    page_blocks: list[dict[str, Any]],
+    asset_blocks: list[dict[str, Any]],
+    fpw: float,
+    fph: float,
+    nbox_map: dict[int, tuple[float, float, float, float]],
+) -> tuple[
+    float,
+    float,
+    dict[int, tuple[float, float, float, float]],
+    list[tuple[int, str, tuple[float, float, float, float], int, tuple[str, int, str] | None, bool, bool]],
+    list[tuple[int, tuple[float, float, float, float], int]],
+    list[tuple[str, tuple[float, float, float, float]]],
+]:
+    cap_records: list[
+        tuple[int, str, tuple[float, float, float, float], int, tuple[str, int, str] | None, bool, bool]
+    ] = []
+    text_blocks: list[tuple[int, tuple[float, float, float, float], int]] = []
+    for ob in page_blocks:
+        if _is_raw_asset(ob):
+            continue
+        txt = str(ob.get("text") or "").strip()
+        if not txt:
+            continue
+        nb = nbox_map.get(id(ob))
+        if nb is None:
+            nb = norm_box(ob, fpw, fph)
+            nbox_map[id(ob)] = nb
+        cw = max(1e-5, nb[2] - nb[0])
+        col_band = -1 if nb[2] < 0.53 else (1 if nb[0] > 0.47 else 0)
+        is_narrow = cw < 0.55
+        fkey = _extract_formal_fig_caption_key(txt)
+        is_numbered = fkey is not None
+        rl = str(ob.get("raw_label") or "").lower()
+        is_cap_like = is_numbered or (
+            rl == "figure_title" and len(txt) >= 12 and not RE_TBL_CAP.match(txt) and not RE_BODY_VERB_AFTER_FIG.match(txt)
+        )
+        if is_cap_like:
+            cap_records.append((id(ob), str(ob.get("block_id") or ""), nb, col_band, fkey, is_numbered, is_narrow))
+        elif len(txt) >= 15:
+            text_blocks.append((id(ob), nb, len(txt)))
+    asset_boxes: list[tuple[str, tuple[float, float, float, float]]] = []
+    for ab in asset_blocks:
+        nb = nbox_map.get(id(ab))
+        if nb is None:
+            nb = norm_box(ab, fpw, fph)
+            nbox_map[id(ab)] = nb
+        asset_boxes.append((str(ab.get("block_id") or ""), nb))
+    return (fpw, fph, nbox_map, cap_records, text_blocks, asset_boxes)
+
+
+def extract_same_figure_context_features(
+    bi: dict[str, Any],
+    bj: dict[str, Any],
+    page_blocks: list[dict[str, Any]],
+    asset_blocks: list[dict[str, Any]],
+    *,
+    _precomputed_ctx: Any = None,
+) -> Any:
+    """Extract 16-dim page-wide caption/body layout context features for ``same_figure``."""
+    import numpy as np
+
+    if _precomputed_ctx is not None:
+        fpw, fph, nbox_map, cap_records, text_blocks, asset_boxes = _precomputed_ctx
+        abox = nbox_map.get(id(bi)) or norm_box(bi, fpw, fph)
+        bbox = nbox_map.get(id(bj)) or norm_box(bj, fpw, fph)
+    else:
+        fpw, fph = infer_page_dims(page_blocks or [bi, bj])
+        nbox_map = {}
+        ctx = _precompute_same_figure_context(page_blocks, asset_blocks, fpw, fph, nbox_map)
+        _, _, nbox_map, cap_records, text_blocks, asset_boxes = ctx
+        abox = norm_box(bi, fpw, fph)
+        bbox = norm_box(bj, fpw, fph)
+
+    numbered_caps = [c for c in cap_records if c[5]]
+    n_formal_caps = float(min(10, len({c[4] for c in numbered_caps if c[4] is not None}) or len(numbered_caps)))
+    n_all_caps = float(min(10, len(cap_records)))
+
+    grect = _norm_gap_rect(abox, bbox)
+    cap_in_gap_numbered = float(sum(1 for c in numbered_caps if _box_overlap_frac(grect, c[2]) >= 0.25))
+    cap_in_gap_any = float(sum(1 for c in cap_records if _box_overlap_frac(grect, c[2]) >= 0.25))
+    body_in_gap_cnt = float(sum(1 for _, tb, _ in text_blocks if _box_overlap_frac(grect, tb) >= 0.25))
+
+    pool = numbered_caps if numbered_caps else cap_records
+    id_i, id_j = str(bi.get("block_id") or ""), str(bj.get("block_id") or "")
+
+    def _nearest_cap(box: tuple[float, float, float, float], self_id: str) -> tuple[float, float, float, float, Any]:
+        if not pool:
+            return (2.0, 0.0, 0.0, 0.0, None)
+        x0, y0, x1, y1 = box
+        bw = max(1e-5, x1 - x0)
+        b_col = -1 if x1 < 0.53 else (1 if x0 > 0.47 else 0)
+        best = None
+        best_rank = (9, 9, 999.0, 999.0)
+        for c in pool:
+            _, _, cb, c_col, _, _, is_narrow = c
+            gx = max(0.0, max(x0, cb[0]) - min(x1, cb[2]))
+            gy = max(0.0, max(y0, cb[1]) - min(y1, cb[3]))
+            ed = math.hypot(gx, gy)
+            ovx = max(0.0, min(x1, cb[2]) - max(x0, cb[0]))
+            xov = ovx / max(1e-5, min(bw, max(1e-5, cb[2] - cb[0])))
+            cross_col_miss = 1 if (b_col != 0 and c_col != 0 and c_col != b_col and xov == 0.0) else 0
+            rk = (cross_col_miss, 0 if xov > 0.0 else 1, ed - 0.02 * xov, ed)
+            if rk < best_rank:
+                best_rank = rk
+                best = (c, ed, xov, c_col, is_narrow)
+        assert best is not None
+        c, ed, xov, c_col, is_narrow = best
+        narrow_same = 1.0 if (is_narrow and b_col != 0 and c_col == b_col) else 0.0
+        cgrect = _norm_gap_rect(box, c[2])
+        blocked = any(_box_overlap_frac(cgrect, tb) >= 0.25 for _, tb, tlen in text_blocks if tlen >= 40)
+        if not blocked:
+            blocked = any(
+                aid != self_id and _box_overlap_frac(cgrect, ab) >= 0.25
+                for aid, ab in asset_boxes
+            )
+        return (min(2.0, ed), xov, narrow_same, 0.0 if blocked else 1.0, c)
+
+    a_dist, a_xov, a_nsame, a_unob, cap_a = _nearest_cap(abox, id_i)
+    b_dist, b_xov, b_nsame, b_unob, cap_b = _nearest_cap(bbox, id_j)
+
+    if cap_a is not None and cap_b is not None:
+        if cap_a[0] == cap_b[0] or (cap_a[4] is not None and cap_a[4] == cap_b[4]):
+            same_nearest = 1.0
+        else:
+            same_nearest = 0.0
+        distinct_local = (
+            1.0
+            if (same_nearest == 0.0 and a_unob >= 0.5 and b_unob >= 0.5 and max(a_dist, b_dist) <= 0.12)
+            else 0.0
+        )
+        if cap_a[0] == cap_b[0]:
+            cb = cap_a[2]
+            ov_a = max(0.0, min(abox[2], cb[2]) - max(abox[0], cb[0])) > 0.0
+            ov_b = max(0.0, min(bbox[2], cb[2]) - max(bbox[0], cb[0])) > 0.0
+            shared_spans = 1.0 if (ov_a and ov_b) or cap_a[3] == 0 else 0.0
+        else:
+            shared_spans = 0.0
+    else:
+        same_nearest = 0.5
+        distinct_local = 0.0
+        shared_spans = 0.0
+
+    return np.array(
+        [
+            n_formal_caps,
+            n_all_caps,
+            cap_in_gap_numbered,
+            cap_in_gap_any,
+            body_in_gap_cnt,
+            a_dist,
+            a_xov,
+            a_nsame,
+            a_unob,
+            b_dist,
+            b_xov,
+            b_nsame,
+            b_unob,
+            same_nearest,
+            distinct_local,
+            shared_spans,
+        ],
+        dtype=np.float32,
+    )
+
+
 class HybridOCRArbiter:
     """Per-paper Layer 2 arbiter holding a shared Blueprint & bounded 16-page feature cache."""
 
@@ -1096,7 +1704,12 @@ class HybridOCRArbiter:
                 nbox_map[id(ab)] = nb
             asset_norm_boxes.append((str(ab.get("block_id")), nb[0], nb[1], nb[2], nb[3]))
         precomputed = (fpw, fph, nbox_map, obs_candidates, asset_norm_boxes)
-        xg = np.vstack(
+        precomputed_ctx = (
+            _precompute_same_figure_context(page_blocks, asset_blocks, fpw, fph, nbox_map)
+            if task_name == "same_figure"
+            else None
+        )
+        xg_base = np.vstack(
             [
                 extract_pair_geom_features(
                     bi,
@@ -1109,6 +1722,22 @@ class HybridOCRArbiter:
                 for bi, bj in pairs
             ]
         ).astype(np.float32)
+        if task_name == "same_figure":
+            x_ctx = np.vstack(
+                [
+                    extract_same_figure_context_features(
+                        bi,
+                        bj,
+                        page_blocks,
+                        asset_blocks,
+                        _precomputed_ctx=precomputed_ctx,
+                    )
+                    for bi, bj in pairs
+                ]
+            ).astype(np.float32)
+            xg = np.hstack([xg_base, x_ctx]).astype(np.float32)
+        else:
+            xg = xg_base
 
         feat_chw = self._get_page_feature_map(page)
         if feat_chw is not None:
@@ -1364,6 +1993,14 @@ class HybridOCRArbiter:
             key = (pg, bid)
             rl_low = str(b.get("raw_label") or "").lower()
 
+            if key in bp.non_figure_icon_keys and not b.get("_object_owner_id"):
+                _emit(b, old_role, "noise", 0.96, "blueprint_non_figure_icon", render_default=False, index_default=False)
+                continue
+
+            if key in bp.watermark_keys and not b.get("_object_owner_id"):
+                _emit(b, old_role, "watermark", 0.96, "blueprint_rotated_margin_watermark", render_default=False, index_default=False)
+                continue
+
             if b.get("_object_owner_id") or old_role in _LOCKED_ASSET_ROLES or rl_low in ("image", "figure", "chart", "table"):
                 locked_keys.add(key)
                 continue
@@ -1422,9 +2059,19 @@ class HybridOCRArbiter:
             lower = txt.lower()
             st = extract_pdf_style(b)
 
-            # Lock deterministic page-1 article-type labels and pre-proof cover markers
+            # Lock deterministic page-1 article-type labels, cover markers, and editorial-history metadata
             if old_role == "frontmatter_noise" and pg == 1 and (
-                _RE_PAGE1_ARTICLE_TYPE.match(txt) or "pre-proof" in lower or "preproof" in lower
+                _RE_PAGE1_ARTICLE_TYPE.match(txt)
+                or "pre-proof" in lower
+                or "preproof" in lower
+                or lower.startswith(("article history:", "contents lists available at", "journal homepage:"))
+                or bool(
+                    re.match(
+                        r"^received\s+(?:\d{1,2}\s+)?[a-z]+\s+\d{4}\b.{0,120}\b(?:revised|accepted|published|available\s+online)\b",
+                        lower,
+                        re.S,
+                    )
+                )
             ):
                 locked_keys.add(key)
                 continue
@@ -1481,6 +2128,7 @@ class HybridOCRArbiter:
                 and macro_zone != "REFERENCES"
                 and _RE_NON_IMRAD_HEAD.match(txt)
                 and not txt.endswith(".")
+                and not (bp.is_before_first_body_section(b) and _RE_CALLOUT_HEAD_BYPASS.match(txt))
             ):
                 _emit(b, old_role, infer_authoritative_heading_level(txt, st, bp, str(b.get("seed_role") or "")), 0.95, "viterbi_non_imrad_heading_rescue")
                 continue
@@ -1505,7 +2153,7 @@ class HybridOCRArbiter:
                 if lower == "article info" and old_role in (
                     "body_paragraph", "section_heading", "subsection_heading", "unknown_structural"
                 ):
-                    _emit(b, old_role, "frontmatter_noise", 0.99, "pdf_article_info_noise", render_default=False, index_default=False)
+                    _emit(b, old_role, "frontmatter_heading", 0.99, "pdf_article_info_heading", render_default=False, index_default=False)
                     continue
 
             if old_role in ("figure_caption", "figure_caption_candidate") and bp.is_body_prose_masquerading_as_caption(b):
@@ -1583,7 +2231,265 @@ class HybridOCRArbiter:
                 elif role in ("body_paragraph", "backmatter_body") and rl_low == "reference_content" and bp.macro_zone_for(b) == "REFERENCES":
                     candidate_indices.append(idx)
 
+        def _run_meta_callout_pass() -> None:
+            # ── Pass 1C: Position-Independent Frontmatter Meta & Callout Container Arbitration ──
+            if candidate_only or "seam1_meta_callout__w0" not in store or "seam1_mc_vocab_terms" not in store:
+                return
+            mc_roles_eligible = {
+                "body_paragraph",
+                "abstract_body",
+                "backmatter_body",
+                "unknown_structural",
+                "frontmatter_noise",
+                "footnote",
+                "non_body_insert",
+                "structured_insert",
+                "callout_box",
+            }
+            mc_indices = [
+                idx
+                for idx, b in enumerate(structured_blocks)
+                if (int(b.get("page") or 1), str(b.get("block_id") or "")) not in locked_keys
+                and not b.get("_object_owner_id")
+                and str(b.get("text") or "").strip()
+                and (
+                    str(b.get("role") or "") in mc_roles_eligible
+                    or (
+                        str(b.get("role") or "") in {"section_heading", "subsection_heading"}
+                        and bp.is_before_first_body_section(b)
+                        and not RE_H1_NUM.match(str(b.get("text") or ""))
+                        and not RE_H2_NUM.match(str(b.get("text") or ""))
+                        and not RE_TOP_LEVEL_ANCHOR.match(str(b.get("text") or ""))
+                    )
+                )
+            ]
+            if not mc_indices:
+                return
+            mc_vocab = {str(t): idx for idx, t in enumerate(store["seam1_mc_vocab_terms"].tolist())}
+            X_mc_struct, mc_texts, _ = extract_meta_callout_features(structured_blocks, bp, mc_indices)
+            mc_expected = int(store["seam1_meta_callout__mean"].shape[0]) - int(
+                store["seam1_mc_svd_components"].shape[0]
+            )
+            if X_mc_struct.shape[1] > mc_expected:
+                X_mc_struct = X_mc_struct[:, :mc_expected]
+            X_mc_lex = _tfidf_svd_transform(
+                mc_texts, mc_vocab, store["seam1_mc_idf"], store["seam1_mc_svd_components"]
+            )
+            mc_probs = _numpy_mlp_predict_proba(
+                "seam1_meta_callout", store, np.hstack([X_mc_struct, X_mc_lex])
+            )
+
+            # Container-level pooling for shared VectorRect visual boxes
+            vgroups: dict[tuple[int, tuple[float, ...]], list[int]] = defaultdict(list)
+            for row_k, blk_idx in enumerate(mc_indices):
+                b = structured_blocks[blk_idx]
+                cbb = b.get("_container_bbox")
+                if b.get("_in_visual_container") and isinstance(cbb, (list, tuple)) and len(cbb) >= 4:
+                    pg = int(b.get("page") or 1)
+                    vgroups[(pg, tuple(round(float(x), 1) for x in cbb[:4]))].append(row_k)
+            for grp_rows in vgroups.values():
+                if len(grp_rows) >= 2:
+                    mean_p = np.mean(mc_probs[grp_rows], axis=0)
+                    for rk in grp_rows:
+                        mc_probs[rk] = 0.60 * mc_probs[rk] + 0.40 * mean_p
+
+            # 1D same-column contiguous sequence smoothing across adjacent candidate blocks
+            body_cls_idx = META_CALLOUT_CLASSES.index("body_prose")
+            head_cls_idx = META_CALLOUT_CLASSES.index("heading")
+            _mc_pdims: dict[int, tuple[float, float]] = {}
+            runs: list[list[int]] = []
+            cur_run: list[int] = []
+            for row_k, blk_idx in enumerate(mc_indices):
+                b = structured_blocks[blk_idx]
+                pg = int(b.get("page") or 1)
+                if pg not in _mc_pdims:
+                    _mc_pdims[pg] = infer_page_dims([x for x in structured_blocks if int(x.get("page") or 1) == pg])
+                bb = norm_box(b, *_mc_pdims[pg])
+                if not cur_run:
+                    cur_run = [row_k]
+                    continue
+                prev_rk = cur_run[-1]
+                prev_blk_idx = mc_indices[prev_rk]
+                pb = structured_blocks[prev_blk_idx]
+                if int(pb.get("page") or 1) != pg:
+                    runs.append(cur_run)
+                    cur_run = [row_k]
+                    continue
+                pbb = norm_box(pb, *_mc_pdims[pg])
+                vgap = bb[1] - pbb[3]
+                same_col = abs(bb[0] - pbb[0]) <= 0.08 or (
+                    max(0.0, min(bb[2], pbb[2]) - max(bb[0], pbb[0])) / max(1e-6, min(bb[2] - bb[0], pbb[2] - pbb[0])) >= 0.50
+                )
+                crossed_anchor = any(
+                    str(structured_blocks[mid].get("role") or "") == "abstract_heading"
+                    or bool(RE_H1_NUM.match(str(structured_blocks[mid].get("text") or "")))
+                    or bool(RE_H2_NUM.match(str(structured_blocks[mid].get("text") or "")))
+                    or bool(RE_TOP_LEVEL_ANCHOR.match(str(structured_blocks[mid].get("text") or "")))
+                    for mid in range(prev_blk_idx + 1, blk_idx)
+                    if int(structured_blocks[mid].get("page") or 1) == pg
+                )
+                if same_col and (-0.01 <= vgap <= 0.055) and not crossed_anchor:
+                    cur_run.append(row_k)
+                else:
+                    runs.append(cur_run)
+                    cur_run = [row_k]
+            if cur_run:
+                runs.append(cur_run)
+
+            smoothed_rows: dict[int, Any] = {}
+            for run in runs:
+                if len(run) < 2:
+                    continue
+                L = len(run)
+                for pos, rk in enumerate(run):
+                    raw_p = mc_probs[rk]
+                    top_c = int(np.argmax(raw_p))
+                    if top_c in (body_cls_idx, head_cls_idx) and float(raw_p[top_c]) >= 0.85:
+                        continue
+                    prev_p = mc_probs[run[max(0, pos - 1)]]
+                    next_p = mc_probs[run[min(L - 1, pos + 1)]]
+                    mix = 0.72 * raw_p + 0.14 * prev_p + 0.14 * next_p
+                    s_sum = float(np.sum(mix))
+                    if s_sum > 0.0:
+                        smoothed_rows[rk] = mix / s_sum
+            for rk, mix in smoothed_rows.items():
+                mc_probs[rk] = mix
+
+            for row_k, blk_idx in enumerate(mc_indices):
+                b = structured_blocks[blk_idx]
+                old_role = str(b.get("role") or "")
+                txt = mc_texts[row_k]
+                p_vec = mc_probs[row_k]
+                pred_id = int(np.argmax(p_vec))
+                pred_mc = META_CALLOUT_CLASSES[pred_id]
+                conf = float(p_vec[pred_id])
+                if pred_mc not in ("meta_structured", "meta_noise", "callout_box"):
+                    continue
+
+                zone_b = bp.macro_zone_for(b)
+                rl_mc = str(b.get("raw_label") or "").lower()
+                strong_meta_signal = bool(
+                    "@" in txt
+                    or _RE_MC_DOI_URL.search(txt)
+                    or _RE_MC_COPYRIGHT.search(txt)
+                    or _RE_MC_DATES.search(txt)
+                    or _RE_MC_KEYWORDS.match(txt)
+                )
+                # Protect figure/table footnotes & vision_footnotes in BODY/REFERENCES from frontmatter hijack
+                if rl_mc in ("footnote", "vision_footnote") and not bp.is_before_first_body_section(b) and not strong_meta_signal:
+                    continue
+                # Keep tail backmatter prose/headings as normal backmatter (not frontmatter metadata)
+                if zone_b == "BACKMATTER" and pred_mc in ("meta_structured", "meta_noise") and not (
+                    _RE_MC_COPYRIGHT.search(txt) or _RE_MC_DOI_URL.search(txt)
+                ):
+                    continue
+                # Hard bidirectional guard against swallowing true body prose
+                if old_role in ("body_paragraph", "abstract_body", "backmatter_body"):
+                    if (
+                        bp.matches_body_style(b)
+                        and not b.get("_in_visual_container")
+                        and len(txt) >= 130
+                        and txt.endswith((".", "!", "?", "。"))
+                        and not bp.is_before_first_body_section(b)
+                        and not strong_meta_signal
+                    ):
+                        continue
+                    if old_role == "abstract_body" and zone_b == "ABSTRACT" and not strong_meta_signal and pred_mc != "callout_box":
+                        continue
+
+                cjk_chars = sum(1 for ch in txt if "\u4e00" <= ch <= "\u9fff")
+                is_narrative_body_prose = (
+                    old_role in ("body_paragraph", "abstract_body", "backmatter_body")
+                    and zone_b == "BODY"
+                    and (len(txt) >= 100 or cjk_chars >= 35)
+                    and not strong_meta_signal
+                    and not _is_author_list_cue(txt)
+                    and not _RE_MC_AFFIL.search(txt)
+                )
+                has_explicit_callout_cue = bool(_RE_MC_CALLOUT_EXPLICIT_CUE.search(txt))
+
+                key_b = (int(b.get("page") or 1), str(b.get("block_id") or ""))
+                if key_b in bp.split_continuation_prev and not strong_meta_signal:
+                    continue
+
+                target_role: str | None = None
+                reason = ""
+                if (
+                    pred_mc in ("meta_structured", "meta_noise")
+                    and conf >= 0.72
+                    and old_role in ("section_heading", "subsection_heading", "frontmatter_noise")
+                    and rl_mc == "paragraph_title"
+                    and len(txt) <= 32
+                    and not strong_meta_signal
+                    and not _is_author_list_cue(txt)
+                    and not re.search(r"\b(?:19|20)\d{2}\b", txt)
+                ):
+                    target_role = "frontmatter_heading"
+                    reason = "arbiter_seam1_frontmatter_heading"
+                elif pred_mc == "meta_structured" and (
+                    conf >= 0.72 or (bp.is_before_first_body_section(b) and conf >= 0.65)
+                ):
+                    cand_role = _resolve_structured_meta_role(txt)
+                    if cand_role == "frontmatter_support" and (
+                        is_narrative_body_prose or old_role in ("section_heading", "subsection_heading")
+                    ):
+                        continue
+                    target_role = cand_role
+                    reason = f"arbiter_seam1_meta_structured:{target_role}"
+                elif pred_mc == "meta_noise" and conf >= 0.80:
+                    if is_narrative_body_prose:
+                        continue
+                    target_role = "frontmatter_noise"
+                    reason = "arbiter_seam1_meta_noise"
+                elif pred_mc == "callout_box" and (
+                    conf >= 0.72
+                    or (
+                        conf >= 0.60
+                        and (b.get("_in_visual_container") or b.get("_container_of") or has_explicit_callout_cue)
+                    )
+                ):
+                    if (
+                        zone_b == "BODY"
+                        and not bp.is_before_first_body_section(b)
+                        and not b.get("_in_visual_container")
+                        and not b.get("_container_of")
+                        and not has_explicit_callout_cue
+                    ):
+                        continue
+                    if (
+                        old_role == "abstract_body"
+                        and zone_b == "ABSTRACT"
+                        and not (
+                            _RE_BULLET_START.match(txt)
+                            or txt.endswith(("?", "？"))
+                            or b.get("_in_visual_container")
+                            or conf >= 0.88
+                        )
+                    ):
+                        continue
+                    if not (
+                        RE_H1_NUM.match(txt)
+                        or RE_H2_NUM.match(txt)
+                        or RE_TOP_LEVEL_ANCHOR.match(txt)
+                    ):
+                        target_role = "callout_box"
+                        reason = "arbiter_seam1_callout_box"
+
+                if target_role and target_role != old_role:
+                    is_non_render = target_role in ("noise", "page_header", "page_footer", "frontmatter_noise", "frontmatter_heading")
+                    _emit(
+                        b,
+                        old_role,
+                        target_role,
+                        conf,
+                        reason,
+                        render_default=not is_non_render and target_role != "structured_insert",
+                        index_default=target_role not in ("noise", "frontmatter_noise", "frontmatter_heading", "structured_insert"),
+                        lock=False,
+                    )
+
         if not candidate_indices:
+            _run_meta_callout_pass()
             return decisions
 
         X_struct, cand_texts, cand_styles = extract_seam1_block_features(structured_blocks, bp, candidate_indices)
@@ -1731,6 +2637,7 @@ class HybridOCRArbiter:
                     lock=False,
                 )
 
+        _run_meta_callout_pass()
         return decisions
 
     def arbitrate_ambiguous_roles(self, structured_blocks: list[dict[str, Any]]) -> list[dict[str, Any]]:

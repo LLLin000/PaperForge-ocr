@@ -41,6 +41,7 @@ def _sync_render_index_defaults(rows: list[dict[str, Any]]) -> None:
         "page_header",
         "page_footer",
         "frontmatter_noise",
+        "frontmatter_heading",
         "non_body_insert",
         "structured_insert",
         "author_bio_asset",
@@ -52,6 +53,7 @@ def _sync_render_index_defaults(rows: list[dict[str, Any]]) -> None:
     non_index = {
         "noise",
         "frontmatter_noise",
+        "frontmatter_heading",
         "table_html",
         "non_body_insert",
         "structured_insert",

@@ -277,3 +277,61 @@ def test_single_object_renderers_and_indexes() -> None:
     fm = extract_frontmatter_candidates(blocks)
     assert fm["title"] == "Diagnostic Accuracy of AI Triage in Chest Radiography"
     assert fm["authors_text"] == "Alice Smith, Bob Jones"
+
+
+def test_per_page_block_ids_do_not_collide_across_pages_in_consumed_lookup() -> None:
+    """Regression: PaddleOCR per-page block IDs (1, 2, ...) on later figures/tables must not swallow page-1 headings/text."""
+    blocks = [
+        {"page": 1, "block_id": "13", "role": "section_heading", "text": "MATERIALS AND METHODS", "render_default": True},
+        {"page": 1, "block_id": "14", "role": "body_paragraph", "text": "Reagents were obtained from Sigma.", "render_default": True},
+        {"page": 1, "block_id": "15", "role": "subsection_heading", "text": "Cell Culture", "render_default": True},
+        {"page": 1, "block_id": "16", "role": "body_paragraph", "text": "Normal human chondrocytes were plated.", "render_default": True},
+        {"page": 3, "block_id": "13", "role": "figure_asset", "text": "", "_object_consumed": True, "render_default": False},
+        {"page": 3, "block_id": "14", "role": "figure_caption", "text": "Figure 3. cGMP generation.", "render_default": True},
+        {"page": 4, "block_id": "14", "role": "table_html", "text": "<table><tr><th>A</th><th>B</th></tr></table>", "_object_consumed": True, "render_default": False},
+        {"page": 4, "block_id": "15", "role": "table_caption", "text": "Table 1. Summary.", "render_default": True},
+    ]
+    fig_inv = {
+        "matched_figures": [
+            {
+                "figure_id": "figure_003",
+                "figure_number": 3,
+                "page": 3,
+                "legend_block_id": "14",
+                "legend_page": 3,
+                "text": "Figure 3. cGMP generation.",
+                "matched_assets": [{"block_id": "13", "page": 3}],
+                "consumed_block_ids": ["13"],
+            }
+        ]
+    }
+    tbl_inv = {
+        "tables": [
+            {
+                "table_id": "table_001",
+                "table_number": 1,
+                "formal_table_number": 1,
+                "page": 4,
+                "caption_block_id": "15",
+                "asset_block_id": "14",
+                "asset_page": 4,
+                "consumed_block_ids": ["15", "14"],
+                "has_asset": True,
+                "assistive_text": "<table><tr><th>A</th><th>B</th></tr></table>",
+            }
+        ]
+    }
+    out = render_fulltext_markdown(
+        structured_blocks=blocks,
+        resolved_metadata={"title": "Test"},
+        figure_inventory=fig_inv,
+        table_inventory=tbl_inv,
+        page_count=4,
+        return_events=True,
+    )
+    assert isinstance(out, RenderOutput)
+    assert "## MATERIALS AND METHODS" in out.markdown
+    assert "Reagents were obtained from Sigma." in out.markdown
+    tree = build_structure_tree(out.heading_events, out.emitted_block_events, blocks, doc_id="doc_collision")
+    assert [n["title"] for n in tree["nodes"]] == ["MATERIALS AND METHODS"]
+    assert [c["title"] for c in tree["nodes"][0]["children"]] == ["Cell Culture"]

@@ -26,12 +26,16 @@ REPO_ROOT = BENCH_DIR.parent
 if str(BENCH_DIR) not in sys.path:
     sys.path.insert(0, str(BENCH_DIR))
 
+from bench_diff import diff_benchmark_results, render_diff_markdown  # noqa: E402
 from eval_migration_vs_legacy import _env_path, run_track_a  # noqa: E402
 from eval_raw_ocr_lift import run_track_b  # noqa: E402
+from gold.evidence import export_evidence_registry, format_evidence_badge  # noqa: E402
+from gold.manifest import build_run_manifest  # noqa: E402
 
 HYGIENE_PATTERNS = (
     re.compile(r"[A-Za-z]:[/\\]+Users[/\\]+", re.I),
     re.compile(r"[A-Za-z]:[/\\]+(?:L|Zotero|programs)[/\\-]+", re.I),
+    re.compile(r"(?:sk-[A-Za-z0-9]{16,}|AIza[0-9A-Za-z\-_]{20,}|AQ\.[A-Za-z0-9\-_]{20,})"),
 )
 
 
@@ -111,6 +115,9 @@ def render_benchmark_report(results: dict[str, Any]) -> str:
     b3 = tb["b3_som_visual_object_lift"]
     b4 = tb["b4_reading_order_integrity"]
     b5 = tb["b5_olmocr_deterministic_assertions"]
+    b6 = tb.get("b6_anti_swallow_gate")
+    run_manifest = results.get("run_manifest") or {}
+    diff_res = results.get("diff_vs_baseline")
 
     a2_v1 = a2["all_100_pages"]["v1"]
     a2_v2 = a2["all_100_pages"]["v2"]
@@ -135,13 +142,34 @@ def render_benchmark_report(results: dict[str, Any]) -> str:
         "",
         f"> **Generated**: `{env['recorded_at_utc']}` | **Python**: `{env['python_version']}` | **OS**: `{env['os']}` ({env['cpu_count']} CPUs, {env['ram_gb']} GB RAM) | **v2 PDF Backend**: `{env['v2_pdf_backend']}`",
         "",
-        "本报告通过严格无泄漏（Zero Train Leakage）的双轨实证评测，回答两个核心工程问题：",
-        "- **Track A (Migration Integrity / 迁移一致性与稳定性验证)**：独立抽离后的 `PaperForge-ocr (v2)`（Apache-2.0 `PdfiumBackend`）相比原宿主仓库 `Legacy PaperForge (v1)`（`PyMuPDF`），在未见过期刊与盲测语料上是否做到零退化、更高一致性与更高稳定性？",
-        "- **Track B (Academic OCR Lift / 学术版面解析增益)**：相比裸 OCR 原始输出（`Raw OCR Only`，以 PaddleOCR 原始块与版面标签为基线），接入 `PaperForge-ocr (v2)` 后在语义角色分类、页眉页脚与图内标签去噪、跨栏阅读顺序、图表多面板重建及确定性结构断言上带来了多大可量化提升？",
-        "",
-        "---",
-        "",
-        "## 0. Before vs After Hardening Summary (`c18d11f` → Hardened Engine)",
+    ]
+    if run_manifest:
+        eng = run_manifest.get("engine") or {}
+        lines.extend(
+            [
+                f"> **Run Manifest**: `run_id={run_manifest.get('run_id', 'unknown')}` | `git={eng.get('git_short_commit', 'unknown')}` (`dirty={eng.get('git_dirty', False)}`) | `engine={eng.get('package_version', 'unknown')}` | `arbiter_bundle={eng.get('arbiter_bundle_version', 'unknown')}`",
+                "",
+            ]
+        )
+    lines.extend(
+        [
+            "本报告明确区分各指标的**证据等级（Evidence Tier）**，避免将旧版银标、单 VLM 参考或内部一致性误解为独立人工准确率：",
+            "- `H1` / `H2`：独立人工双盲仲裁 / VLM 预标+人工逐项确认金标",
+            "- `V2-Consensus`：异构双 VLM（Gemini + SiliconFlow VL）原始框共识标准值",
+            "- `V1`：单 VLM 参考标注（`som_teacher_labels.jsonl`）",
+            "- `S1`：旧版 PaperForge v1 银标迁移对齐（`E1`）",
+            "- `I1`：确定性 IR 不变式 / 防吞噬断言与一致性审计",
+            "- `P1`：几何启发式或自预测去噪一致性代理指标",
+            "",
+            "---",
+            "",
+        ]
+    )
+    if diff_res:
+        lines.extend([render_diff_markdown(diff_res), "", "---", ""])
+    lines.extend(
+        [
+            "## 0. Historical Hardening Baseline (`c18d11f` → Current Engine)",
         "",
         "> 注：下表对照基准基线提交 `c18d11f` 与本次加固后的引擎实跑结果；加固后基线同时包含 `eval_raw_ocr_lift.py` 跨栏 `S` 状态重置修复及 `eval_migration_vs_legacy.py` 20 篇纯后处理 (`materialize_assets=False`) 对等计时拆分。",
         "",
@@ -186,15 +214,15 @@ def render_benchmark_report(results: dict[str, Any]) -> str:
         "",
         "| 评估语料 | 样本规模 | 期刊 / 数据隔离机制 | 用途 |",
         "|---|---|---|---|",
-        f"| **E1 Eval (`phase_e1_split.json`)** | **{iso['e1_eval_papers']}** 篇论文（**{a1['silver_non_unknown_blocks']:,}** 非未知块 / **{a1['all_matched_blocks']:,}** 总匹配块） | 严格期刊互斥（`journal_overlap={iso['e1_journal_overlap']}`，22 个未见过期刊，覆盖 5 个困难分层） | A1/B1 角色分类与 v1↔v2 一致性审计、B2/B4 去噪与阅读顺序 |",
-        f"| **SoM Eval (`som_teacher_labels.jsonl`)** | **{iso['som_eval_pages']}** 个复杂多图页面（来自 **{iso['som_eval_papers']}** 篇论文） | Gemini-3-Flash Set-of-Mark 独立 VLM 人工级真值，30 个未见过期刊；另附剔除 {iso['som_e1_train_overlap_papers']} 篇 E1-train 交叉论文后的严格子集 | A2/B3 独立真值图多面板聚合、`inner_text` 包含、Caption 配对、完整图精确匹配、表配对、正文误吞率 |",
-        f"| **Blind-100 (Untouched Blind Pool)** | **{iso['blind_sampled_papers']}** 篇盲测论文（{iso['blind_regular_count']} regular + {iso['blind_complex_count']} complex） | 排除全部 **{iso['blind_excluded_keys']}** 篇历史触及论文（E1/SoM/Spotlight/Holdout），全量绑定真实 Zotero PDF | A3 崩溃率、IR 一致性、双跑字节确定性、延迟/RSS、Delta 审计；B2/B4/B5 |",
+        f"| **E1 Eval (`phase_e1_split.json`)** | **{iso['e1_eval_papers']}** 篇论文（**{a1['silver_non_unknown_blocks']:,}** 非未知块 / **{a1['all_matched_blocks']:,}** 总匹配块） | 严格期刊互斥（`journal_overlap={iso['e1_journal_overlap']}`，22 个未见过期刊，覆盖 5 个困难分层） | `[S1]` A1/B1 旧版银标角色对齐、B2/B4 去噪与阅读顺序 |",
+        f"| **SoM Eval (`som_teacher_labels.jsonl`)** | **{iso['som_eval_pages']}** 个复杂多图页面（来自 **{iso['som_eval_papers']}** 篇论文） | 单 VLM（Gemini）Set-of-Mark 参考标注，30 个未见过期刊；另附剔除 {iso['som_e1_train_overlap_papers']} 篇 E1-train 交叉论文后的严格子集 | `[V1]` A2/B3 图表重建参考对比、正文误吞审计 |",
+        f"| **Blind-100 (Frozen Regression & Stress Set)** | **{iso['blind_sampled_papers']}** 篇真实 PDF 回归压测集（{iso['blind_regular_count']} regular + {iso['blind_complex_count']} complex） | 排除全部 **{iso['blind_excluded_keys']}** 篇 E1/SoM/Holdout 论文（已参与多轮加固回归，不再作为未触及终审盲测） | `[I1/P1]` A3 崩溃率、IR 一致性、双跑确定性、防吞噬门禁、延迟/RSS |",
         "",
         "---",
         "",
         "## 2. Track A: Legacy PaperForge (v1) vs Standalone PaperForge-ocr (v2)",
         "",
-        "### 2.1 E1 Unseen-Journal 角色分类与 v1↔v2 迁移差异审计 (`A1`)",
+        f"### 2.1 E1 Unseen-Journal 角色分类与 v1↔v2 迁移差异审计 (`A1` · {format_evidence_badge('S1')})",
         "",
         "> 注：E1 磁盘银标源自 v1 时代管线（`blocks.structured.jsonl`），存在天然的 v1 亲和性；因此下文同时报告「相对 E1 银标 F1」与「v1↔v2 实跑直接对齐与分类翻转审计」。",
         "",
@@ -207,14 +235,15 @@ def render_benchmark_report(results: dict[str, Any]) -> str:
         "",
         f"**E1 实跑 v1↔v2 直接一致性**：跨全部 `{a1['all_matched_blocks']:,}` 个匹配块，6 大类一致率 **`{_pct(a1['v1_v2_agreement']['class_agreement'])}`**，细粒度角色完全一致率 **`{_pct(a1['v1_v2_agreement']['exact_role_agreement'])}`**（共 `{a1['v1_v2_agreement']['total_role_flips']}` 次细粒度角色变化）。主要变更分布如下：",
         "",
-    ]
+        ]
+    )
     for k, v in a1["v1_v2_agreement"]["flip_breakdown"].items():
         lines.append(f"- `{k}`: **{v}**")
 
     lines.extend(
         [
             "",
-            "### 2.2 SoM 100 页独立 VLM 真值视觉对象重建 (`A2`)",
+            f"### 2.2 SoM 100 页单 VLM 参考视觉对象重建 (`A2` · {format_evidence_badge('V1')})",
             "",
             "| 视觉重建指标 (SoM Eval 100 页) | Legacy v1 Precision / Recall / F1 | PaperForge-ocr v2 Precision / Recall / F1 | Δ F1 (v2 - v1) |",
             "|---|---|---|---|",
@@ -263,7 +292,7 @@ def render_benchmark_report(results: dict[str, Any]) -> str:
     lines.extend(
         [
             "",
-            "### 2.3 Blind-100 工程稳定性、一致性与诚实退化/增量审计 (`A3`)",
+            f"### 2.3 Blind-100 Frozen Regression & Stress Set 稳定性审计 (`A3` · {format_evidence_badge('I1')})",
             "",
             "| 稳定性与完整性指标 (`N={}` 篇真实 PDF) | Legacy PaperForge (v1) | PaperForge-ocr (v2, PdfiumBackend) |".format(a3["sampled_papers"]),
             "|---|---:|---:|",
@@ -303,7 +332,7 @@ def render_benchmark_report(results: dict[str, Any]) -> str:
             "",
             "## 3. Track B: Raw OCR Only vs Raw OCR + PaperForge-ocr (v2)",
             "",
-            "### 3.1 语义角色与文档结构分类增益 (`B1` — E1 Eval, 30 未见过期刊论文)",
+            f"### 3.1 语义角色与文档结构分类增益 (`B1` — E1 Eval · {format_evidence_badge('S1')})",
             "",
             "| 分类指标 (`N={:,}` blocks) | Raw OCR Only (PaddleOCR 原始标签) | + PaperForge-ocr (v2) | 绝对提升 (Δ) |".format(b1["blocks_evaluated"]),
             "|---|---:|---:|---:|",
@@ -327,7 +356,9 @@ def render_benchmark_report(results: dict[str, Any]) -> str:
     lines.extend(
         [
             "",
-            "### 3.2 文档页眉页脚与图内碎片噪声抑制 (`B2`)",
+            f"### 3.2 文档页眉页脚与图内碎片噪声抑制 (`B2` · {format_evidence_badge('P1')} / {format_evidence_badge('V1')})",
+            "",
+            "> **指标边界说明**：下表中 E1 与 Blind-100 的去噪率以 v2 自身判定的 `V2_CHROME_DEBRIS_ROLES` 为分母（`P1` 自预测过滤一致性），不能解释为独立人工真值噪声识别率 `100%`；SoM `inner_text` 与正文召回率基于单 VLM 参考真值（`V1`）。",
             "",
             "为避免构建稻草人基线，我们同时对比两个 Raw OCR 基线：**Raw-All**（导出全部非图/表文本块）与 **Raw-Label-Filtered**（已剔除 PaddleOCR 显式标记的 `header/footer/number/aside_text/footnote/vision_footnote`）：",
             "",
@@ -377,6 +408,21 @@ def render_benchmark_report(results: dict[str, Any]) -> str:
     )
     for aname, adata in b5["per_assertion"].items():
         lines.append(f"| `{aname}` | `{adata['passed']}/{adata['total']}` | **`{_pct(adata['pass_rate'])}`** |")
+
+    if b6:
+        lines.extend(
+            [
+                "",
+                f"### 3.6 Zero-API 确定性防吞噬门禁 (`B6` — Anti-Swallow Gate · {format_evidence_badge('I1')})",
+                "",
+                f"- **全部防吞噬断言通过**: **`{b6['all_pass_count']}/{b6['papers_evaluated']}` (`{_pct(b6['all_pass_rate'])}`)**",
+                "",
+                "| 防吞噬断言 | 通过篇数 | 通过率 |",
+                "|---|---:|---:|",
+            ]
+        )
+        for aname, adata in (b6.get("per_assertion") or {}).items():
+            lines.append(f"| `{aname}` | `{adata['passed']}/{adata['total']}` | **`{_pct(adata['pass_rate'])}`** |")
 
     if a3["v2_consistency_pass_count"] < a3["sampled_papers"] or b5["all_8_assertions_pass_count"] < b5["papers_evaluated"]:
         lines.extend(
@@ -452,6 +498,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--determinism-limit", type=int, default=20)
     parser.add_argument("--workers", type=int, default=6)
     parser.add_argument("--seed", type=int, default=20261202)
+    parser.add_argument("--compare-json", type=Path, default=None, help="Optional previous benchmark_results.json for Run-to-Run Diff.")
     parser.add_argument("--render-only-from-json", type=Path, default=None)
     return parser
 
@@ -507,12 +554,38 @@ def main(argv: list[str] | None = None) -> int:
                 seed=args.seed,
             )
 
+        run_manifest = build_run_manifest(
+            run_kind="full_two_track_benchmark",
+            seed=args.seed,
+            options_summary={"arbiter_mode": "hybrid", "pdf_backend": "pdfium", "workers": args.workers},
+            dataset_files={
+                "e1_split_json": args.e1_split_json,
+                "som_labels_jsonl": args.som_labels_jsonl,
+                "holdout_audit_json": args.holdout_audit_json,
+            },
+            dataset_meta={
+                "blind_limit": args.blind_limit,
+                "timing_limit": args.timing_limit,
+                "determinism_limit": args.determinism_limit,
+            },
+            execution_counts={
+                "blind_evaluated": track_a["a3_blind_100_stability"]["sampled_papers"],
+                "v2_crash_free": track_a["a3_blind_100_stability"]["v2_crash_free_count"],
+                "v2_consistency_pass": track_a["a3_blind_100_stability"]["v2_consistency_pass_count"],
+            },
+        )
         results = {
-            "schema_version": "1.0",
+            "schema_version": "1.1",
             "environment": _collect_env_metadata(),
+            "run_manifest": run_manifest,
+            "evidence_registry": export_evidence_registry(),
             "track_a": track_a,
             "track_b": track_b,
         }
+
+    if args.compare_json is not None and args.compare_json.is_file():
+        prev_results = json.loads(args.compare_json.read_text(encoding="utf-8"))
+        results["diff_vs_baseline"] = diff_benchmark_results(prev_results, results)
 
     json_text = json.dumps(results, indent=2, ensure_ascii=False) + "\n"
     md_text = render_benchmark_report(results)

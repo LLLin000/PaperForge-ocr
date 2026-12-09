@@ -69,23 +69,30 @@ def make_unbiased_som_jpeg(
     paper_key: str,
     page_num: int,
     pdf_path: Path,
+    *,
+    source: str = "raw",
 ) -> tuple[str, list[dict[str, Any]]]:
     """Render a 125 DPI Set-of-Mark JPEG with unbiased raw block IDs."""
     from PIL import Image, ImageDraw, ImageFont
 
+    if source == "structured":
+        src_path = ocr_root / paper_key / "structure" / "blocks.structured.jsonl"
+    else:
+        src_path = ocr_root / paper_key / "canonical" / "blocks.raw.jsonl"
     blocks = [
         json.loads(line)
-        for line in (ocr_root / paper_key / "structure" / "blocks.structured.jsonl")
-        .read_text(encoding="utf-8")
-        .splitlines()
+        for line in src_path.read_text(encoding="utf-8").splitlines()
         if line.strip()
     ]
-    pblocks = [
-        b
-        for b in blocks
-        if int(b.get("page") or 0) == page_num
-        and b.get("role") not in ("noise", "frontmatter_noise", "reference_item")
-    ]
+    if source == "structured":
+        pblocks = [
+            b
+            for b in blocks
+            if int(b.get("page") or 0) == page_num
+            and b.get("role") not in ("noise", "frontmatter_noise", "reference_item")
+        ]
+    else:
+        pblocks = [b for b in blocks if int(b.get("page") or 0) == page_num]
 
     try:
         arr = render_page_rgb(pdf_path, page_num, dpi=125.0)
@@ -235,6 +242,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=float(os.environ.get("SOM_PACE_SEC", "2.0")),
         help="Delay in seconds between API calls (env: SOM_PACE_SEC).",
     )
+    parser.add_argument(
+        "--source",
+        choices=("raw", "structured"),
+        default="raw",
+        help="Block source for SoM overlay: 'raw' (canonical/blocks.raw.jsonl, unbiased) or 'structured'.",
+    )
     return parser
 
 
@@ -302,7 +315,7 @@ def main(argv: list[str] | None = None) -> None:
             if not pdf_p:
                 print(f"  [{idx}/{len(queue)}] SKIP {k} p{pg}: pdf not found", flush=True)
                 continue
-            b64, manifest = make_unbiased_som_jpeg(ocr_root, k, pg, pdf_p)
+            b64, manifest = make_unbiased_som_jpeg(ocr_root, k, pg, pdf_p, source=args.source)
             if not b64 or len(manifest) < 2:
                 continue
             t0 = time.perf_counter()

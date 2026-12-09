@@ -126,13 +126,18 @@ class FigureCandidateIndex:
                 continue
             filtered_formal.append(leg)
 
-        # Split caption continuation merge (e.g. "Fig. 3 ..." immediately followed by "A and B, ...")
+        # Split caption continuation merge (e.g. "Fig. 3 ..." followed by "A and B, ..." or lowercase wrap)
         merged_continuations: set[int] = set()
         for idx, leg in enumerate(filtered_formal):
             txt = str(leg.get("text", "")).strip()
-            if extract_figure_number(txt) is not None:
+            if not txt or extract_figure_number(txt) is not None:
                 continue
-            if not _SPLIT_CAPTION_PANEL_CONTINUATION_PATTERN.match(txt):
+            is_panel_cont = bool(_SPLIT_CAPTION_PANEL_CONTINUATION_PATTERN.match(txt))
+            is_cap_role = (
+                str(leg.get("raw_label") or "").lower() == "figure_title"
+                or match_role(leg) == "figure_caption"
+            )
+            if not is_panel_cont and not is_cap_role:
                 continue
             pg = resource_page(leg) or 0
             bb = leg.get("bbox") or leg.get("block_bbox") or []
@@ -147,6 +152,10 @@ class FigureCandidateIndex:
                     continue
                 if extract_figure_number(str(cand.get("text", ""))) is None:
                     continue
+                if not is_panel_cont:
+                    cand_txt = str(cand.get("text") or "").rstrip()
+                    if not (txt[0].islower() or not cand_txt.endswith((".", "!", "?", "。", ")", "]"))):
+                        continue
                 cbb = cand.get("bbox") or cand.get("block_bbox") or []
                 if len(cbb) < 4:
                     continue

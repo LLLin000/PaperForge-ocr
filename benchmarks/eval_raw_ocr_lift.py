@@ -45,6 +45,10 @@ from eval_migration_vs_legacy import (  # noqa: E402
     score_som_eval,
     select_blind_papers,
 )
+from gold.anti_swallow import (  # noqa: E402
+    aggregate_anti_swallow_reports,
+    audit_structured_payload_anti_swallow,
+)
 
 RAW_ASSET_LABELS = frozenset({"image", "figure", "chart", "table"})
 RAW_EXPLICIT_CHROME_LABELS = frozenset(
@@ -207,6 +211,9 @@ def _compute_corpus_noise_suppression(
                 v2_leaked_chars += tlen
 
     return {
+        "evidence_tier": "P1",
+        "metric_scope": "self_predicted_chrome_consistency",
+        "caveat": "Denominator uses v2-predicted V2_CHROME_DEBRIS_ROLES, not independent ground truth.",
         "total_noise_blocks": total_noise_blocks,
         "total_noise_chars": total_noise_chars,
         "raw_all_leaked_blocks": raw_all_leaked_blocks,
@@ -858,6 +865,29 @@ def evaluate_b5_olmocr_assertions(
     }
 
 
+def evaluate_b6_anti_swallow(
+    *,
+    items: list[dict[str, Any]],
+    v2_results: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
+    """B6: Zero-API deterministic anti-swallow assertions (headings, cross-page IDs, cardinality)."""
+    reports: list[dict[str, Any]] = []
+    for it in items:
+        r2 = v2_results.get(it["key"], {})
+        if r2.get("status") != "ok":
+            continue
+        emitted = {(int(pg), str(bid)) for pg, bid in (r2.get("emitted_block_keys") or [])}
+        rep = audit_structured_payload_anti_swallow(
+            blocks=r2.get("blocks") or [],
+            fig_inv=r2.get("figures") or {},
+            tbl_inv=r2.get("tables") or {},
+            emitted_keys=emitted,
+            paper_id=str(it.get("paper_id") or it["key"]),
+        )
+        reports.append(rep)
+    return aggregate_anti_swallow_reports(reports)
+
+
 def run_track_b(
     *,
     vault_ocr_dir: Path,
@@ -962,6 +992,7 @@ def run_track_b(
     b4_e1 = evaluate_b4_reading_order(keys=e1_keys, v2_results=v2_res)
     b4_blind = evaluate_b4_reading_order(keys=blind_keys, v2_results=v2_res)
     b5 = evaluate_b5_olmocr_assertions(blind_items=blind_items, v2_results=v2_res)
+    b6 = evaluate_b6_anti_swallow(items=blind_items, v2_results=v2_res)
 
     return {
         "schema_version": "1.0",
@@ -983,6 +1014,7 @@ def run_track_b(
             "blind_100": b4_blind,
         },
         "b5_olmocr_deterministic_assertions": b5,
+        "b6_anti_swallow_gate": b6,
     }
 
 

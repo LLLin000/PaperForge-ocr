@@ -13,6 +13,7 @@ _HEADING_ROLES = frozenset({"section_heading", "subsection_heading", "sub_subsec
 _NON_ABSTRACT_ROLES = frozenset(
     {
         "frontmatter_noise",
+        "frontmatter_heading",
         "noise",
         "page_header",
         "page_footer",
@@ -28,6 +29,7 @@ _EXCLUDED_FRONTMATTER_SEED_ROLES = frozenset(
         "affiliation",
         "doi",
         "correspondence",
+        "keywords",
         "highlights",
         "author_contribution",
         "data_availability",
@@ -37,6 +39,7 @@ _EXCLUDED_FRONTMATTER_SEED_ROLES = frozenset(
 _EXCLUDED_FRONTMATTER_PREFIXES = (
     "doi", "submitted", "accepted", "published", "open access",
     "distributed under", "corresponding author", "academic editor", "subjects",
+    "article history", "received ", "available online", "contents lists available",
 )
 _STRUCTURED_ABSTRACT_HEADS = frozenset(
     {
@@ -138,15 +141,22 @@ def build_document_abstract_span(
     body_start_id = ctx.get("body_start_block_id")
 
     heading_index = next(
-        (
-            idx
-            for idx, block in enumerate(blocks)
-            if block.get("seed_role") == "abstract_heading"
-            or block.get("role") == "abstract_heading"
-            or re.sub(r"\s+", "", str(block.get("text", "")).strip().lower()) == "abstract"
-        ),
+        (idx for idx, block in enumerate(blocks) if block.get("role") == "abstract_heading"),
         None,
     )
+    if heading_index is None:
+        heading_index = next(
+            (
+                idx
+                for idx, block in enumerate(blocks)
+                if str(block.get("role") or "") not in _HEADING_ROLES
+                and (
+                    block.get("seed_role") == "abstract_heading"
+                    or re.sub(r"\s+", "", str(block.get("text", "")).strip().lower()) == "abstract"
+                )
+            ),
+            None,
+        )
     if heading_index is None:
         islands = _group_abstract_islands(blocks, duplicate_ids)
         if len(islands) <= 1:
@@ -203,6 +213,17 @@ def build_document_abstract_span(
     excluded: list[Any] = []
     stop_reason = "document_end"
     heading_page = int(blocks[heading_index].get("page", 0) or 0)
+    heading_bbox = blocks[heading_index].get("bbox")
+    heading_pw = float(blocks[heading_index].get("page_width") or 0.0)
+    if not heading_pw:
+        heading_pw = max(
+            (
+                float((b.get("bbox") or [0, 0, 0, 0])[2])
+                for b in blocks
+                if int(b.get("page", 0) or 0) == heading_page and len(b.get("bbox") or []) >= 4
+            ),
+            default=0.0,
+        )
 
     leading_body_ids: list[Any] = []
     for block in reversed(blocks[:heading_index]):
@@ -282,6 +303,20 @@ def build_document_abstract_span(
                 stop_reason = "section_heading"
                 break
         if text.startswith(("keywords", "key words", "关键词", "关键字")):
+            blk_bbox = block.get("bbox")
+            is_left_sidebar = bool(
+                heading_page == 1
+                and block_page == 1
+                and isinstance(heading_bbox, (list, tuple))
+                and len(heading_bbox) >= 4
+                and isinstance(blk_bbox, (list, tuple))
+                and len(blk_bbox) >= 4
+                and heading_pw > 0
+                and float(blk_bbox[2]) <= float(heading_bbox[0]) - 0.02 * heading_pw
+            )
+            if not body_ids or is_left_sidebar:
+                excluded.append(block_id)
+                continue
             stop_reason = "keywords"
             break
         if text.startswith("highlights"):
@@ -304,7 +339,7 @@ def build_document_abstract_span(
                 continue
             stop_reason = "structured_abstract_head"
             break
-        if main_ids and heading_page == 1 and block_page == heading_page and block_id not in main_ids:
+        if main_ids and block_page == heading_page and block_id not in main_ids:
             continue
         if eff_role in accepted_inside:
             if body_ids and (

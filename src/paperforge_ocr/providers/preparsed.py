@@ -84,7 +84,8 @@ def _normalize_raw_jsonl_rows(
 
         ir_blocks: list[RawBlock] = []
         for idx, r in enumerate(prows):
-            bid = str(r.get("block_id") or f"p{pg}_b{idx}")
+            raw_bid = r.get("block_id")
+            bid = str(raw_bid) if (raw_bid is not None and str(raw_bid) != "") else f"p{pg}_b{idx}"
             bb = r.get("bbox") or r.get("block_bbox") or [0.0, 0.0, 0.0, 0.0]
             if len(bb) < 4:
                 bb = [0.0, 0.0, 0.0, 0.0]

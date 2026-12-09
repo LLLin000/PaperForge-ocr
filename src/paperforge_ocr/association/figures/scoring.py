@@ -38,7 +38,7 @@ _FIGURE_NUMBER_PATTERN = re.compile(
     r"(?>(?P<number>\d+(?:\.\d+)?(?:[-–—]\d+(?:\.\d+)?)?)"
     r"(?P<alpha_suffix>[A-Za-z](?![A-Za-z]))?)"
     r"(?!(?:\s*[,–—-]\s*[A-Za-z])*\s+"
-    r"(?:shows?|illustrates?|demonstrates?|depicts?|presents?|compares?|summarizes?|indicates?|reveals?|are|is|was|were|in|and)\b)",
+    r"(?:shows?|illustrates?|demonstrates?|depicts?|presents?|compares?|summarizes?|indicates?|reveals?|are|is|was|were|(?-i:in|and))\b)",
     flags=re.IGNORECASE,
 )
 
@@ -58,7 +58,7 @@ _FIGURE_INLINE_PROSE_PATTERN = re.compile(
     rf"Extended\s+Data\s+Figure|Extended\s+Data\s+Fig\.?)\s*"
     rf"(?:[A-Z]\.?\s*)?(?:\d+(?:\.\d+)?(?:[-–—]\d+(?:\.\d+)?)?|{ROMAN_NUMERAL_TOKEN})"
     rf"(?:[A-Za-z](?:\s*[,–—-]\s*[A-Za-z])*)?\s+"
-    r"(?:shows?|illustrates?|demonstrates?|depicts?|presents?|compares?|summarizes?|indicates?|reveals?|are|is|was|were|in|and)\b",
+    r"(?:shows?|illustrates?|demonstrates?|depicts?|presents?|compares?|summarizes?|indicates?|reveals?|are|is|was|were|(?-i:in|and))\b",
     flags=re.IGNORECASE,
 )
 
@@ -377,16 +377,195 @@ def has_text_separator(a: dict[str, Any], b: dict[str, Any], page_blocks: list[d
     for block in page_blocks:
         if resource_page(block) != a_page:
             continue
-        if block.get("role", "") not in _SEPARATOR_ROLES:
-            continue
+        role = str(block.get("role", "") or "")
         txt = str(block.get("text", "") or "").strip()
-        if len(txt) < 10:
+        is_sep_role = role in _SEPARATOR_ROLES
+        is_table_sep = role in {"table_caption", "table_html", "table_asset"}
+        is_full_fig_cap_sep = (
+            role == "figure_caption"
+            and not _PANEL_SUBCAPTION_PATTERN.match(txt)
+            and extract_figure_number(txt) is not None
+            and len(txt) >= 20
+        )
+        if not (is_sep_role or is_table_sep or is_full_fig_cap_sep):
+            continue
+        if is_sep_role and len(txt) < 10:
             continue
         cb = block.get("bbox", [0, 0, 0, 0])
         block_area = max(1e-6, (cb[2] - cb[0]) * (cb[3] - cb[1]))
         if _rect_intersection_area(gap_rect, cb) / block_area >= 0.3:
             return True
     return False
+
+
+_PANEL_MARKER_SINGLE_RE = re.compile(r"^\s*[\(\[]?([A-Fa-f])[\)\]\.:]?\s*$")
+_CAPTION_PANEL_MENTION_RE = re.compile(
+    r"(?:^|[\s(,;])[\(\[]?([A-Fa-f])[\)\]]?(?=\s*[:.\),;—–-]|\s+(?:and|&)\b)",
+)
+
+
+def _compute_caption_attachment_hard_cuts(
+    page_assets: list[dict[str, Any]],
+    page_blocks: list[dict[str, Any]],
+    page_no: int,
+    page_width: float,
+    page_height: float,
+) -> tuple[set[tuple[int, int]], list[tuple[list[float], int, str]]]:
+    """Compute hard non-merge cuts from distinct numbered captions & L-shape non-intrusion."""
+    formal_numbered_caps: list[tuple[list[float], int, str]] = []
+    for blk in page_blocks:
+        if resource_page(blk) != page_no:
+            continue
+        if match_role(blk) not in {"figure_caption", "figure_caption_candidate"}:
+            continue
+        cap_txt = str(blk.get("text") or "").strip()
+        if len(cap_txt) < 20:
+            continue
+        cap_bb = blk.get("bbox") or []
+        if len(cap_bb) < 4:
+            continue
+        fnum = extract_figure_number(cap_txt)
+        if fnum is not None:
+            formal_numbered_caps.append((cap_bb, int(fnum), cap_txt))
+
+    distinct_nums = {fn for _, fn, _ in formal_numbered_caps}
+    if len(distinct_nums) < 2:
+        return set(), formal_numbered_caps
+
+    max_vgap = max(page_height * 0.08, 90.0 if page_height > 10.0 else 0.08)
+    y_tol = max(page_height * 0.01, 10.0 if page_height > 10.0 else 0.01)
+    asset_bboxes = [(a.get("bbox") or [0.0, 0.0, 0.0, 0.0]) for a in page_assets]
+    min_cap_top = min(cb[1] for cb, _, _ in formal_numbered_caps)
+    assets_precede_caps = any(len(ab) >= 4 and ab[3] <= min_cap_top + y_tol for ab in asset_bboxes)
+
+    attached_fig: dict[int, int] = {}
+    for idx, ab in enumerate(asset_bboxes):
+        if len(ab) < 4:
+            continue
+        best_score: tuple[int, float] | None = None
+        best_fn: int | None = None
+        for cbb, fnum, _ in formal_numbered_caps:
+            if _bbox_x_overlap_ratio(ab, cbb) < 0.35:
+                continue
+            vgap = max(0.0, cbb[1] - ab[3], ab[1] - cbb[3])
+            if vgap > max_vgap:
+                continue
+            is_below = cbb[1] >= ab[3] - y_tol
+            is_above = cbb[3] <= ab[1] + y_tol
+            if not (is_below or is_above):
+                continue
+            # Check for any intervening asset vertically between ab and cbb in shared x-span
+            band_top = min(ab[3], cbb[3])
+            band_bot = max(ab[1], cbb[1])
+            band_x0 = min(ab[0], cbb[0])
+            band_x1 = max(ab[2], cbb[2])
+            intervening = False
+            for k, ob in enumerate(asset_bboxes):
+                if k == idx or len(ob) < 4:
+                    continue
+                cy = (ob[1] + ob[3]) / 2.0
+                if not (band_top < cy < band_bot):
+                    continue
+                ov_x = max(0.0, min(band_x1, ob[2]) - max(band_x0, ob[0]))
+                if ov_x / max(1e-6, min(band_x1 - band_x0, ob[2] - ob[0])) >= 0.35:
+                    intervening = True
+                    break
+            if intervening:
+                continue
+            pref_rank = 0 if (assets_precede_caps and is_below) or (not assets_precede_caps and is_above) else 1
+            cand_key = (pref_rank, vgap)
+            if best_score is None or cand_key < best_score:
+                best_score = cand_key
+                best_fn = fnum
+        if best_fn is not None:
+            attached_fig[idx] = best_fn
+
+    hard_cuts: set[tuple[int, int]] = set()
+    n_assets = len(page_assets)
+    for i in range(n_assets):
+        for j in range(i + 1, n_assets):
+            fn_i = attached_fig.get(i)
+            fn_j = attached_fig.get(j)
+            if fn_i is not None and fn_j is not None and fn_i != fn_j:
+                hard_cuts.add((i, j))
+                continue
+            bi = asset_bboxes[i]
+            bj = asset_bboxes[j]
+            if len(bi) < 4 or len(bj) < 4:
+                continue
+            union_bb = [min(bi[0], bj[0]), min(bi[1], bj[1]), max(bi[2], bj[2]), max(bi[3], bj[3])]
+            intruded = False
+            for k, fn_k in attached_fig.items():
+                if k in (i, j):
+                    continue
+                if fn_k != fn_i and fn_k != fn_j:
+                    bk = asset_bboxes[k]
+                    area_k = max(1e-6, (bk[2] - bk[0]) * (bk[3] - bk[1]))
+                    if _rect_intersection_area(union_bb, bk) / area_k >= 0.40:
+                        intruded = True
+                        break
+            if not intruded:
+                for cbb, fnum, _ in formal_numbered_caps:
+                    if fnum != fn_i and fnum != fn_j:
+                        area_c = max(1e-6, (cbb[2] - cbb[0]) * (cbb[3] - cbb[1]))
+                        if _rect_intersection_area(union_bb, cbb) / area_c >= 0.40:
+                            intruded = True
+                            break
+            if intruded:
+                hard_cuts.add((i, j))
+    return hard_cuts, formal_numbered_caps
+
+
+def _detect_shared_caption_panel_letters(
+    page_assets: list[dict[str, Any]],
+    page_blocks: list[dict[str, Any]],
+    page_no: int,
+    shared_cap_txt: str,
+    page_width: float,
+    page_height: float,
+) -> dict[int, str]:
+    """Map assets to single-letter A..F panel labels when the page has one shared figure caption."""
+    mentioned = {m.upper() for m in _CAPTION_PANEL_MENTION_RE.findall(shared_cap_txt or "")}
+    if len(mentioned) < 2:
+        return {}
+    max_w = page_width * 0.08
+    max_h = page_height * 0.06
+    pad_x = max(page_width * 0.04, 40.0 if page_width > 10.0 else 0.04)
+    pad_y = max(page_height * 0.04, 40.0 if page_height > 10.0 else 0.04)
+    asset_letters: dict[int, str] = {}
+    asset_dists: dict[int, float] = {}
+    for blk in page_blocks:
+        if resource_page(blk) != page_no:
+            continue
+        if match_role(blk) in {"figure_asset", "media_asset", "table_asset", "table_html", "figure_caption"}:
+            continue
+        t = str(blk.get("text") or "").strip()
+        m = _PANEL_MARKER_SINGLE_RE.match(t)
+        if not m:
+            continue
+        letter = m.group(1).upper()
+        if letter not in mentioned:
+            continue
+        bb = blk.get("bbox") or []
+        if len(bb) < 4 or (bb[2] - bb[0]) > max_w or (bb[3] - bb[1]) > max_h:
+            continue
+        best_idx: int | None = None
+        best_dist = float("inf")
+        for i, a in enumerate(page_assets):
+            ab = a.get("bbox") or []
+            if len(ab) < 4:
+                continue
+            dx = max(0.0, bb[0] - ab[2], ab[0] - bb[2])
+            dy = max(0.0, bb[1] - ab[3], ab[1] - bb[3])
+            if dx <= pad_x and dy <= pad_y:
+                dist = dx / max(1e-6, page_width) + dy / max(1e-6, page_height)
+                if dist < best_dist:
+                    best_dist = dist
+                    best_idx = i
+        if best_idx is not None and best_dist < asset_dists.get(best_idx, float("inf")):
+            asset_dists[best_idx] = best_dist
+            asset_letters[best_idx] = letter
+    return asset_letters
 
 
 def filter_figure_assets(assets: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -522,6 +701,17 @@ def _cluster_semantic_page_assets(
     batch_indices: list[int] = []
     batch_pairs: list[tuple[dict[str, Any], dict[str, Any]]] = []
     page_no = resource_page(page_assets[0]) or 0
+    caption_hard_cuts, formal_numbered_caps = _compute_caption_attachment_hard_cuts(
+        page_assets, page_blocks, page_no, page_width, page_height
+    )
+    single_shared_cap_txt = (
+        formal_numbered_caps[0][2]
+        if len({fn for _, fn, _ in formal_numbered_caps}) == 1
+        else ""
+    )
+    eff_rescue_h = rescue_h_cap * (1.5 if single_shared_cap_txt else 1.0)
+    eff_rescue_v = rescue_v_cap * (1.5 if single_shared_cap_txt else 1.0)
+
     for i in range(len(page_assets)):
         for j in range(i + 1, len(page_assets)):
             a, b = page_assets[i], page_assets[j]
@@ -529,7 +719,7 @@ def _cluster_semantic_page_assets(
             bb = b.get("bbox", [0, 0, 0, 0])
             h_gap = max(0.0, bb[0] - ab[2], ab[0] - bb[2])
             v_gap = max(0.0, bb[1] - ab[3], ab[1] - bb[3])
-            has_sep = has_text_separator(a, b, page_blocks)
+            has_sep = has_text_separator(a, b, page_blocks) or (i, j) in caption_hard_cuts
             a_band = column_band_id(ab, page_width)
             b_band = column_band_id(bb, page_width)
             cross_col_stack_veto = (
@@ -547,7 +737,7 @@ def _cluster_semantic_page_assets(
             )
             idx_in_list = len(pair_decisions)
             pair_decisions.append((i, j, rule_merge, has_sep))
-            if arb_active and not has_sep and (rule_merge or (h_gap <= rescue_h_cap and v_gap <= rescue_v_cap)):
+            if arb_active and not has_sep and (rule_merge or (h_gap <= eff_rescue_h and v_gap <= eff_rescue_v)):
                 batch_indices.append(idx_in_list)
                 batch_pairs.append((a, b))
 
@@ -574,13 +764,46 @@ def _cluster_semantic_page_assets(
         vlayout = get_vl(page_no) if get_vl is not None else None
         fpw, fph = infer_page_dims(page_blocks or page_assets) if vlayout is not None else (1200.0, 1600.0)
 
+        col_distinct_caps: dict[int, set[str]] = {}
+        for blk in page_blocks:
+            cap_txt = str(blk.get("text") or "").strip()
+            cap_bb = blk.get("bbox")
+            if not cap_txt or not cap_bb or is_full_width_bbox(cap_bb, page_width):
+                continue
+            cap_band = column_band_id(cap_bb, page_width)
+            if cap_band is None or not is_formal_legend(cap_txt, blk, page_width=page_width):
+                continue
+            fnum = extract_figure_number(cap_txt)
+            if fnum is not None:
+                col_distinct_caps.setdefault(cap_band, set()).add(str(fnum))
+
         corr_scores: dict[tuple[int, int], float] = {}
-        hard_cuts: set[tuple[int, int]] = set()
+        hard_cuts: set[tuple[int, int]] = set(caption_hard_cuts)
+        shared_panel_letters = (
+            _detect_shared_caption_panel_letters(
+                page_assets, page_blocks, page_no, single_shared_cap_txt, page_width, page_height
+            )
+            if single_shared_cap_txt
+            else {}
+        )
         for dec_idx, (i, j, rule_merge, has_sep) in enumerate(pair_decisions):
-            if has_sep:
+            if has_sep or (i, j) in caption_hard_cuts:
                 hard_cuts.add((i, j))
                 continue
             a, b = page_assets[i], page_assets[j]
+            a_band = column_band_id(a.get("bbox", [0, 0, 0, 0]), page_width)
+            b_band = column_band_id(b.get("bbox", [0, 0, 0, 0]), page_width)
+            if (
+                not rule_merge
+                and a_band is not None
+                and b_band is not None
+                and a_band != b_band
+                and col_distinct_caps.get(a_band)
+                and col_distinct_caps.get(b_band)
+                and col_distinct_caps[a_band].isdisjoint(col_distinct_caps[b_band])
+            ):
+                hard_cuts.add((i, j))
+                continue
             if vlayout is not None and vec_has_separator_between(
                 vlayout, norm_box(a, fpw, fph), norm_box(b, fpw, fph)
             ):
@@ -622,6 +845,19 @@ def _cluster_semantic_page_assets(
                     corr_scores[(i, j)] = float(p_same)
             elif rule_merge:
                 corr_scores[(i, j)] = 0.75
+
+            if (
+                (i, j) not in hard_cuts
+                and shared_panel_letters
+                and p_same is not None
+                and p_same >= 0.35
+            ):
+                li = shared_panel_letters.get(i)
+                lj = shared_panel_letters.get(j)
+                if li and lj and li != lj:
+                    corr_scores[(i, j)] = max(
+                        corr_scores.get((i, j), 0.0), min(0.85, float(p_same) + 0.15)
+                    )
 
         idx_clusters = solve_correlation_clustering(
             len(page_assets), corr_scores, hard_cuts, merge_min_mean=0.58, merge_min_edge=0.25

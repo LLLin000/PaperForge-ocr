@@ -109,6 +109,7 @@ def extract_frontmatter_candidates(
         "authors": [],
         "doi_candidates": [],
         "affiliation_blocks": [],
+        "keywords": [],
         "frontmatter_headings": [],
     }
 
@@ -130,6 +131,8 @@ def extract_frontmatter_candidates(
             candidates["affiliation_blocks"].append(text)
         elif role == "doi":
             candidates["doi_candidates"].append(text)
+        elif role == "keywords":
+            candidates["keywords"].append(text)
         elif role == "frontmatter_heading":
             candidates["frontmatter_headings"].append(text)
 

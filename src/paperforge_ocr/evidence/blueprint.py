@@ -471,6 +471,7 @@ class BlueprintAnalysis:
     """Layer-0 blueprint runtime wrapper with query methods and IR conversion."""
 
     repeating_chrome_keys: frozenset[tuple[int, str]] = frozenset()
+    watermark_keys: frozenset[tuple[int, str]] = frozenset()
     non_figure_icon_keys: frozenset[tuple[int, str]] = frozenset()
     formula_connector_keys: frozenset[tuple[int, str]] = frozenset()
     has_body_style: bool = False
@@ -501,6 +502,9 @@ class BlueprintAnalysis:
     total_pages: int = 1
     ref_start_page: int | None = None
     has_cover_p1: bool = False
+    block_order_index_by_key: dict[tuple[int, str], int] = field(default_factory=dict)
+    title_index: int | None = None
+    first_body_anchor_index: int | None = None
     native_hints: PdfNativeHints = field(default_factory=PdfNativeHints)
 
     def first_fig_mention_page(self, fig_num: int) -> int | None:
@@ -513,6 +517,20 @@ class BlueprintAnalysis:
 
     def macro_zone_for(self, block: Any) -> str:
         return self.macro_zone_by_key.get((_b_page(block), _b_id(block)), "BODY")
+
+    def is_before_first_body_section(self, block: Any) -> bool:
+        """True when block appears strictly before the first BODY section anchor, regardless of page number."""
+        idx = self.block_order_index_by_key.get((_b_page(block), _b_id(block)))
+        if idx is None or self.first_body_anchor_index is None:
+            return self.macro_zone_for(block) in ("FRONTMATTER", "ABSTRACT")
+        return idx < self.first_body_anchor_index
+
+    def is_backmatter_meta_region(self, block: Any) -> bool:
+        """True for tail/declaration blocks on or after the references start or on the final document page."""
+        pg = _b_page(block)
+        if self.ref_start_page is not None and pg >= self.ref_start_page:
+            return True
+        return self.total_pages >= 2 and pg == self.total_pages
 
     def matches_body_style(self, block: Any) -> bool:
         if not self.has_body_style or self.body_font_size is None:
@@ -578,7 +596,7 @@ class BlueprintAnalysis:
             ref_start_page=self.ref_start_page,
             running_header_keys=self.repeating_chrome_keys,
             running_footer_keys=frozenset(),
-            watermark_keys=frozenset(),
+            watermark_keys=self.watermark_keys,
             formula_connector_keys=self.formula_connector_keys,
             non_figure_icon_keys=self.non_figure_icon_keys,
             cluster_role_priors=priors_ir,
@@ -896,6 +914,69 @@ def build_document_blueprint(
         if len(pgs) >= 2:
             icon_keys.update(img_badge_keys[bslot])
 
+    # 1c. L2 Physical vertical/rotated side-margin watermarks (language-agnostic)
+    media_boxes_by_pg: dict[int, list[tuple[float, float, float, float]]] = defaultdict(list)
+    for b in blocks:
+        if _b_raw_label(b).lower() in ("table", "image", "chart", "figure"):
+            pg = _b_page(b)
+            fpw, fph = page_dims[pg]
+            media_boxes_by_pg[pg].append(norm_box(b, fpw, fph))
+
+    watermark_keys: set[tuple[int, str]] = set()
+    for b in blocks:
+        rl = _b_raw_label(b).lower()
+        if rl in ("table", "image", "chart", "figure", "header_image", "footer_image"):
+            continue
+        pg = _b_page(b)
+        bid = _b_id(b)
+        fpw, fph = page_dims[pg]
+        x0, y0, x1, y1 = norm_box(b, fpw, fph)
+        in_outer_margin = (x1 <= 0.14 or x0 >= 0.86) or (
+            rl == "aside_text" and (x1 <= 0.16 or x0 >= 0.84)
+        )
+        if not in_outer_margin:
+            continue
+        b_area = max(1e-6, (x1 - x0) * (y1 - y0))
+        overlaps_media = any(
+            (max(0.0, min(x1, mx1) - max(x0, mx0)) * max(0.0, min(y1, my1) - max(y0, my0))) / b_area > 0.25
+            for mx0, my0, mx1, my1 in media_boxes_by_pg.get(pg, ())
+        )
+        if overlaps_media:
+            continue
+
+        raw_spans = (
+            spans_by_page_block.get((pg, bid))
+            if spans_by_page_block is not None
+            else None
+        ) or b.get("span_metadata")
+        oriented_cnt = 0
+        vert_cnt = 0
+        if isinstance(raw_spans, (list, tuple)):
+            for sp in raw_spans:
+                if isinstance(sp, PdfCharSpan):
+                    d_val = sp.direction
+                    wmode = int(sp.wmode or 0)
+                elif isinstance(sp, Mapping):
+                    d_val = sp.get("dir") if sp.get("dir") is not None else sp.get("direction")
+                    wmode = int(sp.get("wmode") or 0)
+                else:
+                    continue
+                if wmode == 1:
+                    oriented_cnt += 1
+                    vert_cnt += 1
+                    continue
+                if isinstance(d_val, (list, tuple)) and len(d_val) >= 2:
+                    dx, dy = float(d_val[0]), float(d_val[1])
+                    oriented_cnt += 1
+                    if abs(dy) > 0.70 and abs(dx) < 0.35:
+                        vert_cnt += 1
+        if oriented_cnt > 0 and (vert_cnt / oriented_cnt) >= 0.60:
+            watermark_keys.add((pg, bid))
+        elif oriented_cnt == 0 and rl == "aside_text":
+            txt = _b_text(b).strip()
+            if (x1 <= 0.10 or x0 >= 0.90) and (y1 - y0) > 3.5 * max(1e-4, x1 - x0) and len(txt) >= 25:
+                watermark_keys.add((pg, bid))
+
     # 2. Formula context connectors
     formula_conn: set[tuple[int, str]] = set()
     formula_rls = {"display_formula", "formula", "formula_number"}
@@ -1183,8 +1264,34 @@ def build_document_blueprint(
         has_cover_p1=has_cover_p1,
     )
 
+    block_order_index_by_key: dict[tuple[int, str], int] = {}
+    title_index: int | None = None
+    first_body_anchor_index: int | None = None
+    for idx, blk in enumerate(blocks):
+        k = (_b_page(blk), _b_id(blk))
+        if k not in block_order_index_by_key:
+            block_order_index_by_key[k] = idx
+        rl = _b_raw_label(blk).lower()
+        role_s = _b_role(blk)
+        txt_s = _b_text(blk).strip()
+        if title_index is None and (rl == "doc_title" or role_s == "paper_title"):
+            title_index = idx
+        if first_body_anchor_index is None and k not in chrome_keys:
+            is_intro = bool(re.match(r"^\s*(?:1\.?\s+)?(?:introduction|background|引言|前言)\s*$", txt_s, re.I))
+            is_num_h1 = bool(RE_H1_NUM.match(txt_s)) and len(txt_s) <= 100
+            is_body_h = role_s in ("section_heading", "subsection_heading") and RE_TOP_LEVEL_ANCHOR.match(txt_s)
+            if (is_intro or is_num_h1 or is_body_h) and not (title_index is not None and idx <= title_index):
+                first_body_anchor_index = idx
+    if first_body_anchor_index is None:
+        for idx, blk in enumerate(blocks):
+            k = (_b_page(blk), _b_id(blk))
+            if macro_zone_by_key.get(k) == "BODY" and k not in chrome_keys:
+                first_body_anchor_index = idx
+                break
+
     prelim = BlueprintAnalysis(
         repeating_chrome_keys=frozenset(chrome_keys),
+        watermark_keys=frozenset(watermark_keys),
         non_figure_icon_keys=frozenset(icon_keys),
         formula_connector_keys=frozenset(formula_conn),
         has_body_style=body_fs is not None and body_fs > 0,
@@ -1214,6 +1321,9 @@ def build_document_blueprint(
         total_pages=total_pages,
         ref_start_page=ref_start_page,
         has_cover_p1=has_cover_p1,
+        block_order_index_by_key=block_order_index_by_key,
+        title_index=title_index,
+        first_body_anchor_index=first_body_anchor_index,
         native_hints=pdf_hints or PdfNativeHints(),
     )
     cont = detect_split_paragraph_continuations(blocks, prelim)

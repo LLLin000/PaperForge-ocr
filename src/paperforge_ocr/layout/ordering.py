@@ -18,7 +18,13 @@ from paperforge_ocr.evidence.blueprint import is_layout_chrome_block, xy_cut_plu
 from paperforge_ocr.ir.geometry import BBox, CoordinateSpace
 from paperforge_ocr.ir.layers import LayoutOrderCandidate, PageVectorLayout
 
-_BOX_HEADING_PATTERN = re.compile(r"^(?:Box\s+\d+|Key\s+insights)\b", re.IGNORECASE)
+_BOX_HEADING_PATTERN = re.compile(
+    r"^(?:Box\s+\d+|Key\s+(?:insights?|points?)|Highlights?|Research\s+in\s+context|"
+    r"Clinical\s+perspective|Added\s+value\s+of\s+this\s+study|What\s+is\s+already\s+known|"
+    r"What\s+this\s+(?:paper|study)\s+adds|Plain\s+language\s+summary|"
+    r"Editor(?:'s|s')?\s+note|In\s+brief|Summary\s+box)\b",
+    re.IGNORECASE,
+)
 _BOX_BODY_ROLES = frozenset({"backmatter_body", "body_paragraph", "unknown_structural"})
 _FIRST_HEADING_RE = re.compile(r"^\s*\d+(?:\.\d+)*\.?\s+[A-Z]")
 _SECOND_HEADING_RE = re.compile(r"\b\d+\.\d+(?:\.\d+)*\.?\s+[A-Z]")
@@ -343,10 +349,82 @@ def merge_box_content(blocks: list[dict[str, Any]]) -> None:
 
         if len(parts) <= 1:
             continue
-        block["_container_text"] = "\n".join(parts)
-        for cb in consumed:
-            cb["render_default"] = False
-            cb["_container_of"] = str(block.get("block_id") or "")
-            cb.setdefault("_decision_log", []).append(
-                {"stage": "box_content_merge", "reason": f"consumed by box heading '{text[:60]}'"}
-            )
+        is_explicit_insert = block.get("role", "") == "structured_insert"
+        if is_explicit_insert:
+            block["_container_text"] = "\n".join(parts)
+            for cb in consumed:
+                cb["render_default"] = False
+                cb["_container_of"] = str(block.get("block_id") or "")
+                cb.setdefault("_decision_log", []).append(
+                    {"stage": "box_content_merge", "reason": f"consumed by box heading '{text[:60]}'"}
+                )
+        else:
+            # Keep heading + children rendered while locking reading-order contiguity via `_container_of`.
+            anchor_id = str(block.get("block_id") or "")
+            if anchor_id:
+                for cb in consumed:
+                    cb["_container_of"] = anchor_id
+                    cb.setdefault("_decision_log", []).append(
+                        {"stage": "box_content_merge", "reason": f"grouped under callout heading '{text[:60]}'"}
+                    )
+
+    # Second pass: group unmerged blocks sharing identical visual PDF VectorRect containers
+    # (excluding abstracts, figures, tables, references, titles, and chrome).
+    _excluded_visual_roles = frozenset(
+        {
+            "paper_title",
+            "abstract_heading",
+            "abstract_body",
+            "figure_caption",
+            "figure_caption_candidate",
+            "table_caption",
+            "table_caption_candidate",
+            "media_asset",
+            "table_html",
+            "reference_heading",
+            "reference_item",
+            "frontmatter_noise",
+            "noise",
+            "page_header",
+            "page_footer",
+        }
+    )
+    by_vcontainer: dict[tuple[int, tuple[float, ...]], list[dict[str, Any]]] = defaultdict(list)
+    for b in ordered:
+        if not b.get("_in_visual_container") or b.get("_container_of") or b.get("_container_text"):
+            continue
+        cbb = b.get("_container_bbox")
+        if not isinstance(cbb, (list, tuple)) or len(cbb) < 4:
+            continue
+        pg = int(b.get("page") or 0)
+        key = (pg, tuple(round(float(x), 1) for x in cbb[:4]))
+        by_vcontainer[key].append(b)
+
+    for grp in by_vcontainer.values():
+        if len(grp) < 2:
+            continue
+        if any(str(b.get("role") or "") in _excluded_visual_roles for b in grp):
+            continue
+        anchor = next(
+            (b for b in grp if str(b.get("role") or "") in {"structured_insert", "section_heading", "subsection_heading", "sub_subsection_heading", "paragraph_title"}),
+            grp[0],
+        )
+        anchor_id = str(anchor.get("block_id") or "")
+        if not anchor_id:
+            continue
+        is_explicit_insert = str(anchor.get("role") or "") == "structured_insert"
+        children = [b for b in grp if b is not anchor]
+        has_heading_children = any(
+            str(cb.get("role") or "") in {"section_heading", "subsection_heading", "sub_subsection_heading"}
+            for cb in children
+        )
+        parts = [str(anchor.get("text") or "").strip()]
+        for cb in children:
+            t = str(cb.get("text") or "").strip()
+            if t:
+                parts.append(t)
+            cb["_container_of"] = anchor_id
+            if is_explicit_insert and not has_heading_children:
+                cb["render_default"] = False
+        if is_explicit_insert and not has_heading_children and len(parts) > 1:
+            anchor["_container_text"] = "\n".join(parts)

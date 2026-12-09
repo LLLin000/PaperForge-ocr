@@ -563,7 +563,6 @@ def backfill_span_metadata_from_pdf(
                             container_rect.x1 * sx,
                             container_rect.y1 * sy,
                         ]
-                        block["_container_text"] = block.get("text", "") or ""
                         break
     finally:
         if owns_handle:
@@ -575,26 +574,49 @@ def backfill_span_metadata_from_pdf(
 def _words_to_text(words: Sequence[tuple[BBox, str]]) -> str:
     if not words:
         return ""
-    sorted_words = sorted(words, key=lambda w: (round(w[0].y0 / 3.0), w[0].x0))
-    lines: list[str] = []
-    cur_words: list[tuple[float, str]] = []
-    cur_y: float | None = None
-    for wb, txt in sorted_words:
-        t = str(txt).strip()
-        if not t:
-            continue
-        if cur_y is None or abs(wb.y0 - cur_y) <= 3.0:
-            cur_words.append((wb.x0, t))
-            if cur_y is None:
-                cur_y = wb.y0
+    cleaned: list[tuple[BBox, str]] = [
+        (wb, str(txt).strip()) for wb, txt in words if str(txt).strip()
+    ]
+    if not cleaned:
+        return ""
+    # Sort by vertical midpoint (then x0) so ascenders/punctuation don't fragment lines
+    cleaned.sort(key=lambda w: ((w[0].y0 + w[0].y1) * 0.5, w[0].x0))
+
+    # Each cluster: [line_y0, line_y1, list[(x0, text)]]
+    clusters: list[list[Any]] = []
+    for wb, t in cleaned:
+        wy0, wy1 = wb.y0, wb.y1
+        wh = max(1e-6, wy1 - wy0)
+        best_idx = -1
+        best_score = -1.0
+        for idx, cl in enumerate(clusters):
+            ly0, ly1, _ = cl
+            lh = max(1e-6, ly1 - ly0)
+            ov = min(wy1, ly1) - max(wy0, ly0)
+            ov_ratio = ov / min(wh, lh)
+            same_baseline = ov >= 0.0 and abs(wy1 - ly1) <= max(2.5, 0.35 * lh)
+            if ov_ratio >= 0.30 or same_baseline:
+                score = ov_ratio if ov_ratio >= 0.30 else (0.15 - abs(wy1 - ly1) * 0.01)
+                if score > best_score:
+                    best_score = score
+                    best_idx = idx
+        if best_idx >= 0:
+            cl = clusters[best_idx]
+            cl[2].append((wb.x0, t))
+            lh = cl[1] - cl[0]
+            # Keep tall/regular glyphs defining the line band without letting tiny punctuation widen it
+            if wh >= 0.5 * lh:
+                cl[0] = min(cl[0], wy0)
+                cl[1] = max(cl[1], wy1)
         else:
-            if cur_words:
-                lines.append(" ".join(w for _, w in sorted(cur_words)))
-            cur_words = [(wb.x0, t)]
-            cur_y = wb.y0
-    if cur_words:
-        lines.append(" ".join(w for _, w in sorted(cur_words)))
-    return "\n".join(line.strip() for line in lines if line.strip()).strip()
+            clusters.append([wy0, wy1, [(wb.x0, t)]])
+
+    clusters.sort(key=lambda cl: (cl[0] + cl[1]) * 0.5)
+    lines = [
+        " ".join(w for _, w in sorted(cl[2], key=lambda item: item[0])).strip()
+        for cl in clusters
+    ]
+    return "\n".join(line for line in lines if line).strip()
 
 
 def _word_belongs_to_block(word_box: BBox, block_rect: BBox) -> bool:

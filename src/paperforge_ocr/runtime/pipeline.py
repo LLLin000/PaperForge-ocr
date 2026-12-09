@@ -131,6 +131,7 @@ _ROLE_TO_IR_ENUM: dict[str, BlockRole] = {
     "email": BlockRole.FRONTMATTER_NOISE,
     "correspondence": BlockRole.FRONTMATTER_NOISE,
     "doi": BlockRole.FRONTMATTER_NOISE,
+    "keywords": BlockRole.FRONTMATTER_NOISE,
     "noise": BlockRole.UNKNOWN,
     "media_asset": BlockRole.UNKNOWN,
     "author_bio_asset": BlockRole.UNKNOWN,
