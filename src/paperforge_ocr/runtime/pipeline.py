@@ -19,7 +19,7 @@ from paperforge_ocr.evidence import (
     extract_document_evidence,
     pdf_lines_from_evidences,
 )
-from paperforge_ocr.evidence.pdf_spans import TEXT_LIKE_RAW_LABELS
+from paperforge_ocr.evidence.pdf_spans import TEXT_LIKE_RAW_LABELS, compute_pdf_native_text_coverage
 from paperforge_ocr.export import (
     RenderOutput,
     build_render_map,
@@ -739,6 +739,37 @@ def derive_document(
         )
 
         # 9. Quality (health, 6-indicator readiness, IR-native consistency audit)
+        pdf_native_coverage: dict[str, Any] | None = None
+        if has_pdf and page_evidences:
+            visual_by_page: dict[int, list[Any]] = {}
+            for row in final_rows:
+                label = str(row.get("raw_label") or row.get("block_label") or "")
+                role = str(row.get("role") or "")
+                if row.get("_in_visual_container") or label in {"figure", "table", "image"} or role in {
+                    "figure_caption",
+                    "table_caption",
+                    "figure_image",
+                    "table_image",
+                }:
+                    rect = row.get("_container_bbox") or row.get("bbox") or row.get("block_bbox")
+                    if rect:
+                        pw = float(row.get("page_width") or 0.0)
+                        ph = float(row.get("page_height") or 0.0)
+                        if pw > 0 and ph > 0 and not isinstance(rect, BBox) and len(rect) >= 4:
+                            rect = BBox(
+                                float(rect[0]) / pw,
+                                float(rect[1]) / ph,
+                                float(rect[2]) / pw,
+                                float(rect[3]) / ph,
+                                CoordinateSpace.PAGE_NORMALIZED,
+                            )
+                        visual_by_page.setdefault(int(row.get("page") or 1), []).append(rect)
+            pdf_native_coverage = compute_pdf_native_text_coverage(
+                working_blocks,
+                page_evidences,  # type: ignore[arg-type]
+                visual_bboxes_by_page=visual_by_page or None,
+            )
+
         health_dict = build_ocr_health(
             page_count=len(raw_doc.pages),
             raw_blocks_count=len(raw_doc.all_blocks),
@@ -751,6 +782,7 @@ def derive_document(
             arbiter_identity=arbiter_identity,
             requested_arbiter_mode=opts.arbiter_mode,
             has_pdf=has_pdf,
+            pdf_native_coverage=pdf_native_coverage,
             doc_id=raw_doc.doc_id,
         )
         health_dict["ocr_raw_integrity"] = build_ocr_raw_integrity_health(working_blocks)

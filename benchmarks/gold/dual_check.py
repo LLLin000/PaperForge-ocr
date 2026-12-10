@@ -410,6 +410,29 @@ def _prf(tp: int, fp: int, fn: int) -> dict[str, Any]:
     }
 
 
+def _with_masked_interval(bucket: Mapping[str, Any], masked: int) -> dict[str, Any]:
+    """Attach worst-case precision accounting for masked (disagreement) preds.
+
+    Consensus precision excludes preds touching disagreed blocks; those preds are
+    neither confirmed TP nor FP, so honest precision lies in
+    ``[tp / (tp + fp + masked), tp / (tp + fp)]``.
+    """
+    tp = int(bucket.get("tp") or 0)
+    fp = int(bucket.get("fp") or 0)
+    masked = int(masked)
+    denom = tp + fp + masked
+    precision = float(bucket.get("precision") or 0.0)
+    worst = 1.0 if denom == 0 else round(tp / denom, 4)
+    return {
+        **dict(bucket),
+        "masked_disagreement_preds": masked,
+        "precision_worst_case": worst,
+        "precision_interval": [worst, round(precision, 4)],
+        "masked_fraction": round(masked / max(1, denom), 4),
+    }
+
+
+
 def _bootstrap_ci(
     values: Sequence[float],
     *,
@@ -478,7 +501,7 @@ def evaluate_engine_against_gold(
     heading_total = heading_survived = 0
     swallowed_headings: list[dict[str, Any]] = []
 
-    body_total = body_survived = body_swallowed = 0
+    body_total = body_survived = body_swallowed = body_broad_swallowed = 0
     swallowed_bodies: list[dict[str, Any]] = []
 
     chrome_total = chrome_suppressed = chrome_leaked = 0
@@ -488,7 +511,33 @@ def evaluate_engine_against_gold(
     fig_inner = [0, 0, 0]
     fig_cap = [0, 0, 0]
     tbl_pair = [0, 0, 0]
-    masked_preds = {"same_figure": 0, "inner_text": 0, "caption_match": 0, "table_pairing": 0}
+    comp_fig = [0, 0, 0]
+    masked_preds = {
+        "same_figure": 0,
+        "inner_text": 0,
+        "caption_match": 0,
+        "table_pairing": 0,
+        "complete_figure": 0,
+    }
+
+    # Compact disagreement concentration over all supplied gold records.
+    _dis_pair_counts: Counter[tuple[str, str]] = Counter()
+    for _rec in gold_records:
+        for _info in ((_rec.get("block_labels") or {}).values() if isinstance(_rec.get("block_labels"), Mapping) else ()):
+            if isinstance(_info, Mapping) and str(_info.get("status") or "") == "disagreement":
+                _dis_pair_counts[
+                    (str(_info.get("vlm_a") or "uncertain"), str(_info.get("vlm_b") or "uncertain"))
+                ] += 1
+    _dis_total = sum(_dis_pair_counts.values())
+    disagreement_summary = {
+        "total_disagreement_blocks": _dis_total,
+        "total": _dis_total,
+        "top_pairs": [
+            {"vlm_a_role": a, "vlm_b_role": b, "count": c}
+            for (a, b), c in sorted(_dis_pair_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:10]
+        ],
+        "by_pair": {f"{a}|{b}": c for (a, b), c in sorted(_dis_pair_counts.items())},
+    }
 
     per_doc_heading_recalls: dict[str, list[int]] = defaultdict(lambda: [0, 0])
     per_doc_body_recalls: dict[str, list[int]] = defaultdict(lambda: [0, 0])
@@ -589,6 +638,14 @@ def evaluate_engine_against_gold(
                             "object_consumed": is_consumed,
                         }
                     )
+                # Broad (SoM-comparable): consumed, non-body role, not emitted, or render_default=False.
+                if (
+                    is_consumed
+                    or not is_emitted
+                    or not blk.get("render_default", True)
+                    or pred_role != "body_or_formula"
+                ):
+                    body_broad_swallowed += 1
             elif gt_role == "chrome_noise":
                 chrome_total += 1
                 if not is_emitted:
@@ -626,10 +683,26 @@ def evaluate_engine_against_gold(
                     for b in by_id.values()
                     if b.get("_object_owner_id") == f.get("figure_id") and b.get("_object_owner_role") == "inner_text"
                 ],
-                "caption_ids": (
-                    [str(f["legend_block_id"])]
-                    if f.get("legend_block_id") is not None and int(f.get("legend_page") or f.get("page") or 0) == pg
-                    else []
+                "caption_ids": list(
+                    dict.fromkeys(
+                        [
+                            *(
+                                [str(f["legend_block_id"])]
+                                if f.get("legend_block_id") is not None and int(f.get("legend_page") or f.get("page") or 0) == pg
+                                else []
+                            ),
+                            *(
+                                str(x)
+                                for x in (
+                                    f.get("legend_block_ids")
+                                    or f.get("caption_block_ids")
+                                    or f.get("caption_ids")
+                                    or ()
+                                )
+                                if x is not None and int(f.get("legend_page") or f.get("page") or 0) == pg
+                            ),
+                        ]
+                    )
                 ),
             }
             for f in ((res.get("figures") or {}).get("matched_figures") or ())
@@ -647,6 +720,33 @@ def evaluate_engine_against_gold(
             bucket[0] += len(p_s & g_s)
             bucket[1] += len(valid_fp)
             bucket[2] += len(g_s - p_s)
+        # Complete-figure exact match: (frozenset(assets), frozenset(captions)), 1-to-1.
+        gt_complete = [
+            (frozenset(str(a) for a in (f.get("asset_ids") or ())), frozenset(str(c) for c in (f.get("caption_ids") or ())))
+            for f in gt_figs
+            if isinstance(f, Mapping) and (f.get("asset_ids") or ())
+        ]
+        pred_complete = [
+            (frozenset(pf["asset_ids"]), frozenset(pf["caption_ids"]))
+            for pf in pred_figs
+            if pf.get("asset_ids")
+        ]
+        _matched_gt: set[int] = set()
+        _comp_tp = 0
+        for _p_item in pred_complete:
+            _hit = next(
+                (gi for gi, g_item in enumerate(gt_complete) if gi not in _matched_gt and _p_item == g_item),
+                None,
+            )
+            if _hit is not None:
+                _matched_gt.add(_hit)
+                _comp_tp += 1
+            elif (_p_item[0] | _p_item[1]) & fig_disagree_ids:
+                masked_preds["complete_figure"] += 1
+            else:
+                comp_fig[1] += 1
+        comp_fig[0] += _comp_tp
+        comp_fig[2] += len(gt_complete) - _comp_tp
 
         gt_tbls = _table_pair_set(rec.get("tables_consensus") or ())
         tbl_disagree_ids: set[str] = set(disagreed_block_ids)
@@ -659,13 +759,49 @@ def evaluate_engine_against_gold(
                     for k_ids in ("asset_ids", "caption_ids"):
                         tbl_disagree_ids.update(str(x) for x in (sub.get(k_ids) or ()))
 
-        pred_tbl_objs = [
-            {
-                "asset_ids": [str(t["asset_block_id"])] if t.get("asset_block_id") is not None and int(t.get("asset_page") or t.get("page") or 0) == pg else [],
-                "caption_ids": [str(t["caption_block_id"])] if t.get("caption_block_id") is not None and int(t.get("page") or 0) == pg else [],
-            }
-            for t in ((res.get("tables") or {}).get("tables") or ())
-        ]
+        def _tbl_page_of(obj: Mapping[str, Any], tbl: Mapping[str, Any], *keys: str) -> int:
+            for _k in keys:
+                if obj.get(_k) is not None:
+                    return int(obj.get(_k) or 0)  # type: ignore[arg-type]
+            return int(tbl.get("page") or 0)
+
+        pred_tbl_objs: list[dict[str, Any]] = []
+        for _t in ((res.get("tables") or {}).get("tables") or ()):
+            if not isinstance(_t, Mapping):
+                continue
+            _assets: list[str] = []
+            _caps: list[str] = []
+            if _t.get("asset_block_id") is not None and _tbl_page_of(_t, _t, "asset_page", "page") == pg:
+                _assets.append(str(_t["asset_block_id"]))
+            for _x in (_t.get("asset_block_ids") or ()):
+                if _x is not None and int(_t.get("asset_page") or _t.get("page") or 0) == pg:
+                    _assets.append(str(_x))
+            if _t.get("caption_block_id") is not None and int(_t.get("page") or 0) == pg:
+                _caps.append(str(_t["caption_block_id"]))
+            for _key in ("caption_block_ids", "caption_ids", "continuation_ids", "continuation_caption_ids"):
+                for _x in (_t.get(_key) or ()):
+                    if _x is not None and int(_t.get("page") or 0) == pg:
+                        _caps.append(str(_x))
+            for _seg in (_t.get("segments") or ()):
+                if not isinstance(_seg, Mapping):
+                    continue
+                _seg_pg = _tbl_page_of(_seg, _t, "page", "asset_page")
+                if _seg_pg != pg:
+                    continue
+                if _seg.get("asset_block_id") is not None:
+                    _assets.append(str(_seg["asset_block_id"]))
+                for _x in (_seg.get("asset_block_ids") or ()):
+                    if _x is not None:
+                        _assets.append(str(_x))
+                if _seg.get("caption_block_id") is not None:
+                    _caps.append(str(_seg["caption_block_id"]))
+                for _key in ("caption_block_ids", "caption_ids", "continuation_ids"):
+                    for _x in (_seg.get(_key) or ()):
+                        if _x is not None:
+                            _caps.append(str(_x))
+            pred_tbl_objs.append(
+                {"asset_ids": list(dict.fromkeys(_assets)), "caption_ids": list(dict.fromkeys(_caps))}
+            )
         pred_tbls = _table_pair_set(pred_tbl_objs)
         raw_tbl_fp = pred_tbls - gt_tbls
         valid_tbl_fp = {pair for pair in raw_tbl_fp if pair[0] not in tbl_disagree_ids and pair[1] not in tbl_disagree_ids}
@@ -699,6 +835,8 @@ def evaluate_engine_against_gold(
             "recall": round(body_survived / max(1, body_total), 4),
             "false_swallowed": body_swallowed,
             "false_swallow_rate": round(body_swallowed / max(1, body_total), 4),
+            "broad_swallowed": body_broad_swallowed,
+            "broad_swallow_rate": round(body_broad_swallowed / max(1, body_total), 4),
             "doc_bootstrap_95ci": _bootstrap_ci(doc_b_rates),
             "swallowed_examples": swallowed_bodies[:20],
         },
@@ -715,11 +853,13 @@ def evaluate_engine_against_gold(
             "suppression_rate": round(ghost_suppressed / max(1, ghost_total), 4),
         },
         "visual_objects": {
-            "same_figure": {**_prf(*fig_same), "masked_disagreement_preds": masked_preds["same_figure"]},
-            "inner_text": {**_prf(*fig_inner), "masked_disagreement_preds": masked_preds["inner_text"]},
-            "caption_match": {**_prf(*fig_cap), "masked_disagreement_preds": masked_preds["caption_match"]},
-            "table_pairing": {**_prf(*tbl_pair), "masked_disagreement_preds": masked_preds["table_pairing"]},
+            "same_figure": _with_masked_interval(_prf(*fig_same), masked_preds["same_figure"]),
+            "inner_text": _with_masked_interval(_prf(*fig_inner), masked_preds["inner_text"]),
+            "caption_match": _with_masked_interval(_prf(*fig_cap), masked_preds["caption_match"]),
+            "table_pairing": _with_masked_interval(_prf(*tbl_pair), masked_preds["table_pairing"]),
+            "complete_figure": _with_masked_interval(_prf(*comp_fig), masked_preds["complete_figure"]),
         },
+        "disagreement_summary": disagreement_summary,
         "confusion_matrix": {gt: dict(cnt) for gt, cnt in confusion.items()},
     }
 

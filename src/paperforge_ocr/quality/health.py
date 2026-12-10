@@ -83,17 +83,24 @@ def build_ocr_raw_integrity_health(raw_blocks: Sequence[Mapping[str, Any]]) -> d
     unrecovered = 0
     no_layer = 0
     mismatch = 0
+    rejected = 0
     for block in raw_blocks:
         status = str(block.get("_ocr_raw_status") or "")
+        error_type = str(block.get("_ocr_raw_error_type") or "")
+        if error_type == "no_pdf_text_layer" or status == "no_pdf_text_layer":
+            no_layer += 1
         if status == "missing_text_recovered":
             empty_candidates += 1
             backfilled += 1
+        elif status == "missing_text_rejected":
+            empty_candidates += 1
+            rejected += 1
+        elif status == "no_pdf_text_layer":
+            empty_candidates += 1
         elif status == "missing_text_unrecovered":
             empty_candidates += 1
             unrecovered += 1
-            if block.get("_ocr_raw_error_type") == "no_pdf_text_layer":
-                no_layer += 1
-            else:
+            if error_type != "no_pdf_text_layer":
                 mismatch += 1
     return {
         "empty_text_candidate_count": empty_candidates,
@@ -101,6 +108,8 @@ def build_ocr_raw_integrity_health(raw_blocks: Sequence[Mapping[str, Any]]) -> d
         "unrecovered_empty_text_count": unrecovered,
         "no_pdf_text_layer_count": no_layer,
         "pdf_text_mismatch_count": mismatch,
+        "missing_text_rejected_count": rejected,
+        "no_pdf_text_layer_pages_or_blocks": no_layer,
     }
 
 
@@ -223,6 +232,7 @@ def build_ocr_health(
     requested_arbiter_mode: str | None = None,
     has_pdf: bool = True,
     degradations: Sequence[str] | None = None,
+    pdf_native_coverage: Mapping[str, Any] | None = None,
     doc_id: str = "",
 ) -> dict[str, Any]:
     """Build document health report with split status axes and explicit degradations."""
@@ -390,6 +400,7 @@ def build_ocr_health(
         "layout_anomaly_count": len(anomaly_pages),
         "rendered_text_gap_count": rendered_gap["rendered_text_gap_count"],
         "rendered_text_gap_examples": rendered_gap["rendered_text_gap_examples"],
+        "pdf_native_coverage": dict(pdf_native_coverage) if pdf_native_coverage is not None else None,
         "figure_legend_completeness_total": formal_legend_total,
         "figure_legend_completeness_accounted": formal_legend_accounted,
         "figure_legend_completeness_gap_count": formal_legend_gaps,

@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import re
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -23,7 +23,25 @@ from paperforge_ocr.ir.layers import (
 )
 from paperforge_ocr.pdf import PdfBackend, PdfDocumentHandle, PdfiumBackend
 
-TEXT_LIKE_RAW_LABELS = frozenset({"text"})
+TEXT_LIKE_RAW_LABELS = frozenset(
+    {
+        "text",
+        "paragraph_title",
+        "doc_title",
+        "figure_title",
+        "table_title",
+        "abstract",
+        "content",
+        "reference",
+        "footnote",
+        "caption",
+    }
+)
+
+_VISUAL_RAW_LABELS = frozenset(
+    {"figure", "table", "image", "figure_image", "table_image", "chart", "diagram", "illustration", "photo"}
+)
+_COVERAGE_ITEM_OVERLAP_THRESHOLD = 0.30
 
 _LIGATURE_MAP = {
     "\ufb01": "fi",
@@ -677,8 +695,7 @@ def backfill_missing_text_from_pdf(
             if current_text and current_text not in ("[]", "[ ]"):
                 continue
             spans = block.get("span_metadata")
-            if not spans or not isinstance(spans, list):
-                continue
+            has_spans = isinstance(spans, list) and bool(spans)
 
             page_index = int(block.get("page", 1)) - 1
             if page_index < 0 or page_index >= n_pages:
@@ -686,6 +703,17 @@ def backfill_missing_text_from_pdf(
                 block["_ocr_raw_error_type"] = "invalid_page_index"
                 continue
 
+
+            if not has_spans:
+                if page_index not in page_words_cache:
+                    try:
+                        page_words_cache[page_index] = doc_handle.extract_page_words(page_index)
+                    except Exception:
+                        page_words_cache[page_index] = ()
+                if not page_words_cache[page_index]:
+                    block["_ocr_raw_status"] = "no_pdf_text_layer"
+                    block["_ocr_raw_error_type"] = "no_pdf_text_layer"
+                    continue
             bb = block.get("bbox") or block.get("block_bbox")
             if not bb or len(bb) < 4:
                 block["_ocr_raw_status"] = "missing_text_unrecovered"
@@ -767,6 +795,338 @@ def backfill_missing_text_from_pdf(
             doc_handle.close()
 
     return raw_blocks
+
+def compute_pdf_native_text_coverage(
+    raw_blocks: Any,
+    page_evidences: Sequence[Any] | None,
+    *,
+    visual_bboxes_by_page: Mapping[Any, Any] | None = None,
+) -> dict[str, Any]:
+    """Zero-API inverse audit: PDF-native text geometrically covered by raw OCR blocks.
+
+    Purely geometric (no model/API calls): each native PDF line/span is covered
+    when its center falls inside, or >=30% of its area overlaps, any raw block
+    bbox on the same page. Orphans overlapping visual regions are stratified
+    separately so figure/table image text does not create false alarms.
+    """
+
+    def _get(obj: Any, name: str, default: Any = None) -> Any:
+        if isinstance(obj, Mapping):
+            return obj.get(name, default)
+        return getattr(obj, name, default)
+
+    def _to_pdf(
+        value: Any, pdf_w: float, pdf_h: float, pw: float | None = None, ph: float | None = None
+    ) -> tuple[float, float, float, float] | None:
+        if value is None:
+            return None
+        if isinstance(value, BBox):
+            if value.is_empty:
+                return None
+            coords = (value.x0, value.y0, value.x1, value.y1)
+            if value.space == CoordinateSpace.PAGE_NORMALIZED:
+                return (coords[0] * pdf_w, coords[1] * pdf_h, coords[2] * pdf_w, coords[3] * pdf_h)
+            if value.space == CoordinateSpace.PDF_USER:
+                return coords  # type: ignore[return-value]
+            dw = float(pw) if pw else pdf_w * 2.0
+            dh = float(ph) if ph else pdf_h * 2.0
+            if dw <= 0 or dh <= 0:
+                return None
+            return (coords[0] * pdf_w / dw, coords[1] * pdf_h / dh, coords[2] * pdf_w / dw, coords[3] * pdf_h / dh)
+        try:
+            seq = [float(v) for v in value]  # type: ignore[arg-type]
+        except Exception:
+            return None
+        if len(seq) < 4:
+            return None
+        x0, y0, x1, y1 = seq[0], seq[1], seq[2], seq[3]
+        if x1 < x0:
+            x0, x1 = x1, x0
+        if y1 < y0:
+            y0, y1 = y1, y0
+        if x1 <= x0 or y1 <= y0:
+            return None
+        if pw and ph and pw > 0 and ph > 0:
+            return (x0 * pdf_w / pw, y0 * pdf_h / ph, x1 * pdf_w / pw, y1 * pdf_h / ph)
+        if max(x1, y1) <= 1.0 + 1e-9:
+            return (x0 * pdf_w, y0 * pdf_h, x1 * pdf_w, y1 * pdf_h)
+        if pdf_w > 0 and pdf_h > 0 and x1 <= pdf_w + 1.0 and y1 <= pdf_h + 1.0:
+            return (x0, y0, x1, y1)
+        if pdf_w > 0 and pdf_h > 0:
+            # Raster/provider coords conventionally rendered at 2x PDF size here.
+            return (x0 * 0.5, y0 * 0.5, x1 * 0.5, y1 * 0.5)
+        return (x0, y0, x1, y1)
+
+    def _covered(rect: tuple[float, float, float, float], rects: Sequence[tuple[float, float, float, float]]) -> bool:
+        cx, cy = (rect[0] + rect[2]) * 0.5, (rect[1] + rect[3]) * 0.5
+        area = max(0.0, rect[2] - rect[0]) * max(0.0, rect[3] - rect[1])
+        for r in rects:
+            if r[0] <= cx <= r[2] and r[1] <= cy <= r[3]:
+                return True
+            if area > 0:
+                ix = max(0.0, min(rect[2], r[2]) - max(rect[0], r[0]))
+                iy = max(0.0, min(rect[3], r[3]) - max(rect[1], r[1]))
+                if (ix * iy) / area >= _COVERAGE_ITEM_OVERLAP_THRESHOLD:
+                    return True
+        return False
+
+    def _page_of(value: Any, default: int | None = None) -> int:
+        raw = _get(value, "page", None)
+        if raw is None:
+            raw = _get(value, "page_num", None)
+        try:
+            return int(raw) if raw is not None else int(default or 1)
+        except Exception:
+            return int(default or 1)
+
+    entries: list[dict[str, Any]] = []
+
+    def _collect(blocks: Any, default_page: int | None = None) -> None:
+        if blocks is None:
+            return
+        if hasattr(blocks, "pages") and not isinstance(blocks, Mapping):
+            for rp in _get(blocks, "pages") or ():
+                for rb in _get(rp, "blocks") or ():
+                    _collect(rb, _page_of(rp, default_page))
+            return
+        if isinstance(blocks, Mapping):
+            if "bbox" in blocks or "block_bbox" in blocks:
+                pw_raw = blocks.get("page_width") or blocks.get("ocr_width") or blocks.get("width")
+                ph_raw = blocks.get("page_height") or blocks.get("ocr_height") or blocks.get("height")
+                labels = {
+                    str(blocks.get(k) or "")
+                    for k in ("raw_label", "block_label", "label", "role")
+                }
+                entries.append(
+                    {
+                        "page": _page_of(blocks, default_page),
+                        "value": blocks.get("bbox") or blocks.get("block_bbox"),
+                        "container": blocks.get("_container_bbox"),
+                        "pw": float(pw_raw) if pw_raw else None,
+                        "ph": float(ph_raw) if ph_raw else None,
+                        "labels": labels,
+                        "in_visual": bool(blocks.get("_in_visual_container")),
+                    }
+                )
+            else:
+                for key, vals in blocks.items():
+                    try:
+                        pg: int | None = int(key)  # type: ignore[arg-type]
+                    except Exception:
+                        pg = default_page
+                    _collect(vals, pg)
+            return
+        if isinstance(blocks, BBox):
+            return
+        if isinstance(blocks, Sequence) and not isinstance(blocks, (str, bytes)):
+            for item in blocks:
+                _collect(item, default_page)
+            return
+        bbox = _get(blocks, "bbox", None)
+        if bbox is not None:
+            entries.append(
+                {
+                    "page": _page_of(blocks, default_page),
+                    "value": bbox,
+                    "container": None,
+                    "pw": None,
+                    "ph": None,
+                    "labels": {str(_get(blocks, "raw_label", "") or "")},
+                    "in_visual": False,
+                }
+            )
+
+    _collect(raw_blocks)
+
+    explicit_visual: dict[int, list[Any]] = defaultdict(list)
+    if isinstance(visual_bboxes_by_page, Mapping):
+        for key, vals in visual_bboxes_by_page.items():
+            try:
+                pg = int(key)  # type: ignore[arg-type]
+            except Exception:
+                continue
+            if vals is None:
+                continue
+            if isinstance(vals, BBox) or (isinstance(vals, Sequence) and vals and not isinstance(vals[0], (list, tuple, BBox, Mapping))):
+                explicit_visual[pg].append(vals)
+            else:
+                explicit_visual[pg].extend(list(vals))  # type: ignore[arg-type]
+    elif visual_bboxes_by_page is not None:
+        for item in visual_bboxes_by_page:  # type: ignore[union-attr]
+            pg = _get(item, "page", None)
+            if pg is not None:
+                try:
+                    explicit_visual[int(pg)].append(item)
+                except Exception:
+                    continue
+
+    ev_list: list[Any] = []
+    if page_evidences is not None:
+        if isinstance(page_evidences, Mapping):
+            ev_list = list(page_evidences.values())  # type: ignore[arg-type]
+        else:
+            ev_list = list(page_evidences)
+
+    total = 0
+    covered_chars = 0
+    prose_orphan = 0
+    visual_orphan = 0
+    prose_orphan_lines = 0
+    visual_orphan_lines = 0
+    applicable_pages: list[int] = []
+    per_page: list[dict[str, Any]] = []
+
+    for ev in ev_list:
+        page = _page_of(ev, 1)
+        pdf_w = float(_get(ev, "page_width_pt", 0) or _get(ev, "page_width", 0) or 0.0)
+        pdf_h = float(_get(ev, "page_height_pt", 0) or _get(ev, "page_height", 0) or 0.0)
+        if pdf_w <= 0:
+            pdf_w = 1.0
+        if pdf_h <= 0:
+            pdf_h = 1.0
+        raw_rects: list[tuple[float, float, float, float]] = []
+        visual_rects_raw: list[Any] = list(explicit_visual.get(page, ()))
+        for entry in entries:
+            if entry["page"] != page:
+                continue
+            rect = _to_pdf(entry["value"], pdf_w, pdf_h, entry["pw"], entry["ph"])
+            if rect is not None:
+                raw_rects.append(rect)
+            is_visual = entry["in_visual"] or bool(entry["labels"] & _VISUAL_RAW_LABELS)
+            if is_visual:
+                visual_rects_raw.append((entry["container"] or entry["value"], entry["pw"], entry["ph"]))
+        visual_rects: list[tuple[float, float, float, float]] = []
+        for item in visual_rects_raw:
+            if isinstance(item, Mapping):
+                v_bbox = item.get("bbox") or item.get("block_bbox") or item.get("normalized_bbox")
+                v_pw = item.get("page_width") or item.get("ocr_width")
+                v_ph = item.get("page_height") or item.get("ocr_height")
+                rect = _to_pdf(
+                    v_bbox,
+                    pdf_w,
+                    pdf_h,
+                    float(v_pw) if v_pw else None,
+                    float(v_ph) if v_ph else None,
+                )
+            elif isinstance(item, tuple) and len(item) == 3 and not isinstance(item[0], (int, float)):
+                rect = _to_pdf(item[0], pdf_w, pdf_h, item[1], item[2])
+            else:
+                rect = _to_pdf(item, pdf_w, pdf_h)
+            if rect is not None:
+                visual_rects.append(rect)
+        items: list[tuple[tuple[float, float, float, float], int]] = []
+        lines = _get(ev, "lines", None) or ()
+        if lines:
+            for ln in lines:
+                text = str(_get(ln, "text", "") or "")
+                if not text.strip():
+                    continue
+                bbox = _get(ln, "source_bbox_pdf", None)
+                if bbox is None:
+                    bbox = _get(ln, "bbox", None)
+                rect = _to_pdf(bbox, pdf_w, pdf_h)
+                if rect is None:
+                    continue
+                items.append((rect, len(text.strip())))
+        else:
+            seen: set[tuple[Any, ...]] = set()
+            spans_by_block = _get(ev, "spans_by_block", None) or {}
+            span_values: list[Any] = []
+            if isinstance(spans_by_block, Mapping):
+                for vals in spans_by_block.values():
+                    span_values.extend(list(vals or ()))
+            else:
+                span_values.extend(list(spans_by_block or ()))
+            if not span_values:
+                span_values = list(_get(ev, "spans", None) or ())
+            for sp in span_values:
+                text = str(_get(sp, "text", "") or "")
+                if not text.strip():
+                    continue
+                bbox = _get(sp, "bbox", None)
+                rect = _to_pdf(bbox, pdf_w, pdf_h)
+                if rect is None:
+                    continue
+                key = (text.strip(), rect)
+                if key in seen:
+                    continue
+                seen.add(key)
+                items.append((rect, len(text.strip())))
+
+        page_total = sum(n for _, n in items)
+        if page_total <= 0:
+            continue
+        applicable_pages.append(page)
+        page_covered = 0
+        page_prose = 0
+        page_visual = 0
+        for rect, n_chars in items:
+            total += n_chars
+            if _covered(rect, raw_rects):
+                covered_chars += n_chars
+                page_covered += n_chars
+            elif _covered(rect, visual_rects):
+                visual_orphan += n_chars
+                visual_orphan_lines += 1
+                page_visual += n_chars
+            else:
+                prose_orphan += n_chars
+                prose_orphan_lines += 1
+                page_prose += n_chars
+        per_page.append(
+            {
+                "page": page,
+                "total_pdf_chars": page_total,
+                "covered_pdf_chars": page_covered,
+                "prose_orphan_chars": page_prose,
+                "inside_visual_orphan_chars": page_visual,
+                "prose_orphan_ratio": (page_prose / page_total if page_total else 0.0),
+            }
+        )
+
+    applicable_pages.sort()
+    if total <= 0:
+        return {
+            "status": "not_applicable",
+            "total_pdf_chars": 0,
+            "covered_pdf_chars": 0,
+            "coverage_ratio": 0.0,
+            "prose_orphan_chars": 0,
+            "prose_orphan_ratio": 0.0,
+            "inside_visual_orphan_chars": 0,
+            "inside_visual_orphan_ratio": 0.0,
+            "orphan_line_count": 0,
+            "inside_visual_orphan_line_count": 0,
+            "applicable_pages": [],
+            "worst_pages": [],
+        }
+    worst = sorted(
+        (p for p in per_page if p["prose_orphan_chars"] > 0),
+        key=lambda p: (-p["prose_orphan_ratio"], -p["prose_orphan_chars"], p["page"]),
+    )[:5]
+    return {
+        "status": "degraded" if prose_orphan > 0 else "ok",
+        "total_pdf_chars": total,
+        "covered_pdf_chars": covered_chars,
+        "coverage_ratio": covered_chars / total if total else 0.0,
+        "prose_orphan_chars": prose_orphan,
+        "prose_orphan_ratio": prose_orphan / total if total else 0.0,
+        "inside_visual_orphan_chars": visual_orphan,
+        "inside_visual_orphan_ratio": visual_orphan / total if total else 0.0,
+        "orphan_line_count": prose_orphan_lines,
+        "inside_visual_orphan_line_count": visual_orphan_lines,
+        "applicable_pages": applicable_pages,
+        "worst_pages": [
+            {
+                "page": p["page"],
+                "total_pdf_chars": p["total_pdf_chars"],
+                "covered_pdf_chars": p["covered_pdf_chars"],
+                "prose_orphan_chars": p["prose_orphan_chars"],
+                "prose_orphan_ratio": p["prose_orphan_ratio"],
+            }
+            for p in worst
+        ],
+    }
 
 
 def pdf_lines_from_evidences(

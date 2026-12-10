@@ -37,7 +37,11 @@ from paperforge_ocr.association.figures.scoring import (
 )
 from paperforge_ocr.association.pairing.framework import run_pairing_passes
 from paperforge_ocr.association.pairing.state import OwnershipLedger, PairingState
-from paperforge_ocr.association.tables.scoring import score_table_match, table_has_rotated_content
+from paperforge_ocr.association.tables.scoring import (
+    asset_is_table_probability,
+    score_table_match,
+    table_has_rotated_content,
+)
 from paperforge_ocr.ir.schema import to_dict
 
 logger = logging.getLogger(__name__)
@@ -1103,6 +1107,74 @@ def _withdraw_table_asset(
     }
 
 
+def _continuous_cross_type_evidence(
+    fig: dict[str, Any],
+    table: dict[str, Any],
+    asset_id: tuple[int, str],
+    structured: list[dict[str, Any]] | None,
+) -> dict[str, Any] | None:
+    """Continuous figure-vs-table evidence for one contested asset (None without asset block)."""
+    if not structured:
+        return None
+    blocks = _blocks_by_key(structured)
+    page, asset_block_id = asset_id
+    asset = blocks.get((page, str(asset_block_id)))
+    if asset is None:
+        return None
+    height = float(asset.get("page_height", 0) or 0)
+    fig_page = int(fig.get("legend_page") or resource_page(fig) or 0)
+    figure_caption = blocks.get((fig_page, str(fig.get("legend_block_id", "")))) or fig
+    table_caption = blocks.get((resource_page(table) or 0, str(table.get("caption_block_id", "")))) or table
+    fig_text = str((figure_caption.get("text") if isinstance(figure_caption, dict) else "") or fig.get("text") or "")
+    tbl_text = str(
+        (table_caption.get("text") if isinstance(table_caption, dict) else "")
+        or table.get("caption_text")
+        or ""
+    )
+    fig_score = max(0.0, min(1.0, float((fig.get("match_score") or {}).get("score", 0.0) or 0.0)))
+    tbl_score = max(0.0, min(1.0, float((table.get("match_score") or {}).get("score", 0.0) or 0.0)))
+    fig_ev = fig_score
+    tbl_ev = tbl_score
+    if fig_text.strip().lower().startswith(("figure", "fig.", "fig ")):
+        fig_ev += 0.15
+    if tbl_text.strip().lower().startswith(("table", "extended data table", "extended table")):
+        tbl_ev += 0.15
+    raw_label = str(asset.get("raw_label") or "").lower()
+    role = str(asset.get("role") or "").lower()
+    if raw_label in {"table", "table_image"} or role in {"table_html", "table_asset"}:
+        tbl_ev += 0.25
+    if raw_label in {"chart", "figure", "figure_title"} or role == "figure_asset":
+        fig_ev += 0.20
+    hint = str(asset.get("asset_family_hint") or "")
+    if hint == "table_like":
+        tbl_ev += 0.20
+    elif hint == "figure_like":
+        fig_ev += 0.20
+    p_table = asset_is_table_probability(asset)
+    if p_table:
+        tbl_ev += 0.30 * p_table
+    for caption, is_table in ((figure_caption, False), (table_caption, True)):
+        gap = _edge_gap(caption if isinstance(caption, dict) else None, asset, height)
+        prox = 0.20 * max(0.0, 1.0 - gap / 0.25) if gap is not None else 0.0
+        xov = 0.0
+        cb = _block_bbox(caption if isinstance(caption, dict) else None)
+        ab = _block_bbox(asset)
+        if cb and ab:
+            overlap = max(0.0, min(cb[2], ab[2]) - max(cb[0], ab[0]))
+            denom = max(1e-6, min(cb[2] - cb[0], ab[2] - ab[0]))
+            xov = 0.15 * min(1.0, overlap / denom)
+        if is_table:
+            tbl_ev += prox + xov
+        else:
+            fig_ev += prox + xov
+    return {
+        "figure_evidence": round(fig_ev, 4),
+        "table_evidence": round(tbl_ev, 4),
+        "figure_gap": _edge_gap(figure_caption if isinstance(figure_caption, dict) else None, asset, height),
+        "table_gap": _edge_gap(table_caption if isinstance(table_caption, dict) else None, asset, height),
+    }
+
+
 def _cross_type_arbitration(
     fig: dict[str, Any],
     table: dict[str, Any],
@@ -1121,8 +1193,26 @@ def _cross_type_arbitration(
     table_caption = blocks.get((resource_page(table) or 0, str(table.get("caption_block_id", ""))))
     figure_gap = _edge_gap(figure_caption, asset, height)
     table_gap = _edge_gap(table_caption, asset, height)
+    cont = _continuous_cross_type_evidence(fig, table, asset_id, structured)
     if figure_gap is None or table_gap is None:
         return None
+    if cont is not None:
+        cont_evidence = {
+            "figure_evidence": cont["figure_evidence"],
+            "table_evidence": cont["table_evidence"],
+            "figure_gap": round(figure_gap, 4),
+            "table_gap": round(table_gap, 4),
+        }
+        if float(cont["table_evidence"]) > float(cont["figure_evidence"]) + 0.03:
+            return {
+                "page": page,
+                "block_id": str(asset_block_id),
+                "winner": "table",
+                "table_reassigned_to": None,
+                "evidence": cont_evidence,
+            }
+        if abs(float(cont["table_evidence"]) - float(cont["figure_evidence"])) <= 0.03:
+            return None
     close, far = 0.05, 0.12
     if not (min(figure_gap, table_gap) <= close and max(figure_gap, table_gap) >= far):
         return None
@@ -1316,7 +1406,15 @@ def _resolve_tie_winner(
     asset_id: tuple[int, str],
     structured: list[dict[str, Any]] | None,
 ) -> str:
-    """Deterministic tie-breaker when strengths & gap arbitration leave a tie (never dual-own)."""
+    """Continuous-evidence tie-breaker; defaults to figure only within epsilon 0.03."""
+    cont = _continuous_cross_type_evidence(fig, table, asset_id, structured)
+    if cont is not None:
+        diff = float(cont["table_evidence"]) - float(cont["figure_evidence"])
+        if diff > 0.03:
+            return "table"
+        if diff < -0.03:
+            return "figure"
+        return "figure"
     blocks = _blocks_by_key(structured) if structured else {}
     page, asset_block_id = asset_id
     asset = blocks.get((page, str(asset_block_id)))
@@ -1327,16 +1425,9 @@ def _resolve_tie_winner(
             return "table"
         if raw_label in {"image", "chart", "figure", "figure_title"}:
             return "figure"
-        height = float(asset.get("page_height", 0) or 0)
-        fig_cap = blocks.get((int(fig.get("legend_page") or resource_page(fig) or 0), str(fig.get("legend_block_id", ""))))
-        tbl_cap = blocks.get((resource_page(table) or 0, str(table.get("caption_block_id", ""))))
-        fgap = _edge_gap(fig_cap, asset, height)
-        tgap = _edge_gap(tbl_cap, asset, height)
-        if fgap is not None and tgap is not None and abs(fgap - tgap) > 1e-4:
-            return "figure" if fgap < tgap else "table"
     f_score = float((fig.get("match_score") or {}).get("score", 0.0) or 0.0)
     t_score = float((table.get("match_score") or {}).get("score", 0.0) or 0.0)
-    if abs(f_score - t_score) > 1e-4:
+    if abs(f_score - t_score) > 0.03:
         return "figure" if f_score >= t_score else "table"
     return "figure"
 
@@ -1376,7 +1467,46 @@ def resolve_media_asset_conflicts(
 
                 winner: str | None = None
                 resolution_record: dict[str, Any] | None = None
-                if table_strength > figure_strength:
+                cont = (
+                    _continuous_cross_type_evidence(fig, table, conflict_id, structured)
+                    if structured
+                    else None
+                )
+                cont_diff = (
+                    float(cont["table_evidence"]) - float(cont["figure_evidence"]) if cont else 0.0
+                )
+                if cont is not None and cont_diff > 0.03:
+                    winner = "table"
+                    resolution_record = {
+                        "page": conflict_id[0],
+                        "block_id": conflict_id[1],
+                        "winner": "table",
+                        "evidence": cont,
+                        "reason": "continuous_cross_type_evidence",
+                    }
+                elif cont is not None and cont_diff < -0.03:
+                    tie_fig = _cross_type_arbitration(
+                        fig, table, conflict_id, structured, figure_inventory, table_inventory
+                    )
+                    if tie_fig is not None and str(tie_fig.get("winner") or "") == "figure":
+                        winner = "figure"
+                        resolution_record = tie_fig
+                    else:
+                        winner = "figure"
+                        _withdraw_table_asset(
+                            table,
+                            old_block_id=conflict_id[1],
+                            evidence={"continuous_evidence": cont},
+                            reason="continuous_evidence_figure_wins",
+                        )
+                        resolution_record = {
+                            "page": conflict_id[0],
+                            "block_id": conflict_id[1],
+                            "winner": "figure",
+                            "evidence": cont,
+                            "reason": "continuous_cross_type_evidence",
+                        }
+                elif table_strength > figure_strength:
                     winner = "table"
                     resolution_record = {
                         "page": conflict_id[0],

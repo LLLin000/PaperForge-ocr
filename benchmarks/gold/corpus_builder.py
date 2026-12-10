@@ -40,6 +40,13 @@ from eval_migration_vs_legacy import (  # noqa: E402
 )
 
 from gold.manifest import file_sha256  # noqa: E402
+from gold.split_firewall import (  # noqa: E402
+    UNKNOWN_JOURNAL,
+    assign_split_by_journal_hash,
+    audit_split_isolation,
+    canonicalize_doi,
+    canonicalize_journal,
+)
 
 
 def _read_jsonl(path: Path) -> list[dict[str, Any]]:
@@ -56,8 +63,7 @@ def _read_jsonl(path: Path) -> list[dict[str, Any]]:
 
 
 def _normalize_journal(name: str | None) -> str:
-    s = re.sub(r"[^a-z0-9]+", " ", (name or "").lower()).strip()
-    return s or "unknown_journal"
+    return canonicalize_journal(name)
 
 
 def _load_journal_map(db_path: Path | None) -> dict[str, dict[str, Any]]:
@@ -72,6 +78,7 @@ def _load_journal_map(db_path: Path | None) -> dict[str, dict[str, Any]]:
             str(r[0]): {
                 "journal": _normalize_journal(r[1]),
                 "year": r[2],
+                "doi": canonicalize_doi(r[3]),
                 "has_doi": bool(r[3]),
             }
             for r in rows
@@ -185,31 +192,70 @@ def build_standard_visual_corpus(
     seed: int = 20261209,
 ) -> dict[str, Any]:
     """Build a journal-diverse, train-disjoint visual benchmark corpus across structural strata."""
-    # Exclude E1-train and SoM-train papers so there is zero training leakage
+    # Exclude E1-train and SoM-train papers (by key and DOI) so there is zero training leakage.
     excl_train: set[str] = set()
-    if e1_split_json and e1_split_json.is_file():
+    excl_records: list[dict[str, Any]] = []
+    excl_dois: set[str] = set()
+    exclusion_warnings: list[str] = []
+    e1_provided = bool(e1_split_json and e1_split_json.is_file())
+    som_provided = bool(som_labels_jsonl and som_labels_jsonl.is_file())
+    if not e1_provided:
+        exclusion_warnings.append("e1_split_json omitted or missing: E1-train exclusions not applied")
+    if not som_provided:
+        exclusion_warnings.append("som_labels_jsonl omitted or missing: SoM-train exclusions not applied")
+
+    def _add_excluded(raw: Any) -> None:
+        rec: dict[str, Any] = {}
+        if isinstance(raw, dict):
+            k = str(raw.get("key") or raw.get("paper_key") or "")
+            if "journal" in raw:
+                rec["journal"] = raw.get("journal")
+            if raw.get("doi"):
+                rec["doi"] = raw.get("doi")
+            if raw.get("pdf_sha256"):
+                rec["pdf_sha256"] = raw.get("pdf_sha256")
+        else:
+            k = str(raw)
+        if not k:
+            return
+        rec["key"] = k
+        excl_train.add(k)
+        excl_records.append(rec)
+        doi = canonicalize_doi(rec.get("doi"))
+        if doi:
+            excl_dois.add(doi)
+
+    if e1_provided:
+        assert e1_split_json is not None
         e1 = json.loads(e1_split_json.read_text(encoding="utf-8"))
         for item in e1.get("train") or ():
-            excl_train.add(str(item["key"] if isinstance(item, dict) else item))
-    if som_labels_jsonl and som_labels_jsonl.is_file():
+            _add_excluded(item)
+    if som_provided:
+        assert som_labels_jsonl is not None
         for rec in _read_jsonl(som_labels_jsonl):
             if rec.get("split") == "train" and rec.get("key"):
-                excl_train.add(str(rec["key"]))
+                _add_excluded(rec)
     # Also allow excluding holdout audit if desired via collect_excluded_keys helper
     _ = collect_excluded_keys
 
     base_papers: list[dict[str, Any]] = []
     base_keys: set[str] = set()
     base_journals: set[str] = set()
+    base_dois: set[str] = set()
     if base_corpus_json and base_corpus_json.is_file():
         base_obj = json.loads(base_corpus_json.read_text(encoding="utf-8"))
         for bp in base_obj.get("papers") or ():
             bp_copy = dict(bp)
             bp_copy.setdefault("split", "dev")
+            bp_copy["journal"] = canonicalize_journal(bp_copy.get("journal"))
+            if bp_copy["journal"] == UNKNOWN_JOURNAL:
+                bp_copy["split"] = "sealed_holdout"
+            if bp_copy.get("doi"):
+                bp_copy["doi"] = canonicalize_doi(bp_copy["doi"])
+                base_dois.add(str(bp_copy["doi"]))
             base_papers.append(bp_copy)
             base_keys.add(str(bp_copy["key"]))
-            if bp_copy.get("journal") and bp_copy["journal"] != "unknown_journal":
-                base_journals.add(str(bp_copy["journal"]))
+            base_journals.add(str(bp_copy["journal"]))
 
     db_pdf_map = build_db_pdf_map(db_path)
     jmap = _load_journal_map(db_path)
@@ -236,7 +282,10 @@ def build_standard_visual_corpus(
             continue
 
         jinfo = jmap.get(key, {})
-        journal = str(jinfo.get("journal") or "unknown_journal")
+        journal = canonicalize_journal(jinfo.get("journal"))
+        candidate_doi = canonicalize_doi(jinfo.get("doi"))
+        if candidate_doi and candidate_doi in excl_dois:
+            continue
         has_figs = any(p["n_fig"] >= 2 for p in page_profiles.values())
         has_tbls = any(p["n_tbl"] >= 1 for p in page_profiles.values())
         has_two_col = any(p["is_two_col"] for p in page_profiles.values())
@@ -259,6 +308,7 @@ def build_standard_visual_corpus(
             {
                 "key": key,
                 "journal": journal,
+                "doi": candidate_doi,
                 "year": jinfo.get("year"),
                 "raw_jsonl": str(raw_p),
                 "pdf_path": str(pdf_p),
@@ -286,6 +336,7 @@ def build_standard_visual_corpus(
     selected: list[dict[str, Any]] = []
     used_keys: set[str] = set(base_keys)
     used_journals: set[str] = set(base_journals)
+    used_dois: set[str] = set(base_dois)
     new_needed = max(0, target_papers - len(base_papers))
 
     # Boost priority for papers containing non-page-1 frontmatter, callout boxes, or backmatter declarations
@@ -303,7 +354,8 @@ def build_standard_visual_corpus(
             reverse=True,
         )
 
-    # Pass 1: enforce journal diversity (1 paper per distinct journal first, strictly disjoint from base_journals)
+    # Pass 1: enforce journal diversity (1 paper per distinct journal first, strictly disjoint from base_journals;
+    # UNKNOWN_JOURNAL is never exempt).
     for stratum, quota in quotas:
         count = 0
         scaled_quota = max(1, round(quota * (new_needed / max(1, target_papers))))
@@ -312,23 +364,33 @@ def build_standard_visual_corpus(
                 break
             if c["key"] in used_keys:
                 continue
-            if c["journal"] != "unknown_journal" and c["journal"] in used_journals:
+            if c["journal"] in used_journals:
+                continue
+            if c.get("doi") and c["doi"] in used_dois:
                 continue
             selected.append(c)
             used_keys.add(c["key"])
             used_journals.add(c["journal"])
+            if c.get("doi"):
+                used_dois.add(c["doi"])
             count += 1
 
-    # Pass 2: fill any remaining slots preferring unseen journals first
+    # Pass 2: fill remaining slots preferring unseen journals first. Journals already in the
+    # base corpus are never reused (their split is fixed); duplicate new journals share one
+    # journal-hash split, so they cannot straddle dev/sealed.
     if len(selected) < new_needed:
-        rem = [c for c in candidates if c["key"] not in used_keys]
+        rem = [c for c in candidates if c["key"] not in used_keys and c["journal"] not in base_journals]
         rem.sort(key=lambda c: (1 if c["journal"] not in used_journals else 0, rng.random()), reverse=True)
         for c in rem:
             if len(selected) >= new_needed:
                 break
+            if c.get("doi") and c["doi"] in used_dois:
+                continue
             selected.append(c)
             used_keys.add(c["key"])
             used_journals.add(c["journal"])
+            if c.get("doi"):
+                used_dois.add(c["doi"])
 
     # Pick structurally diverse target pages per selected paper (covering all archetypes!)
     archetype_priority = [
@@ -394,7 +456,7 @@ def build_standard_visual_corpus(
         pdf_sha = file_sha256(Path(c["pdf_path"]))
         raw_sha = file_sha256(Path(c["raw_jsonl"]))
         anon_id = "sha256:" + hashlib.sha256(f"{c['key']}:{pdf_sha}".encode()).hexdigest()[:16]
-        split_name = "sealed_holdout" if (base_papers or (c["journal"] not in base_journals and idx % 2 == 0)) else "dev"
+        split_name = assign_split_by_journal_hash(c["journal"])
 
         corpus_papers.append(
             {
@@ -402,6 +464,8 @@ def build_standard_visual_corpus(
                 "anon_id": anon_id,
                 "key": c["key"],
                 "journal": c["journal"],
+                "canonical_journal": c["journal"],
+                "doi": c.get("doi") or "",
                 "year": c["year"],
                 "split": split_name,
                 "primary_stratum": c["primary_stratum"],
@@ -423,6 +487,21 @@ def build_standard_visual_corpus(
                 }
             )
 
+    _dev_records = [p for p in corpus_papers if p.get("split", "dev") == "dev"]
+    _sealed_records = [p for p in corpus_papers if p.get("split") == "sealed_holdout"]
+    _internal_audit = audit_split_isolation(_dev_records, _sealed_records)
+    _excluded_audit = audit_split_isolation(excl_records, corpus_papers)
+    leakage_audit = {
+        "dev_vs_sealed": _internal_audit,
+        "excluded_train_vs_corpus": _excluded_audit,
+        "exclusion_inputs": {
+            "e1_split_json_provided": e1_provided,
+            "som_labels_jsonl_provided": som_provided,
+            "warnings": exclusion_warnings,
+        },
+        "passed": bool(_internal_audit["is_clean"] and _excluded_audit["is_clean"]),
+    }
+
     return {
         "schema_version": "1.1",
         "corpus_name": f"visual_conversion_standard_v{'2' if len(corpus_papers) > 36 else '1'}",
@@ -436,6 +515,7 @@ def build_standard_visual_corpus(
             "dev": sum(1 for p in corpus_papers if p.get("split", "dev") == "dev"),
             "sealed_holdout": sum(1 for p in corpus_papers if p.get("split") == "sealed_holdout"),
         },
+        "leakage_audit": leakage_audit,
         "papers": corpus_papers,
         "targets": target_pages_flat,
     }
@@ -470,6 +550,8 @@ def main(argv: list[str] | None = None) -> int:
         pages_per_paper=args.pages_per_paper,
         seed=args.seed,
     )
+    for _warn in corpus.get("leakage_audit", {}).get("exclusion_inputs", {}).get("warnings", []):
+        print(f"Warning: {_warn}", file=sys.stderr)
     args.output_json.parent.mkdir(parents=True, exist_ok=True)
     args.output_json.write_text(json.dumps(corpus, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     print(

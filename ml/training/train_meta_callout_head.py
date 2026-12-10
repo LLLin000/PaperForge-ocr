@@ -30,6 +30,12 @@ for p in (str(ML_DIR), str(REPO_ROOT / "src"), str(REPO_ROOT)):
     if p not in sys.path:
         sys.path.insert(0, p)
 
+from benchmarks.gold.split_firewall import (  # noqa: E402
+    UNKNOWN_JOURNAL,
+    assert_zero_leakage,
+    canonicalize_doi,
+    canonicalize_journal,
+)
 from common import (  # noqa: E402
     add_common_data_args,
     build_pdf_map,
@@ -71,8 +77,23 @@ def _read_jsonl(path: Path) -> list[dict[str, Any]]:
 
 
 def _normalize_journal(name: str | None) -> str:
-    s = re.sub(r"[^a-z0-9]+", " ", (name or "").lower()).strip()
-    return s or "unknown_journal"
+    return canonicalize_journal(name)
+
+
+def _journal_group(key: str, journal: str | None) -> str:
+    """CV group: canonical journal, or per-paper fallback when journal is unknown."""
+    canonical = canonicalize_journal(journal)
+    return canonical if canonical != UNKNOWN_JOURNAL else f"__unknown_paper__:{key}"
+
+
+def _e1_key_journal(item: Any, db_journals: dict[str, str]) -> tuple[str, str]:
+    if isinstance(item, dict):
+        key = str(item.get("key") or "")
+        raw = item.get("journal") if "journal" in item else None
+    else:
+        key, raw = str(item), None
+    journal = canonicalize_journal(raw) if raw is not None else db_journals.get(key, UNKNOWN_JOURNAL)
+    return key, journal
 
 
 _RE_NON_CALLOUT_OTHER = re.compile(
@@ -155,20 +176,34 @@ def collect_training_examples(
     gold_keys_all = set(paper_split.keys())
     dev_keys = {k for k, sp in paper_split.items() if sp == "dev"}
     sealed_keys = {k for k, sp in paper_split.items() if sp == "sealed_holdout"}
-    sealed_journals = {
-        _normalize_journal(p.get("journal"))
-        for p in (corpus.get("papers") or ())
-        if p.get("split") == "sealed_holdout" and p.get("journal")
-    } - {"unknown_journal"}
+    sealed_papers = [p for p in (corpus.get("papers") or ()) if p.get("split") == "sealed_holdout"]
+    sealed_journals = {canonicalize_journal(p.get("journal")) for p in sealed_papers}
+    sealed_records: list[dict[str, Any]] = []
+    for p in sealed_papers:
+        rec: dict[str, Any] = {"key": str(p.get("key") or ""), "journal": p.get("journal")}
+        if p.get("doi"):
+            rec["doi"] = canonicalize_doi(p.get("doi"))
+        if p.get("pdf_sha256"):
+            rec["pdf_sha256"] = p.get("pdf_sha256")
+        sealed_records.append(rec)
+    corpus_journals: dict[str, str] = {
+        str(p["key"]): canonicalize_journal(p.get("journal")) for p in (corpus.get("papers") or ())
+    }
 
     db_journals: dict[str, str] = {}
+    db_dois: dict[str, str] = {}
     if db_path and db_path.is_file():
         conn = sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True)
         try:
-            for r in conn.execute("SELECT zotero_key, journal FROM papers").fetchall():
+            for r in conn.execute("SELECT zotero_key, journal, doi FROM papers").fetchall():
                 db_journals[str(r[0])] = _normalize_journal(r[1])
+                db_dois[str(r[0])] = canonicalize_doi(r[2])
         finally:
             conn.close()
+    for rec in sealed_records:
+        doi_v = db_dois.get(str(rec["key"]))
+        if doi_v and "doi" not in rec:
+            rec["doi"] = doi_v
 
     gold_by_kp: dict[tuple[str, int], tuple[str, dict[str, Any]]] = {}
     for rec in _read_jsonl(gold_jsonl):
@@ -187,8 +222,8 @@ def collect_training_examples(
             if not k or pg <= 0:
                 continue
             assert k not in sealed_keys, f"Isolation violation: extra key {k} in sealed_holdout"
-            j = db_journals.get(k, "unknown_journal")
-            assert j == "unknown_journal" or j not in sealed_journals, (
+            j = db_journals.get(k, corpus_journals.get(k, UNKNOWN_JOURNAL))
+            assert j not in sealed_journals, (
                 f"Isolation violation: extra key {k} journal {j!r} overlaps sealed_holdout"
             )
             gold_by_kp[(k, pg)] = ("mined_gold", rec)
@@ -200,6 +235,7 @@ def collect_training_examples(
     texts: list[str] = []
     ys: list[int] = []
     groups: list[str] = []
+    used_paper_journals: dict[str, str] = {}
     src_counts: Counter[str] = Counter()
 
     # 1. Dual-VLM Consensus pages from DEV + journal-disjoint Mined Gold (fresh runtime spans + Blueprint)
@@ -261,19 +297,26 @@ def collect_training_examples(
         if not keep_idx:
             continue
         X_doc, txts_doc, _ = extract_meta_callout_features(seeded, bp, keep_idx)
+        _journal = db_journals.get(key, corpus_journals.get(key, UNKNOWN_JOURNAL))
+        used_paper_journals[key] = _journal
         for rk, y_val in enumerate(keep_y):
             X_list.append(X_doc[rk])
             texts.append(txts_doc[rk])
             ys.append(y_val)
-            groups.append(key)
+            groups.append(_journal_group(key, _journal))
             src_counts[f"{keep_src[rk]}:{META_CALLOUT_CLASSES[y_val]}"] += 1
 
     # 2. E1 Train Split ONLY (disjoint from all 72 visual benchmark papers)
     if e1_split_json.is_file():
         e1 = json.loads(e1_split_json.read_text(encoding="utf-8"))
         for p in e1.get("train") or ():
-            key = str(p["key"] if isinstance(p, dict) else p)
+            key, e1_journal = _e1_key_journal(p, db_journals)
             if key in gold_keys_all:
+                continue
+            if e1_journal in sealed_journals:
+                continue
+            _e1_doi = canonicalize_doi(p.get("doi")) if isinstance(p, dict) and p.get("doi") else db_dois.get(key, "")
+            if _e1_doi and any(r.get("doi") == _e1_doi for r in sealed_records):
                 continue
             bp_file = ocr_root / key / "structure" / "blocks.structured.jsonl"
             if not bp_file.is_file():
@@ -321,12 +364,21 @@ def collect_training_examples(
             if not keep_idx:
                 continue
             X_doc, txts_doc, _ = extract_meta_callout_features(rows, doc_bp, keep_idx)
+            used_paper_journals[key] = e1_journal
             for rk, y_val in enumerate(keep_y):
                 X_list.append(X_doc[rk])
                 texts.append(txts_doc[rk])
                 ys.append(y_val)
-                groups.append(key)
+                groups.append(_journal_group(key, e1_journal))
                 src_counts[f"e1_train:{META_CALLOUT_CLASSES[y_val]}"] += 1
+
+    _train_records: list[dict[str, Any]] = []
+    for _k, _j in used_paper_journals.items():
+        _rec: dict[str, Any] = {"key": _k, "journal": _j}
+        if db_dois.get(_k):
+            _rec["doi"] = db_dois[_k]
+        _train_records.append(_rec)
+    assert_zero_leakage(_train_records, sealed_records)
 
     return (
         np.asarray(X_list, dtype=np.float32),
@@ -391,8 +443,18 @@ def main(argv: list[str] | None = None) -> int:
         extra_gold_jsonl=args.extra_gold_jsonl,
         extra_adjudications_json=args.extra_adjudications_json,
     )
+    _corpus = json.loads(args.corpus_json.read_text(encoding="utf-8"))
+    _sealed_records_main = [
+        {"key": str(p.get("key") or ""), "journal": p.get("journal")}
+        for p in (_corpus.get("papers") or ())
+        if p.get("split") == "sealed_holdout"
+    ]
+    _train_journal_records = [
+        {"canonical_journal": g} for g in sorted(set(groups)) if not g.startswith("__unknown_paper__:")
+    ]
+    assert_zero_leakage(_train_journal_records, _sealed_records_main)
     print("Collected training samples:", src_counts)
-    print("Total shape:", X_struct.shape, "unique papers:", len(set(groups)))
+    print("Total shape:", X_struct.shape, "unique journal groups:", len(set(groups)))
 
     gkf = GroupKFold(n_splits=5)
     oof_preds = np.zeros(len(y), dtype=np.int64)
