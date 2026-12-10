@@ -13,6 +13,7 @@ from paperforge_ocr.voe.schema import (
     AssetRef,
     BlockOwnershipEntry,
     CaptionEdgeScore,
+    CaptionUnit,
     ChildTextRef,
     ObjectProfile,
     ObjectProvenance,

@@ -85,6 +85,7 @@ from paperforge_ocr.storage import (
     write_text_atomic,
 )
 from paperforge_ocr.voe.commit import commit_voe_graph_to_blocks
+from paperforge_ocr.voe.engine import run_voe_association
 from paperforge_ocr.voe.schema import PdfImageObj
 
 _EVIDENCE_CACHE_VERSION = "l2_evidence_cache_v2"
