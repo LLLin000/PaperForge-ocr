@@ -206,6 +206,36 @@ def _near_figure_media(block: dict[str, Any], page_blocks: list[dict[str, Any]],
                 return True
     return False
 
+_FOOTNOTE_ABBREV_MARKER_RE = re.compile(r"^(?:[*†‡§a-d]\s|NOTE\.|[A-Z]{2,6}\s*[=:,]\s)")
+
+
+def _near_asset_unnumbered_caption(
+    block: dict[str, Any], page_blocks: list[dict[str, Any]], pw: float, ph: float
+) -> bool:
+    text = str(block.get("block_content") or block.get("text") or "").strip()
+    if len(text) < 25 or _FOOTNOTE_ABBREV_MARKER_RE.match(text):
+        return False
+    rx0, ry0, rx1, _ry1 = norm_box(block, pw, ph)
+    rw = max(1e-6, rx1 - rx0)
+    near_media = False
+    table_above = False
+    for other in page_blocks:
+        if other is block:
+            continue
+        rl = str(other.get("raw_label") or other.get("block_label") or "").strip().lower()
+        ox0, _oy0, ox1, oy1 = norm_box(other, pw, ph)
+        ov = max(0.0, min(rx1, ox1) - max(rx0, ox0))
+        if ov / max(1e-6, min(rw, ox1 - ox0)) < 0.45:
+            continue
+        gap = ry0 - oy1
+        if not (-0.005 <= gap <= 0.055):
+            continue
+        if rl in {"chart", "image", "figure"}:
+            near_media = True
+        if rl == "table" or str(other.get("role") or "") == "table_html":
+            table_above = True
+    return near_media and not table_above
+
 
 def _heading_depth(text: str) -> int:
     m = _HEADING_NUM_DEPTH_RE.match(text.strip())
@@ -540,6 +570,12 @@ def assign_seed_role(
     if raw_label in {"footnote", "vision_footnote"}:
         if _FIG_DESC_OPEN_RE.match(text) and _near_figure_media(block, pblocks):
             return RoleAssignment("figure_caption", 0.88, ["footnote with figure opening near media"])
+        if raw_label == "vision_footnote" and _near_asset_unnumbered_caption(block, pblocks, pw, ph):
+            return RoleAssignment(
+                "figure_caption_candidate",
+                0.72,
+                ["near-asset unnumbered vision_footnote -> figure_caption_candidate"],
+            )
         return RoleAssignment("footnote", 0.72, [f"{raw_label} raw_label"])
 
     lower = text.lower().strip().rstrip(":")
@@ -621,13 +657,35 @@ def _reconcile_page_figure_table_contexts(pblocks: list[dict[str, Any]], pw: flo
             for tb in table_nums
         )
         near_tbl_above = False
+        matched_tbl: dict[str, Any] | None = None
         for tbl in tables:
             tx0, ty0, tx1, _ = norm_box(tbl, pw, ph)
             h_ov = max(0.0, min(rx1, tx1) - max(rx0, tx0))
             if (h_ov / min(rw, max(1e-6, tx1 - tx0))) >= 0.40 and -0.005 <= (ty0 - ry1) <= 0.035:
                 near_tbl_above = True
+                matched_tbl = tbl
                 break
-        if near_tbl_num or near_tbl_above:
+        is_running_header = ry1 <= 0.11 or (
+            ry0 <= 0.08 and len(txt) <= 45 and not has_table_prefix(txt)
+        )
+        has_explicit_cap_between = False
+        if matched_tbl is not None:
+            tx0, ty0, tx1, _ = norm_box(matched_tbl, pw, ph)
+            for tb in pblocks:
+                if tb is row or tb is matched_tbl:
+                    continue
+                if str(tb.get("role") or "") != "table_caption":
+                    continue
+                if not has_table_prefix(str(tb.get("text") or "").strip()):
+                    continue
+                bx0, _by0, bx1, by1 = norm_box(tb, pw, ph)
+                ov_tb = max(0.0, min(bx1, tx1) - max(bx0, tx0))
+                if ov_tb / max(1e-6, min(bx1 - bx0, tx1 - tx0)) < 0.40:
+                    continue
+                if by1 >= ry1 - 0.005 and -0.005 <= (ty0 - by1) <= 0.05:
+                    has_explicit_cap_between = True
+                    break
+        if near_tbl_num or (near_tbl_above and not is_running_header and not has_explicit_cap_between):
             row["role"] = "table_caption"
             row["seed_role"] = "table_caption"
             row["role_confidence"] = 0.90
@@ -649,6 +707,19 @@ def _reconcile_page_figure_table_contexts(pblocks: list[dict[str, Any]], pw: flo
                     break
 
 
+    for row in pblocks:
+        if str(row.get("raw_label") or "").lower() != "vision_footnote":
+            continue
+        if str(row.get("role") or "") not in {"footnote", "figure_caption_candidate"}:
+            continue
+        if _near_asset_unnumbered_caption(row, pblocks, pw, ph):
+            row["role"] = "figure_caption_candidate"
+            row["seed_role"] = "figure_caption_candidate"
+            row["role_confidence"] = 0.72
+            row["render_default"] = True
+            row.setdefault("evidence", []).append(
+                "near-asset unnumbered vision_footnote -> figure_caption_candidate"
+            )
 def _split_first_line_spans(
     row: dict[str, Any],
     first_ln: str,

@@ -55,6 +55,66 @@ _LIGATURE_MAP = {
 }
 
 _BACKFILL_OVERLAP_REJECT_THRESHOLD = 0.8
+_INK_FRACTION_THRESHOLD = 0.015
+
+
+def _page_rgb_array(doc_handle: Any, page_1based: int) -> Any:
+    """Render one page at 72 DPI as a NumPy RGB array; ``None`` when unavailable."""
+    if doc_handle is None:
+        return None
+    render = getattr(doc_handle, "render_page_rgb", None)
+    if not callable(render):
+        return None
+    try:
+        img = render(page_1based - 1, dpi=72.0)
+    except TypeError:
+        try:
+            img = render(page_1based - 1)
+        except Exception:
+            return None
+    except Exception:
+        return None
+    try:
+        import numpy as np
+    except Exception:
+        return None
+    if isinstance(img, np.ndarray):
+        return img
+    try:
+        rgb = img.convert("RGB") if hasattr(img, "convert") else img
+        return np.asarray(rgb)
+    except Exception:
+        return None
+
+
+def _ink_fraction(arr: Any, rect: tuple[float, float, float, float], pdf_w: float, pdf_h: float) -> float:
+    """Fraction of pixels in the PDF-point rect whose darkest channel is <235."""
+    if arr is None:
+        return 1.0
+    try:
+        h, w = int(arr.shape[0]), int(arr.shape[1])
+    except Exception:
+        return 1.0
+    if h <= 0 or w <= 0:
+        return 1.0
+    sx = w / pdf_w if pdf_w > 0 else 1.0
+    sy = h / pdf_h if pdf_h > 0 else 1.0
+    x0 = max(0, min(w, int(rect[0] * sx)))
+    y0 = max(0, min(h, int(rect[1] * sy)))
+    x1 = max(x0, min(w, int(rect[2] * sx + 0.999)))
+    y1 = max(y0, min(h, int(rect[3] * sy + 0.999)))
+    if x1 <= x0 or y1 <= y0:
+        return 0.0
+    crop = arr[y0:y1, x0:x1]
+    if crop.ndim == 3:
+        ink = crop[:, :, :3].min(axis=2) < 235
+    else:
+        ink = crop < 235
+    return float(ink.mean()) if ink.size else 0.0
+
+
+def _has_visible_ink(arr: Any, rect: tuple[float, float, float, float], pdf_w: float, pdf_h: float) -> bool:
+    return _ink_fraction(arr, rect, pdf_w, pdf_h) >= _INK_FRACTION_THRESHOLD
 
 
 def _open_handle(
@@ -656,6 +716,8 @@ def _strip_for_comparison(s: str) -> str:
 def _backfill_coverage_in_existing(backfill_text: str, existing_text: str) -> float:
     a = _strip_for_comparison(backfill_text)
     b = _strip_for_comparison(existing_text)
+    if len(a) >= 5 and a in b:
+        return 1.0
     if len(a) < 40 or len(a) < 5 or len(b) < 5:
         return 0.0
     n = 5
@@ -687,6 +749,36 @@ def backfill_missing_text_from_pdf(
     try:
         n_pages = doc_handle.page_count
         page_words_cache: dict[int, tuple[tuple[BBox, str], ...]] = {}
+        page_rgb_cache: dict[int, Any] = {}
+
+        def _cached_page_array(page_index: int) -> Any:
+            if page_index not in page_rgb_cache:
+                page_rgb_cache[page_index] = _page_rgb_array(doc_handle, page_index + 1)
+            return page_rgb_cache[page_index]
+
+        def _mark_ghost_box(blk: dict[str, Any]) -> None:
+            blk["_ocr_raw_status"] = "duplicate_ghost_box"
+            blk["_ocr_raw_error_type"] = "duplicate_ghost_box"
+            blk["render_default"] = False
+            blk["index_default"] = False
+
+        def _is_zero_ink(blk: dict[str, Any], pidx: int) -> bool:
+            bb_ = blk.get("bbox") or blk.get("block_bbox")
+            if not bb_ or len(bb_) < 4:
+                return False
+            pw_ = float(blk.get("page_width") or 0.0)
+            ph_ = float(blk.get("page_height") or 0.0)
+            if pw_ <= 0.0 or ph_ <= 0.0:
+                return False
+            try:
+                pdf_w_, pdf_h_ = doc_handle.page_size(pidx)
+            except Exception:
+                return False
+            r_ = _map_ocr_bbox_to_pdf_bbox(bb_, pw_, ph_, pdf_w_, pdf_h_)
+            if r_ is None:
+                return False
+            arr_ = _cached_page_array(pidx)
+            return arr_ is not None and not _has_visible_ink(arr_, (r_.x0, r_.y0, r_.x1, r_.y1), pdf_w_, pdf_h_)
 
         for block in raw_blocks:
             if str(block.get("raw_label") or "") not in TEXT_LIKE_RAW_LABELS:
@@ -711,8 +803,12 @@ def backfill_missing_text_from_pdf(
                     except Exception:
                         page_words_cache[page_index] = ()
                 if not page_words_cache[page_index]:
-                    block["_ocr_raw_status"] = "no_pdf_text_layer"
-                    block["_ocr_raw_error_type"] = "no_pdf_text_layer"
+                    if _is_zero_ink(block, page_index):
+                        _mark_ghost_box(block)
+                        block["_ocr_raw_error_type"] = "no_pdf_text_layer"
+                    else:
+                        block["_ocr_raw_status"] = "no_pdf_text_layer"
+                        block["_ocr_raw_error_type"] = "no_pdf_text_layer"
                     continue
             bb = block.get("bbox") or block.get("block_bbox")
             if not bb or len(bb) < 4:
@@ -773,9 +869,17 @@ def backfill_missing_text_from_pdf(
                     for other in same_page_existing
                 )
                 if overlaps:
-                    block["_ocr_raw_status"] = "missing_text_rejected"
-                    block["_ocr_raw_error_type"] = "backfill_overlaps_existing_text_block"
-                    block["_text_source"] = "pdf_text_layer_fallback_rejected"
+                    _arr = _cached_page_array(page_index) if doc_handle is not None else None
+                    if _arr is not None and not _has_visible_ink(
+                        _arr, (rect.x0, rect.y0, rect.x1, rect.y1), pdf_w, pdf_h
+                    ):
+                        _mark_ghost_box(block)
+                        block["_ocr_raw_error_type"] = "backfill_overlaps_existing_text_block"
+                        block["_text_source"] = "pdf_text_layer_fallback_rejected"
+                    else:
+                        block["_ocr_raw_status"] = "missing_text_rejected"
+                        block["_ocr_raw_error_type"] = "backfill_overlaps_existing_text_block"
+                        block["_text_source"] = "pdf_text_layer_fallback_rejected"
                 else:
                     block["_original_ocr_text"] = ""
                     block["text"] = text
@@ -784,12 +888,19 @@ def backfill_missing_text_from_pdf(
                     block["_ocr_raw_status"] = "missing_text_recovered"
                     block["_ocr_raw_error_type"] = "empty_text_with_pdf_evidence"
             else:
-                block["_ocr_raw_status"] = "missing_text_unrecovered"
-                if not all_words:
-                    block["_ocr_raw_error_type"] = "no_pdf_text_layer"
+                _arr = _cached_page_array(page_index) if doc_handle is not None else None
+                if _arr is not None and not _has_visible_ink(
+                    _arr, (rect.x0, rect.y0, rect.x1, rect.y1), pdf_w, pdf_h
+                ):
+                    _mark_ghost_box(block)
+                    block["_ocr_raw_error_type"] = "no_pdf_text_layer" if not all_words else "empty_text_with_pdf_evidence"
                 else:
-                    block["_ocr_raw_error_type"] = "empty_text_with_pdf_evidence"
-                    block["_text_error"] = "pdf_words_empty"
+                    block["_ocr_raw_status"] = "missing_text_unrecovered"
+                    if not all_words:
+                        block["_ocr_raw_error_type"] = "no_pdf_text_layer"
+                    else:
+                        block["_ocr_raw_error_type"] = "empty_text_with_pdf_evidence"
+                        block["_text_error"] = "pdf_words_empty"
     finally:
         if owns_handle:
             doc_handle.close()
@@ -801,6 +912,7 @@ def compute_pdf_native_text_coverage(
     page_evidences: Sequence[Any] | None,
     *,
     visual_bboxes_by_page: Mapping[Any, Any] | None = None,
+    doc_handle: Any = None,
 ) -> dict[str, Any]:
     """Zero-API inverse audit: PDF-native text geometrically covered by raw OCR blocks.
 
@@ -972,6 +1084,7 @@ def compute_pdf_native_text_coverage(
     prose_orphan = 0
     visual_orphan = 0
     prose_orphan_lines = 0
+    invisible_ghost = 0
     visual_orphan_lines = 0
     applicable_pages: list[int] = []
     per_page: list[dict[str, Any]] = []
@@ -1015,9 +1128,36 @@ def compute_pdf_native_text_coverage(
             if rect is not None:
                 visual_rects.append(rect)
         items: list[tuple[tuple[float, float, float, float], int]] = []
-        lines = _get(ev, "lines", None) or ()
-        if lines:
-            for ln in lines:
+        # Prefer word/span-level items over merged full-width lines: a merged
+        # left+right header line's midpoint falls in blank center space and
+        # would be a false orphan when left/right blocks cover it separately.
+        seen: set[tuple[Any, ...]] = set()
+        spans_by_block = _get(ev, "spans_by_block", None) or {}
+        span_values: list[Any] = []
+        if isinstance(spans_by_block, Mapping):
+            for vals in spans_by_block.values():
+                span_values.extend(list(vals or ()))
+        elif spans_by_block:
+            span_values.extend(list(spans_by_block))
+        if not span_values:
+            span_values = list(_get(ev, "spans", None) or ())
+        for sp in span_values:
+            text = str(_get(sp, "text", "") or "")
+            if not text.strip():
+                continue
+            bbox = _get(sp, "bbox", None)
+            if bbox is None:
+                bbox = _get(sp, "source_bbox_pdf", None)
+            rect = _to_pdf(bbox, pdf_w, pdf_h)
+            if rect is None:
+                continue
+            key = (text.strip(), rect)
+            if key in seen:
+                continue
+            seen.add(key)
+            items.append((rect, len(text.strip())))
+        if not items:
+            for ln in _get(ev, "lines", None) or ():
                 text = str(_get(ln, "text", "") or "")
                 if not text.strip():
                     continue
@@ -1028,30 +1168,6 @@ def compute_pdf_native_text_coverage(
                 if rect is None:
                     continue
                 items.append((rect, len(text.strip())))
-        else:
-            seen: set[tuple[Any, ...]] = set()
-            spans_by_block = _get(ev, "spans_by_block", None) or {}
-            span_values: list[Any] = []
-            if isinstance(spans_by_block, Mapping):
-                for vals in spans_by_block.values():
-                    span_values.extend(list(vals or ()))
-            else:
-                span_values.extend(list(spans_by_block or ()))
-            if not span_values:
-                span_values = list(_get(ev, "spans", None) or ())
-            for sp in span_values:
-                text = str(_get(sp, "text", "") or "")
-                if not text.strip():
-                    continue
-                bbox = _get(sp, "bbox", None)
-                rect = _to_pdf(bbox, pdf_w, pdf_h)
-                if rect is None:
-                    continue
-                key = (text.strip(), rect)
-                if key in seen:
-                    continue
-                seen.add(key)
-                items.append((rect, len(text.strip())))
 
         page_total = sum(n for _, n in items)
         if page_total <= 0:
@@ -1060,6 +1176,8 @@ def compute_pdf_native_text_coverage(
         page_covered = 0
         page_prose = 0
         page_visual = 0
+        page_ghost = 0
+        prose_candidates: list[tuple[tuple[float, float, float, float], int]] = []
         for rect, n_chars in items:
             total += n_chars
             if _covered(rect, raw_rects):
@@ -1070,6 +1188,19 @@ def compute_pdf_native_text_coverage(
                 visual_orphan_lines += 1
                 page_visual += n_chars
             else:
+                prose_candidates.append((rect, n_chars))
+        if prose_candidates and doc_handle is not None:
+            arr = _page_rgb_array(doc_handle, page)
+            for rect, n_chars in prose_candidates:
+                if arr is not None and not _has_visible_ink(arr, rect, pdf_w, pdf_h):
+                    invisible_ghost += n_chars
+                    page_ghost += n_chars
+                else:
+                    prose_orphan += n_chars
+                    prose_orphan_lines += 1
+                    page_prose += n_chars
+        else:
+            for _rect, n_chars in prose_candidates:
                 prose_orphan += n_chars
                 prose_orphan_lines += 1
                 page_prose += n_chars
@@ -1080,6 +1211,7 @@ def compute_pdf_native_text_coverage(
                 "covered_pdf_chars": page_covered,
                 "prose_orphan_chars": page_prose,
                 "inside_visual_orphan_chars": page_visual,
+                "invisible_ghost_chars": page_ghost,
                 "prose_orphan_ratio": (page_prose / page_total if page_total else 0.0),
             }
         )
@@ -1095,6 +1227,7 @@ def compute_pdf_native_text_coverage(
             "prose_orphan_ratio": 0.0,
             "inside_visual_orphan_chars": 0,
             "inside_visual_orphan_ratio": 0.0,
+            "invisible_ghost_chars": 0,
             "orphan_line_count": 0,
             "inside_visual_orphan_line_count": 0,
             "applicable_pages": [],
@@ -1113,6 +1246,8 @@ def compute_pdf_native_text_coverage(
         "prose_orphan_ratio": prose_orphan / total if total else 0.0,
         "inside_visual_orphan_chars": visual_orphan,
         "inside_visual_orphan_ratio": visual_orphan / total if total else 0.0,
+        "invisible_ghost_chars": invisible_ghost,
+        "invisible_ghost_ratio": (invisible_ghost / total if total else 0.0),
         "orphan_line_count": prose_orphan_lines,
         "inside_visual_orphan_line_count": visual_orphan_lines,
         "applicable_pages": applicable_pages,

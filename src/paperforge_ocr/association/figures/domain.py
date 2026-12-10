@@ -30,6 +30,34 @@ _SPLIT_CAPTION_PANEL_CONTINUATION_PATTERN = re.compile(
     r"\([a-zA-Z](?:\s*[-–—,]\s*[a-zA-Z])?\)\s+[A-Z])",
 )
 
+def _dominant_font_size(block: dict[str, Any]) -> float | None:
+    counts: dict[float, int] = {}
+    for sp in block.get("span_metadata") or []:
+        if not isinstance(sp, dict):
+            continue
+        sz = sp.get("size", sp.get("font_size"))
+        if sz is None:
+            continue
+        try:
+            sz_f = float(sz)
+        except (TypeError, ValueError):
+            continue
+        _sz_key = round(sz_f, 2)
+        counts[_sz_key] = counts.get(_sz_key, 0) + max(len(str(sp.get("text") or "").strip()), 1)
+    return max(counts, key=lambda k: counts[k]) if counts else None
+
+
+def _has_bold_italic_style(block: dict[str, Any]) -> bool:
+    for sp in block.get("span_metadata") or []:
+        if not isinstance(sp, dict):
+            continue
+        if sp.get("is_bold") or sp.get("is_italic"):
+            return True
+        font = str(sp.get("font") or "").lower()
+        if "bold" in font or "italic" in font or "oblique" in font:
+            return True
+    return False
+
 
 @dataclass
 class FigureCorpus:
@@ -174,6 +202,81 @@ class FigureCandidateIndex:
                 merged_continuations.add(idx)
 
         formal_legends = [leg for idx, leg in enumerate(filtered_formal) if idx not in merged_continuations]
+
+        # Split-caption continuation from non-formal blocks directly below a numbered caption.
+        _body_fs_cache: dict[int, float | None] = {}
+
+        def _page_body_fs(pg_no: int) -> float | None:
+            if pg_no not in _body_fs_cache:
+                sizes = sorted(
+                    s
+                    for b in corpus.blocks
+                    if resource_page(b) == pg_no
+                    and match_role(b) == "body_paragraph"
+                    and (s := _dominant_font_size(b)) is not None
+                )
+                _body_fs_cache[pg_no] = sizes[len(sizes) // 2] if sizes else None
+            return _body_fs_cache[pg_no]
+
+        _merged_obj_ids: set[int] = set()
+        for parent in list(formal_legends):
+            if extract_figure_number(str(parent.get("text", ""))) is None:
+                continue
+            pg = resource_page(parent) or 0
+            pbb = parent.get("bbox") or parent.get("block_bbox") or []
+            if len(pbb) < 4:
+                continue
+            ph = float(parent.get("page_height") or 1600.0)
+            max_gap = 0.025 * ph
+            min_gap = -0.005 * ph
+            fs_cap = _dominant_font_size(parent)
+            body_fs = _page_body_fs(pg)
+            cap_bold_italic = _has_bold_italic_style(parent)
+            cur_bottom = float(pbb[3])
+            cands = sorted(
+                (
+                    b
+                    for b in corpus.blocks
+                    if resource_page(b) == pg
+                    and b is not parent
+                    and not b.get("_split_caption_continuation_of")
+                    and match_role(b)
+                    in {"body_paragraph", "figure_caption", "figure_caption_candidate"}
+                ),
+                key=lambda b: float((b.get("bbox") or b.get("block_bbox") or [0, 0, 0, 0])[1]),
+            )
+            for cand in cands:
+                ctxt = str(cand.get("text") or "").strip()
+                if not ctxt or extract_figure_number(ctxt) is not None:
+                    continue
+                cbb = cand.get("bbox") or cand.get("block_bbox") or []
+                if len(cbb) < 4:
+                    continue
+                v_gap = float(cbb[1]) - cur_bottom
+                if v_gap > max_gap:
+                    break
+                if v_gap < min_gap:
+                    continue
+                h_ov = max(0.0, min(float(cbb[2]), float(pbb[2])) - max(float(cbb[0]), float(pbb[0])))
+                min_w = max(1e-6, min(float(cbb[2] - cbb[0]), float(pbb[2] - pbb[0])))
+                if h_ov / min_w < 0.55:
+                    continue
+                fs_next = _dominant_font_size(cand)
+                font_match = (
+                    fs_cap is not None
+                    and fs_next is not None
+                    and abs(fs_next - fs_cap) <= 0.6
+                    and (cap_bold_italic or (body_fs is not None and fs_cap < body_fs))
+                )
+                if not (ctxt[0].islower() or font_match):
+                    continue
+                parent["text"] = f"{str(parent.get('text', '')).rstrip()}\n{ctxt}"
+                parent.setdefault("_merged_caption_continuation_ids", []).append(cand.get("block_id"))
+                cand["_split_caption_continuation_of"] = parent.get("block_id")
+                _merged_obj_ids.add(id(cand))
+                cur_bottom = float(cbb[3])
+        if _merged_obj_ids:
+            formal_legends = [leg for leg in formal_legends if id(leg) not in _merged_obj_ids]
 
         for leg in formal_legends:
             text = str(leg.get("text", ""))

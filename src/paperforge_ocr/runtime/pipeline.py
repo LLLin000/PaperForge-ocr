@@ -680,6 +680,39 @@ def derive_document(
         doc_struct.abstract_span = build_document_abstract_span(final_rows)
         doc_struct.gate = evaluate_structural_gate(final_rows, abstract_span=doc_struct.abstract_span)
 
+        # Pixel-visible coverage needs the live handle: compute BEFORE close.
+        pdf_native_coverage: dict[str, Any] | None = None
+        if has_pdf and page_evidences:
+            visual_by_page: dict[int, list[Any]] = {}
+            for row in final_rows:
+                label = str(row.get("raw_label") or row.get("block_label") or "")
+                role = str(row.get("role") or "")
+                if row.get("_in_visual_container") or label in {"figure", "table", "image"} or role in {
+                    "figure_caption",
+                    "table_caption",
+                    "figure_image",
+                    "table_image",
+                }:
+                    rect = row.get("_container_bbox") or row.get("bbox") or row.get("block_bbox")
+                    if rect:
+                        pw = float(row.get("page_width") or 0.0)
+                        ph = float(row.get("page_height") or 0.0)
+                        if pw > 0 and ph > 0 and not isinstance(rect, BBox) and len(rect) >= 4:
+                            rect = BBox(
+                                float(rect[0]) / pw,
+                                float(rect[1]) / ph,
+                                float(rect[2]) / pw,
+                                float(rect[3]) / ph,
+                                CoordinateSpace.PAGE_NORMALIZED,
+                            )
+                        visual_by_page.setdefault(int(row.get("page") or 1), []).append(rect)
+            pdf_native_coverage = compute_pdf_native_text_coverage(
+                working_blocks,
+                page_evidences,  # type: ignore[arg-type]
+                visual_bboxes_by_page=visual_by_page or None,
+                doc_handle=doc_handle,
+            )
+
         # Close PDF handle & arbiter cleanly before staging materialization
         if hasattr(arbiter, "_pdf_doc") and arbiter._pdf_doc is doc_handle:
             arbiter._pdf_doc = None
@@ -739,36 +772,6 @@ def derive_document(
         )
 
         # 9. Quality (health, 6-indicator readiness, IR-native consistency audit)
-        pdf_native_coverage: dict[str, Any] | None = None
-        if has_pdf and page_evidences:
-            visual_by_page: dict[int, list[Any]] = {}
-            for row in final_rows:
-                label = str(row.get("raw_label") or row.get("block_label") or "")
-                role = str(row.get("role") or "")
-                if row.get("_in_visual_container") or label in {"figure", "table", "image"} or role in {
-                    "figure_caption",
-                    "table_caption",
-                    "figure_image",
-                    "table_image",
-                }:
-                    rect = row.get("_container_bbox") or row.get("bbox") or row.get("block_bbox")
-                    if rect:
-                        pw = float(row.get("page_width") or 0.0)
-                        ph = float(row.get("page_height") or 0.0)
-                        if pw > 0 and ph > 0 and not isinstance(rect, BBox) and len(rect) >= 4:
-                            rect = BBox(
-                                float(rect[0]) / pw,
-                                float(rect[1]) / ph,
-                                float(rect[2]) / pw,
-                                float(rect[3]) / ph,
-                                CoordinateSpace.PAGE_NORMALIZED,
-                            )
-                        visual_by_page.setdefault(int(row.get("page") or 1), []).append(rect)
-            pdf_native_coverage = compute_pdf_native_text_coverage(
-                working_blocks,
-                page_evidences,  # type: ignore[arg-type]
-                visual_bboxes_by_page=visual_by_page or None,
-            )
 
         health_dict = build_ocr_health(
             page_count=len(raw_doc.pages),

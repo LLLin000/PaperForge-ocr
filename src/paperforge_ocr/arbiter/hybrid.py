@@ -217,6 +217,10 @@ class OCRArbiter(Protocol):
     def score_caption_match_batch(
         self, page: int, items: list[tuple[dict[str, Any], list[dict[str, Any]]]], page_blocks: list[dict[str, Any]]
     ) -> list[float | None] | None: ...
+    def score_table_caption_match_batch(
+        self, page: int, pairs: list[tuple[dict[str, Any], dict[str, Any]]], page_blocks: list[dict[str, Any]]
+    ) -> list[float] | None: ...
+
 
     def score_inner_text_batch(
         self, page: int, text_blocks: list[dict[str, Any]], figure: dict[str, Any], page_blocks: list[dict[str, Any]]
@@ -293,6 +297,11 @@ class NoOpArbiter:
     def score_caption_match_group(
         self, page: int, legend: dict[str, Any], asset_blocks: list[dict[str, Any]], page_blocks: list[dict[str, Any]]
     ) -> float | None:
+        return None
+
+    def score_table_caption_match_batch(
+        self, page: int, pairs: list[tuple[dict[str, Any], dict[str, Any]]], page_blocks: list[dict[str, Any]]
+    ) -> list[float] | None:
         return None
 
     def score_inner_text_batch(
@@ -2029,6 +2038,22 @@ class HybridOCRArbiter:
             return None
         scores = self._score_pair_task_batch("caption_match", page, [(legend, a) for a in asset_blocks], page_blocks)
         return float(sum(scores) / len(scores)) if scores else None
+
+    def score_table_caption_match_batch(
+        self, page_num: int, pairs: list[tuple[dict[str, Any], dict[str, Any]]], page_blocks: list[dict[str, Any]]
+    ) -> list[float] | None:
+        # Symmetric table counterpart of caption_match; absent in v6 bundles -> zero overhead.
+        if self._bundle is None or self.mode == "off" or not pairs:
+            return None
+        store = self._bundle["store"]
+        if not (
+            "table_caption_match__geom_init" in store
+            or "table_caption_match__vis_init" in store
+            or "table_caption_match_geom__roots" in store
+            or "table_caption_match_vis__roots" in store
+        ):
+            return None
+        return self._score_pair_task_batch("table_caption_match", page_num, pairs, page_blocks)
 
     def _figure_asset_blocks(
         self, figure: dict[str, Any], page_blocks: list[dict[str, Any]], ref_block: dict[str, Any] | None = None

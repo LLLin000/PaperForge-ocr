@@ -105,6 +105,31 @@ _RE_NON_CALLOUT_OTHER = re.compile(
     re.I,
 )
 
+_RE_ZH_FM_STRUCTURED = re.compile(
+    r"(?:中图分类号|文献标志码|文章编号|作者简介|通信作者|基金项目|"
+    r"【\s*(?:关键词|关键字|key\s*words?|keywords?)\s*】|"
+    r"(?:关键词|关键字|key\s*words?|keywords?)\s*[:：])",
+    re.I,
+)
+_RE_ZH_FM_NOISE = re.compile(r"(?:收稿日期|修回日期|接受日期|出版日期|版权所有|开放获取|论文出版信息)")
+
+
+def _chinese_frontmatter_label(text: str, page: int = 1, zone: str = "FRONTMATTER") -> str | None:
+    """Map Chinese/bilingual p1 frontmatter cues to meta labels (never ``callout_box``)."""
+    if int(page or 0) != 1 or str(zone or "").upper() != "FRONTMATTER":
+        return None
+    txt = str(text or "").strip()
+    if not txt:
+        return None
+    if _RE_ZH_FM_NOISE.search(txt):
+        return "meta_noise"
+    if _RE_ZH_FM_STRUCTURED.search(txt):
+        return "meta_structured"
+    # Bilingual ``Title // Author`` frontmatter blocks.
+    if "//" in txt and len(txt) >= 8:
+        return "meta_structured"
+    return None
+
 
 def _map_gold_consensus_label(
     gt_role: str,
@@ -117,6 +142,9 @@ def _map_gold_consensus_label(
     if not txt:
         return None
     rl = str(blk.get("raw_label") or "").lower()
+    fm_label = _chinese_frontmatter_label(txt, page=int(blk.get("page") or 1), zone=zone)
+    if fm_label is not None and gt_role in ("callout_box", "frontmatter_meta", "other"):
+        return fm_label
     if gt_role == "body_or_formula":
         return "body_prose"
     if gt_role == "heading":
@@ -142,7 +170,10 @@ def _map_gold_consensus_label(
     return None
 
 
-def _map_e1_role(role: str) -> str | None:
+def _map_e1_role(role: str, text: str = "", *, page: int = 1, zone: str = "FRONTMATTER") -> str | None:
+    fm_label = _chinese_frontmatter_label(text, page=page, zone=zone) if text else None
+    if fm_label is not None and role not in ("body_paragraph", "abstract_body", "backmatter_body", "display_formula"):
+        return fm_label
     if role in ("body_paragraph", "abstract_body", "backmatter_body", "display_formula"):
         return "body_prose"
     if role in ("authors", "affiliation", "email", "correspondence", "doi", "keywords"):
@@ -385,7 +416,7 @@ def collect_training_examples(
                 txt = str(blk.get("text") or "").strip()
                 if not txt:
                     continue
-                mapped = _map_e1_role(str(blk.get("role") or ""))
+                mapped = _map_e1_role(str(blk.get("role") or ""), txt, page=int(blk.get("page") or 1), zone=doc_bp.macro_zone_for(blk))
                 if mapped is None:
                     continue
                 if mapped == "body_prose":
@@ -397,7 +428,7 @@ def collect_training_examples(
                     head_idx.append(idx)
                 elif mapped == "meta_noise":
                     # Only include E1 frontmatter_noise when text matches genuine publisher boilerplate (avoid dirty author silver labels).
-                    if _RE_NOISE_FM.search(txt):
+                    if _RE_NOISE_FM.search(txt) or _RE_ZH_FM_NOISE.search(txt):
                         keep_idx.append(idx)
                         keep_y.append(_CLS_TO_ID["meta_noise"])
                 elif mapped == "callout_box":
