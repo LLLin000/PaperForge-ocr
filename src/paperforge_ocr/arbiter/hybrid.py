@@ -503,6 +503,61 @@ def _numpy_mlp_predict_proba(prefix: str, store: dict[str, Any], X: Any) -> Any:
     return ex / np.sum(ex, axis=1, keepdims=True)
 
 
+def apply_mc_neighborhood_stacker_numpy(
+    probs: Any,
+    seq_ids: Any,
+    container_ids: Any = None,
+    *,
+    coef: Any,
+    intercept: Any,
+    mean: Any = None,
+    scale: Any = None,
+) -> Any:
+    """Pure-NumPy ``seam1_meta_callout`` neighborhood stacker (v6).
+
+    Builds the exact ``[own, prev, next, container_mean]`` matrix used by
+    ``train_meta_callout_head.build_neighborhood_stack_features`` (rows must
+    be in reading order; prev/next fall back to own probs at sequence edges;
+    container mean defaults to the sequence group), optionally standardizes
+    it, then applies ``softmax(X @ coef.T + intercept)`` with a numerically
+    stable softmax. Matches sklearn ``LogisticRegression.predict_proba``.
+    """
+    import numpy as np
+
+    p = np.asarray(probs, dtype=np.float64)
+    if p.ndim == 1:
+        p = p.reshape(-1, 1)
+    coef_arr = np.asarray(coef, dtype=np.float64)
+    if coef_arr.ndim == 1:
+        coef_arr = coef_arr.reshape(1, -1)
+    intercept_arr = np.asarray(intercept, dtype=np.float64).ravel()
+    n_rows, n_cls = p.shape
+    if n_rows == 0:
+        return np.zeros((0, int(coef_arr.shape[0])), dtype=np.float64)
+    seq_list = [str(s) for s in list(seq_ids)]
+    cont_list = [str(c) for c in list(container_ids)] if container_ids is not None else list(seq_list)
+    cont_sum: dict[str, Any] = {}
+    cont_cnt: dict[str, int] = {}
+    for i_c in range(n_rows):
+        key_c = cont_list[i_c]
+        cont_sum[key_c] = p[i_c].copy() if key_c not in cont_sum else cont_sum[key_c] + p[i_c]
+        cont_cnt[key_c] = cont_cnt.get(key_c, 0) + 1
+    feats = np.zeros((n_rows, 4 * n_cls), dtype=np.float32)
+    for i_r in range(n_rows):
+        prev_i = i_r - 1 if i_r > 0 and seq_list[i_r - 1] == seq_list[i_r] else i_r
+        next_i = i_r + 1 if n_rows > i_r + 1 and seq_list[i_r + 1] == seq_list[i_r] else i_r
+        cont_mean = cont_sum[cont_list[i_r]] / max(1, cont_cnt[cont_list[i_r]])
+        feats[i_r] = np.concatenate([p[i_r], p[prev_i], p[next_i], cont_mean]).astype(np.float32)
+    x_feats = feats.astype(np.float64)
+    if mean is not None and scale is not None:
+        scale_arr = np.asarray(scale, dtype=np.float64).ravel()
+        x_feats = (x_feats - np.asarray(mean, dtype=np.float64).ravel()) / np.where(scale_arr == 0, 1.0, scale_arr)
+    logits = x_feats @ coef_arr.T + intercept_arr
+    logits = logits - np.max(logits, axis=1, keepdims=True)
+    ex = np.exp(logits)
+    return ex / np.sum(ex, axis=1, keepdims=True)
+
+
 def _numpy_lgbm_predict_proba(prefix: str, store: dict[str, Any], X: Any) -> Any:
     import numpy as np
 
@@ -2416,17 +2471,59 @@ class HybridOCRArbiter:
                 return
             mc_vocab = {str(t): idx for idx, t in enumerate(store["seam1_mc_vocab_terms"].tolist())}
             X_mc_struct, mc_texts, _ = extract_meta_callout_features(structured_blocks, bp, mc_indices)
-            mc_expected = int(store["seam1_meta_callout__mean"].shape[0]) - int(
+            expected_mc_struct = int(store["seam1_meta_callout__mean"].shape[0]) - int(
                 store["seam1_mc_svd_components"].shape[0]
             )
-            if X_mc_struct.shape[1] > mc_expected:
-                X_mc_struct = X_mc_struct[:, :mc_expected]
+            if expected_mc_struct > X_mc_struct.shape[1]:
+                # v6 (93-dim) bundle: append 28-dim L2 vector/visual features.
+                # Layouts are cached on the arbiter, so no extra PDF scans.
+                _mc_pages = sorted({int(structured_blocks[i].get("page") or 1) for i in mc_indices})
+                vlayouts_by_page = {pg: self.get_page_vector_layout(pg) for pg in _mc_pages}
+                X_vec = extract_callout_vector_visual_features(
+                    structured_blocks, bp, mc_indices, vlayouts_by_page=vlayouts_by_page
+                )
+                X_mc_struct = np.hstack([X_mc_struct, X_vec])
+            if X_mc_struct.shape[1] > expected_mc_struct:
+                X_mc_struct = X_mc_struct[:, :expected_mc_struct]
+            elif expected_mc_struct > X_mc_struct.shape[1]:
+                X_mc_struct = np.hstack(
+                    [
+                        X_mc_struct,
+                        np.zeros(
+                            (X_mc_struct.shape[0], expected_mc_struct - X_mc_struct.shape[1]),
+                            dtype=np.float32,
+                        ),
+                    ]
+                )
             X_mc_lex = _tfidf_svd_transform(
                 mc_texts, mc_vocab, store["seam1_mc_idf"], store["seam1_mc_svd_components"]
             )
             mc_probs = _numpy_mlp_predict_proba(
                 "seam1_meta_callout", store, np.hstack([X_mc_struct, X_mc_lex])
             )
+            # v6 trained neighborhood stacker replaces ad-hoc pooling/smoothing below.
+            _mc_stacker_applied = False
+            if "seam1_mc_stack_coef" in store and "seam1_mc_stack_intercept" in store:
+                _seq_ids_mc = [str(int(structured_blocks[i].get("page") or 1)) for i in mc_indices]
+                _container_ids_mc: list[str] = []
+                for _bi in mc_indices:
+                    _b = structured_blocks[_bi]
+                    _pg = str(int(_b.get("page") or 1))
+                    _cbb = _b.get("_container_bbox")
+                    if isinstance(_cbb, (list, tuple)) and len(_cbb) >= 4:
+                        _container_ids_mc.append(f"{_pg}:{tuple(round(float(v), 1) for v in _cbb[:4])}")
+                    else:
+                        _container_ids_mc.append(_pg)
+                mc_probs = apply_mc_neighborhood_stacker_numpy(
+                    mc_probs,
+                    _seq_ids_mc,
+                    _container_ids_mc,
+                    coef=store["seam1_mc_stack_coef"],
+                    intercept=store["seam1_mc_stack_intercept"],
+                    mean=store["seam1_mc_stack_mean"] if "seam1_mc_stack_mean" in store else None,
+                    scale=store["seam1_mc_stack_scale"] if "seam1_mc_stack_scale" in store else None,
+                )
+                _mc_stacker_applied = True
 
             # Container-level pooling for shared VectorRect visual boxes
             vgroups: dict[tuple[int, tuple[float, ...]], list[int]] = defaultdict(list)
@@ -2437,7 +2534,7 @@ class HybridOCRArbiter:
                     pg = int(b.get("page") or 1)
                     vgroups[(pg, tuple(round(float(x), 1) for x in cbb[:4]))].append(row_k)
             for grp_rows in vgroups.values():
-                if len(grp_rows) >= 2:
+                if len(grp_rows) >= 2 and not _mc_stacker_applied:
                     mean_p = np.mean(mc_probs[grp_rows], axis=0)
                     for rk in grp_rows:
                         mc_probs[rk] = 0.60 * mc_probs[rk] + 0.40 * mean_p
@@ -2487,7 +2584,7 @@ class HybridOCRArbiter:
 
             smoothed_rows: dict[int, Any] = {}
             for run in runs:
-                if len(run) < 2:
+                if 2 > len(run) or _mc_stacker_applied:
                     continue
                 L = len(run)
                 for pos, rk in enumerate(run):

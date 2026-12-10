@@ -50,6 +50,7 @@ from export_arbiter_bundle import (  # noqa: E402
 
 from paperforge_ocr.arbiter.hybrid import (  # noqa: E402
     META_CALLOUT_CLASSES,
+    apply_mc_neighborhood_stacker_numpy,
     extract_callout_vector_visual_features,
     extract_meta_callout_features,
 )
@@ -626,7 +627,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--include-vector-features",
         action="store_true",
-        help="Append 28-dim L2 vector-enclosure/visual callout features (research mode; incompatible with --write-bundle until inference wiring ships).",
+        help="Append 28-dim L2 vector-enclosure/visual callout features (93-dim v6 struct when exported).",
     )
     parser.add_argument(
         "--use-neighborhood-stacking",
@@ -634,11 +635,6 @@ def main(argv: list[str] | None = None) -> int:
         help="Train a 2nd-stage [own,prev,next,container] stacker strictly inside each GroupKFold fold (inner-CV OOF probs) for fold-honest OOF.",
     )
     args = parser.parse_args(argv)
-    if args.include_vector_features and args.write_bundle:
-        parser.error(
-            "--include-vector-features widens the struct dim beyond the shipped 65-dim v5 contract; "
-            "refusing --write-bundle until inference-side wiring ships."
-        )
 
     _collected = collect_training_examples(
         ocr_root=args.vault_ocr_dir,
@@ -689,9 +685,14 @@ def main(argv: list[str] | None = None) -> int:
 
     gkf = GroupKFold(n_splits=5)
     oof_preds = np.zeros(len(y), dtype=np.int64)
+    oof_base_probs = (
+        np.full((len(y), n_classes_mc), np.nan, dtype=np.float64) if args.use_neighborhood_stacking else None
+    )
     for fold, (tr_idx, va_idx) in enumerate(gkf.split(X_struct, y, groups), 1):
         if args.use_neighborhood_stacking and seq_ids_all is not None:
             va_probs_stack = _base_proba(tr_idx, va_idx, 42 + fold)
+            if oof_base_probs is not None:
+                oof_base_probs[va_idx] = va_probs_stack
             tr_groups_stack = [groups[int(i)] for i in tr_idx]
             inner_probs_stack = np.full((len(tr_idx), n_classes_mc), np.nan, dtype=np.float64)
             if len(set(tr_groups_stack)) >= 3:
@@ -745,8 +746,6 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     if args.write_bundle:
-        if args.use_neighborhood_stacking:
-            print("Note: neighborhood stacker affects OOF evaluation only; exported bundle remains the base MLP (inference keeps heuristic smoothing).")
         bal = _oversample_balanced_indices(y, seed=42)
         tfidf_f = TfidfVectorizer(max_features=1200, ngram_range=(1, 2), sublinear_tf=True, min_df=2)
         svd_f = TruncatedSVD(n_components=24, random_state=42)
@@ -761,6 +760,13 @@ def main(argv: list[str] | None = None) -> int:
         manifest_path = models_dir / "manifest.json"
         with np.load(str(npz_path), allow_pickle=False) as arc:
             store = {k: arc[k] for k in arc.files}
+        for _stale_key in (
+            "seam1_mc_stack_coef",
+            "seam1_mc_stack_intercept",
+            "seam1_mc_stack_mean",
+            "seam1_mc_stack_scale",
+        ):
+            store.pop(_stale_key, None)
 
         pack_mlp_arrays("seam1_meta_callout", sc_f, mlp_f, store)
         vocab_items = sorted(tfidf_f.vocabulary_.items(), key=lambda kv: kv[1])
@@ -768,6 +774,50 @@ def main(argv: list[str] | None = None) -> int:
         store["seam1_mc_idf"] = tfidf_f.idf_.astype(np.float32)
         store["seam1_mc_svd_components"] = svd_f.components_.astype(np.float32)
         store["seam1_mc_struct_dim"] = np.array([X_struct.shape[1]], dtype=np.int32)
+        # Final stacker: trained on honest outer GroupKFold OOF base probs.
+        # Trained unscaled (matching in-fold CV), so no scaler arrays are packed;
+        # hybrid.py applies a scaler only when mean/scale keys are present.
+        use_stacker = False
+        stack_parity_diff = 0.0
+        if (
+            args.use_neighborhood_stacking
+            and oof_base_probs is not None
+            and seq_ids_all is not None
+            and bool(np.isfinite(oof_base_probs).all())
+        ):
+            final_stacker = train_neighborhood_stacker(oof_base_probs, y, seq_ids_all, container_ids_all)
+            if final_stacker is not None:
+                coef_src = np.asarray(final_stacker.coef_, dtype=np.float64)
+                if coef_src.ndim == 1:
+                    coef_src = coef_src.reshape(1, -1)
+                intercept_src = np.asarray(final_stacker.intercept_, dtype=np.float64).ravel()
+                classes_src = [int(c) for c in getattr(final_stacker, "classes_", range(coef_src.shape[0]))]
+                coef_full = np.zeros((n_classes_mc, 4 * n_classes_mc), dtype=np.float64)
+                intercept_full = np.full((n_classes_mc,), -30.0, dtype=np.float64)
+                if coef_src.shape[0] == 1 and len(classes_src) == 2:
+                    coef_full[classes_src[1]] = coef_src[0]
+                    intercept_full[classes_src[1]] = intercept_src[0]
+                    coef_full[classes_src[0]] = -coef_src[0]
+                    intercept_full[classes_src[0]] = -intercept_src[0]
+                else:
+                    for _j, _cls in enumerate(classes_src):
+                        coef_full[_cls] = coef_src[_j]
+                        intercept_full[_cls] = intercept_src[_j]
+                store["seam1_mc_stack_coef"] = coef_full.astype(np.float32)
+                store["seam1_mc_stack_intercept"] = intercept_full.astype(np.float32)
+                _sk_stack_probs = apply_neighborhood_stacker(
+                    final_stacker, oof_base_probs, seq_ids_all, container_ids_all, n_classes=n_classes_mc
+                )
+                _np_stack_probs = apply_mc_neighborhood_stacker_numpy(
+                    oof_base_probs,
+                    seq_ids_all,
+                    container_ids_all,
+                    coef=store["seam1_mc_stack_coef"],
+                    intercept=store["seam1_mc_stack_intercept"],
+                )
+                stack_parity_diff = float(np.max(np.abs(_sk_stack_probs - _np_stack_probs))) if len(y) else 0.0
+                assert 1e-4 > stack_parity_diff, f"seam1_mc stacker numpy parity drift: {stack_parity_diff}"
+                use_stacker = True
 
         p_np = numpy_mlp_predict_proba("seam1_meta_callout", store, X_tr[: min(256, len(X_tr))])
         p_sk = mlp_f.predict_proba(sc_f.transform(X_tr[: min(256, len(X_tr))]))
@@ -776,11 +826,19 @@ def main(argv: list[str] | None = None) -> int:
 
         np.savez_compressed(str(npz_path), **store)
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        manifest["bundle_version"] = "2026.12.09-v5-meta-callout-seq"
+        manifest["bundle_version"] = (
+            "2026.12.10-v6-vec-stack"
+            if (args.include_vector_features or args.use_neighborhood_stacking)
+            else "2026.12.09-v5-meta-callout-seq"
+        )
+        manifest["seam1_meta_callout_stacker"] = bool(use_stacker)
         manifest["files"]["ocr_arbiter_heads.npz"] = {
             "size_bytes": npz_path.stat().st_size,
             "sha256": sha256_file(npz_path),
         }
+        manifest["total_size_kb"] = round(
+            sum(int(v.get("size_bytes") or 0) for v in manifest["files"].values()) / 1024.0, 1
+        )
         manifest.setdefault("feature_dims", {})["seam1_meta_callout_struct"] = int(X_struct.shape[1])
         manifest["feature_dims"]["seam1_meta_callout_svd"] = int(svd_f.components_.shape[0])
         manifest.setdefault("unseen_journal_metrics", {})["seam1_meta_callout_oof"] = {
@@ -791,6 +849,7 @@ def main(argv: list[str] | None = None) -> int:
                 if k in META_CALLOUT_CLASSES
             },
             "numpy_parity_max_diff": round(max_diff, 6),
+            "stacker_numpy_parity_max_diff": round(stack_parity_diff, 6),
         }
         manifest_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         print(f"Updated arbiter bundle ({npz_path.name}, parity={max_diff:.2e}) -> {manifest_path}")

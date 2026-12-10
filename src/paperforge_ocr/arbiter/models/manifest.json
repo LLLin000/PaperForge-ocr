@@ -1,17 +1,17 @@
 {
   "schema_version": 1,
-  "bundle_version": "2026.12.09-v5-meta-callout-seq",
+  "bundle_version": "2026.12.10-v6-vec-stack",
   "files": {
     "mobilenetv3_small_s16.onnx": {
       "size_bytes": 1137523,
       "sha256": "7f2884c50281511216a8f3b83707e8c2520661943977cc6237e8d0c423e292ca"
     },
     "ocr_arbiter_heads.npz": {
-      "size_bytes": 783811,
-      "sha256": "e4a89b119120d1c1aa85f9fe956b76f58f7df7f8f838096044b3b53b71568a11"
+      "size_bytes": 791759,
+      "sha256": "7cee536b72f85387397f07d861fb8a78430f9cb204fc36e59da28530836dcdc9"
     }
   },
-  "total_size_kb": 1729.7,
+  "total_size_kb": 1884.1,
   "feature_dims": {
     "seam1_role_struct": 51,
     "seam1_role_svd": 32,
@@ -24,7 +24,7 @@
     "asset_real_fig_vis_total": 30,
     "asset_is_table_geom": 14,
     "asset_is_table_vis_total": 30,
-    "seam1_meta_callout_struct": 65,
+    "seam1_meta_callout_struct": 93,
     "seam1_meta_callout_svd": 24
   },
   "training_corpus": {
@@ -111,35 +111,37 @@
       "numpy_parity_max_diff": 0.0
     },
     "seam1_meta_callout_oof": {
-      "macro_f1": 0.8973,
+      "macro_f1": 0.9015,
       "per_class": {
         "body_prose": {
-          "precision": 0.9664,
-          "recall": 0.9664,
-          "f1-score": 0.9664
+          "precision": 0.9684,
+          "recall": 0.9698,
+          "f1-score": 0.9691
         },
         "meta_structured": {
-          "precision": 0.913,
-          "recall": 0.9094,
-          "f1-score": 0.9112
+          "precision": 0.9118,
+          "recall": 0.9118,
+          "f1-score": 0.9118
         },
         "meta_noise": {
-          "precision": 0.918,
-          "recall": 0.8615,
-          "f1-score": 0.8889
+          "precision": 0.9,
+          "recall": 0.8438,
+          "f1-score": 0.871
         },
         "callout_box": {
-          "precision": 0.7808,
-          "recall": 0.7808,
-          "f1-score": 0.7808
+          "precision": 0.8626,
+          "recall": 0.774,
+          "f1-score": 0.8159
         },
         "heading": {
-          "precision": 0.9347,
-          "recall": 0.9435,
-          "f1-score": 0.9391
+          "precision": 0.9229,
+          "recall": 0.957,
+          "f1-score": 0.9396
         }
       },
-      "numpy_parity_max_diff": 0.0
+      "numpy_parity_max_diff": 0.0,
+      "stacker_numpy_parity_max_diff": 0.0
     }
-  }
+  },
+  "seam1_meta_callout_stacker": true
 }
