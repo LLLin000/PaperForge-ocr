@@ -179,6 +179,11 @@ class PyMuPDFDocumentHandle:
         # ponytail: PyMuPDF backend intentionally returns no VOE image evidence in Phase 1 (pdfium is primary).
         return ()
 
+    def extract_page_vectors_and_images(
+        self, page_index: int
+    ) -> tuple[PageVectorLayout, tuple[PdfImageObj, ...]]:
+        return (self.extract_page_vectors(page_index), self.extract_page_images(page_index))
+
     def extract_native_hints(self) -> PdfNativeHints:
         n_pgs = len(self._doc)
         if n_pgs <= 0:

@@ -76,23 +76,35 @@ def _inter(a: _Rect, b: _Rect) -> _Rect | None:
 
 
 def _union_area(rects: Sequence[_Rect]) -> float:
-    """Exact union area via coordinate compression (rects are few per page)."""
-    rects = [r for r in rects if _area(r) > 0.0]
-    if not rects:
+    """Exact union area via X-sweep + merged Y-intervals (O(N^2), sub-ms)."""
+    valid = [r for r in rects if r[2] > r[0] and r[3] > r[1]]
+    if not valid:
         return 0.0
-    xs = sorted({r[0] for r in rects} | {r[2] for r in rects})
-    ys = sorted({r[1] for r in rects} | {r[3] for r in rects})
+    if len(valid) == 1:
+        return _area(valid[0])
+    xs = sorted({r[0] for r in valid} | {r[2] for r in valid})
     total = 0.0
     for i in range(len(xs) - 1):
-        for j in range(len(ys) - 1):
-            cx0, cx1, cy0, cy1 = xs[i], xs[i + 1], ys[j], ys[j + 1]
-            if cx1 <= cx0 or cy1 <= cy0:
-                continue
-            mx, my = (cx0 + cx1) * 0.5, (cy0 + cy1) * 0.5
-            if any(r[0] <= mx <= r[2] and r[1] <= my <= r[3] for r in rects):
-                total += (cx1 - cx0) * (cy1 - cy0)
+        x0, x1 = xs[i], xs[i + 1]
+        dx = x1 - x0
+        if dx <= 0.0:
+            continue
+        mx = (x0 + x1) * 0.5
+        intervals = sorted((r[1], r[3]) for r in valid if r[0] <= mx <= r[2])
+        if not intervals:
+            continue
+        cur_y0, cur_y1 = intervals[0]
+        covered_y = 0.0
+        for y0, y1 in intervals[1:]:
+            if y0 <= cur_y1:
+                if y1 > cur_y1:
+                    cur_y1 = y1
+            else:
+                covered_y += cur_y1 - cur_y0
+                cur_y0, cur_y1 = y0, y1
+        covered_y += cur_y1 - cur_y0
+        total += dx * covered_y
     return total
-
 
 def _coverage(region: _Rect, rects: Sequence[_Rect]) -> float:
     ra = _area(region)

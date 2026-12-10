@@ -137,6 +137,7 @@ class PdfiumDocumentHandle:
         self._lines_cache: OrderedDict[int, tuple[PdfLineEvidence, ...]] = OrderedDict()
         self._words_cache: OrderedDict[int, tuple[tuple[BBox, str], ...]] = OrderedDict()
         self._vectors_cache: OrderedDict[int, PageVectorLayout] = OrderedDict()
+        self._images_cache: OrderedDict[int, tuple[PdfImageObj, ...]] = OrderedDict()
         self._native_hints_cache: PdfNativeHints | None = None
         self._native_hints_loaded = False
 
@@ -750,17 +751,84 @@ class PdfiumDocumentHandle:
         return tuple(blocks)
 
     def extract_page_vectors(self, page_index: int) -> PageVectorLayout:
-        disp_w, disp_h, rot, crop = self._page_geom(page_index)
         cached = self._vectors_cache.get(page_index)
         if cached is not None:
             self._vectors_cache.move_to_end(page_index)
             return cached
+        layout, _ = self._walk_page_objects(page_index, collect_vectors=True, collect_images=False)
+        assert layout is not None
+        self._cache_put(self._vectors_cache, page_index, layout)
+        return layout
+
+    def extract_page_images(self, page_index: int) -> tuple[PdfImageObj, ...]:
+        """Extract native PDF image placements via recursive Form walk (VOE P0-B, additive-only).
+
+        Never rasterizes or decodes pixels: bounds come from FPDFPageObj_GetBounds
+        composed with ancestor Form CTMs, then mapped through the exact CropBox
+        and page rotation into PAGE_NORMALIZED (same convention as extract_page_vectors).
+        Delegates to _walk_page_objects so dense pages can be walked once.
+        """
+        cached = self._images_cache.get(page_index)
+        if cached is not None:
+            self._images_cache.move_to_end(page_index)
+            return cached
+        _, images = self._walk_page_objects(page_index, collect_vectors=False, collect_images=True)
+        assert images is not None
+        self._cache_put(self._images_cache, page_index, images)
+        return images
+
+    def extract_page_vectors_and_images(
+        self, page_index: int
+    ) -> tuple[PageVectorLayout, tuple[PdfImageObj, ...]]:
+        """Single-pass combined walk; outputs identical to the separate calls."""
+        layout_cached = self._vectors_cache.get(page_index)
+        images_cached = self._images_cache.get(page_index)
+        if layout_cached is not None and images_cached is not None:
+            self._vectors_cache.move_to_end(page_index)
+            self._images_cache.move_to_end(page_index)
+            return (layout_cached, images_cached)
+        layout, images = self._walk_page_objects(
+            page_index,
+            collect_vectors=layout_cached is None,
+            collect_images=images_cached is None,
+        )
+        if layout is not None:
+            self._cache_put(self._vectors_cache, page_index, layout)
+        else:
+            layout = layout_cached
+        if images is not None:
+            self._cache_put(self._images_cache, page_index, images)
+        else:
+            images = images_cached
+        assert layout is not None and images is not None
+        return (layout, images)
+
+    def _walk_page_objects(
+        self, page_index: int, *, collect_vectors: bool, collect_images: bool
+    ) -> tuple[PageVectorLayout | None, tuple[PdfImageObj, ...] | None]:
+        # One recursive walk; vectors use _page_geom CropBox, images use live
+        # get_cropbox() (legacy semantics preserved exactly in both modes).
+        disp_w, disp_h, rot, crop = self._page_geom(page_index)
         crop_x0, crop_y0, crop_x1, crop_y1 = crop
         unrot_w = max(1.0, crop_x1 - crop_x0)
         unrot_h = max(1.0, crop_y1 - crop_y0)
 
         page = self._doc[page_index]
+        # Live CropBox for images only (legacy extract_page_images semantics).
+        img_crop_x0 = img_crop_y0 = 0.0
+        img_crop_x1, img_crop_y1 = crop_x1, crop_y1
+        if collect_images:
+            try:
+                _cb = page.get_cropbox()
+                img_crop_x0, img_crop_y0 = float(_cb[0]), float(_cb[1])
+                img_crop_x1, img_crop_y1 = float(_cb[2]), float(_cb[3])
+            except Exception:
+                _unrot_w0, _unrot_h0 = (disp_h, disp_w) if rot in (90, 270) else (disp_w, disp_h)
+                img_crop_x0, img_crop_y0, img_crop_x1, img_crop_y1 = 0.0, 0.0, _unrot_w0, _unrot_h0
+        img_unrot_w = max(1.0, img_crop_x1 - img_crop_x0)
+        img_unrot_h = max(1.0, img_crop_y1 - img_crop_y0)
         raw_items: list[dict[str, Any]] = []
+        image_results: list[PdfImageObj] = []
         l_val = ctypes.c_float()
         b_val = ctypes.c_float()
         r_val = ctypes.c_float()
@@ -772,6 +840,8 @@ class PdfiumDocumentHandle:
         cg = ctypes.c_uint()
         cb_col = ctypes.c_uint()
         ca = ctypes.c_uint()
+        px_w = ctypes.c_uint()
+        px_h = ctypes.c_uint()
         fmat = pdfium_c.FS_MATRIX()
 
         byref_l = ctypes.byref(l_val)
@@ -785,6 +855,8 @@ class PdfiumDocumentHandle:
         byref_cg = ctypes.byref(cg)
         byref_cb = ctypes.byref(cb_col)
         byref_ca = ctypes.byref(ca)
+        byref_pw = ctypes.byref(px_w)
+        byref_ph = ctypes.byref(px_h)
 
         get_type = pdfium_c.FPDFPageObj_GetType
         get_mat = pdfium_c.FPDFPageObj_GetMatrix
@@ -796,13 +868,75 @@ class PdfiumDocumentHandle:
         get_fill_color = pdfium_c.FPDFPageObj_GetFillColor
         get_stroke_color = pdfium_c.FPDFPageObj_GetStrokeColor
         get_dash_cnt = pdfium_c.FPDFPageObj_GetDashCount
+        get_pixel_size = getattr(pdfium_c, "FPDFImageObj_GetImagePixelSize", None)
         form_type = pdfium_c.FPDF_PAGEOBJ_FORM
         path_type = pdfium_c.FPDF_PAGEOBJ_PATH
+        image_type = pdfium_c.FPDF_PAGEOBJ_IMAGE
+
+        def _collect_image(
+            obj: Any,
+            ctm: tuple[float, float, float, float, float, float],
+            depth: int,
+            path_sig: str,
+        ) -> None:
+            if not get_bounds(obj, byref_l, byref_b, byref_r, byref_t):
+                return
+            x0, y0, x1, y1 = _transform_bounds_to_top_left(
+                l_val.value,
+                b_val.value,
+                r_val.value,
+                t_val.value,
+                ctm,
+                img_crop_x0,
+                img_crop_y0,
+                img_unrot_w,
+                img_unrot_h,
+                rot,
+            )
+            raw = BBox(
+                x0 / max(1.0, disp_w),
+                y0 / max(1.0, disp_h),
+                x1 / max(1.0, disp_w),
+                y1 / max(1.0, disp_h),
+                CoordinateSpace.PAGE_NORMALIZED,
+            )
+            # ponytail: visible_bbox clamps to CropBox-normalized [0, 1]; clip-path bounds skipped
+            # (FPDFClipPath has no bounds API; add segment walk only if a clipped case needs it).
+            visible = raw.clamped()
+            if visible.is_empty:
+                return
+            if get_mat(obj, fmat):
+                own = (fmat.a, fmat.b, fmat.c, fmat.d, fmat.e, fmat.f)
+            else:
+                own = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+            width_px = 0
+            height_px = 0
+            if get_pixel_size is not None:
+                px_w.value = 0
+                px_h.value = 0
+                get_pixel_size(obj, byref_pw, byref_ph)
+                width_px = int(px_w.value)
+                height_px = int(px_h.value)
+            image_results.append(
+                PdfImageObj(
+                    source_obj_id=f"p{page_index + 1}_img_{path_sig}",
+                    page=page_index,
+                    raw_bbox=raw,
+                    visible_bbox=visible,
+                    ctm=_compose_ctm(ctm, own),
+                    width_px=width_px,
+                    height_px=height_px,
+                    form_depth=depth,
+                    is_clipped=visible != raw,
+                    digest=None,
+                )
+            )
 
         def _walk_obj(
             obj: Any,
             ctm: tuple[float, float, float, float, float, float],
             depth: int,
+            path_sig: str,
         ) -> None:
             if not obj or depth > 8:
                 return
@@ -817,12 +951,13 @@ class PdfiumDocumentHandle:
                     nctm = ctm
                 cnt = int(count_form(obj))
                 for j in range(cnt):
-                    _walk_obj(get_form_obj(obj, j), nctm, depth + 1)
+                    _walk_obj(get_form_obj(obj, j), nctm, depth + 1, f"{path_sig}.{j}")
                 return
-
-            if otype != path_type:
+            if otype == image_type and collect_images:
+                _collect_image(obj, ctm, depth, path_sig)
                 return
-
+            if otype != path_type or not collect_vectors:
+                return
             fill_mode.value = 0
             stroke_flag.value = 0
             get_draw_mode(obj, byref_fm, byref_sf)
@@ -830,10 +965,8 @@ class PdfiumDocumentHandle:
             is_stroked = stroke_flag.value != 0
             if not is_filled and not is_stroked:
                 return
-
             if not get_bounds(obj, byref_l, byref_b, byref_r, byref_t):
                 return
-
             rect = _transform_bounds_to_top_left(
                 l_val.value,
                 b_val.value,
@@ -846,12 +979,10 @@ class PdfiumDocumentHandle:
                 unrot_h,
                 rot,
             )
-
             sw.value = 0.0
             if is_stroked:
                 get_sw(obj, byref_sw)
             stroke_w = float(sw.value) if is_stroked else 0.0
-
             fill_color: int | None = None
             if is_filled and get_fill_color(obj, byref_cr, byref_cg, byref_cb, byref_ca):
                 if ca.value == 0:
@@ -861,17 +992,14 @@ class PdfiumDocumentHandle:
                     is_filled = False
                 else:
                     fill_color = (int(cr.value) << 16) | (int(cg.value) << 8) | int(cb_col.value)
-
             stroke_color: int | None = None
             if is_stroked and get_stroke_color(obj, byref_cr, byref_cg, byref_cb, byref_ca):
                 if ca.value == 0:
                     is_stroked = False
                 else:
                     stroke_color = (int(cr.value) << 16) | (int(cg.value) << 8) | int(cb_col.value)
-
             if not is_filled and not is_stroked:
                 return
-
             dash_cnt = int(get_dash_cnt(obj))
             raw_items.append(
                 {
@@ -889,136 +1017,16 @@ class PdfiumDocumentHandle:
             nobj = int(pdfium_c.FPDFPage_CountObjects(page))
             identity = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
             for idx in range(nobj):
-                _walk_obj(pdfium_c.FPDFPage_GetObject(page, idx), identity, 0)
+                _walk_obj(pdfium_c.FPDFPage_GetObject(page, idx), identity, 0, str(idx))
         finally:
             page.close()
 
-        layout = distill_page_vector_layout(page_index + 1, raw_items, disp_w, disp_h)
-        self._cache_put(self._vectors_cache, page_index, layout)
-        return layout
-
-    def extract_page_images(self, page_index: int) -> tuple[PdfImageObj, ...]:
-        """Extract native PDF image placements via recursive Form walk (VOE P0-B, additive-only).
-
-        Never rasterizes or decodes pixels: bounds come from FPDFPageObj_GetBounds
-        composed with ancestor Form CTMs, then mapped through the exact CropBox
-        and page rotation into PAGE_NORMALIZED (same convention as extract_page_vectors).
-        """
-        disp_w, disp_h, rot, _ = self._page_geom(page_index)
-        page = self._doc[page_index]
-        try:
-            try:
-                cb = page.get_cropbox()
-                crop_x0, crop_y0 = float(cb[0]), float(cb[1])
-                crop_x1, crop_y1 = float(cb[2]), float(cb[3])
-            except Exception:
-                # ponytail: _page_geom's cached crop falls back to display size; derive unrotated dims.
-                unrot_w0, unrot_h0 = (disp_h, disp_w) if rot in (90, 270) else (disp_w, disp_h)
-                crop_x0, crop_y0, crop_x1, crop_y1 = 0.0, 0.0, unrot_w0, unrot_h0
-            unrot_w = max(1.0, crop_x1 - crop_x0)
-            unrot_h = max(1.0, crop_y1 - crop_y0)
-
-            results: list[PdfImageObj] = []
-            l_val = ctypes.c_float()
-            b_val = ctypes.c_float()
-            r_val = ctypes.c_float()
-            t_val = ctypes.c_float()
-            px_w = ctypes.c_uint()
-            px_h = ctypes.c_uint()
-            fmat = pdfium_c.FS_MATRIX()
-            byref_l = ctypes.byref(l_val)
-            byref_b = ctypes.byref(b_val)
-            byref_r = ctypes.byref(r_val)
-            byref_t = ctypes.byref(t_val)
-            byref_pw = ctypes.byref(px_w)
-            byref_ph = ctypes.byref(px_h)
-            get_type = pdfium_c.FPDFPageObj_GetType
-            get_mat = pdfium_c.FPDFPageObj_GetMatrix
-            count_form = pdfium_c.FPDFFormObj_CountObjects
-            get_form_obj = pdfium_c.FPDFFormObj_GetObject
-            get_bounds = pdfium_c.FPDFPageObj_GetBounds
-            get_pixel_size = getattr(pdfium_c, "FPDFImageObj_GetImagePixelSize", None)
-            form_type = pdfium_c.FPDF_PAGEOBJ_FORM
-            image_type = pdfium_c.FPDF_PAGEOBJ_IMAGE
-
-            def _walk(
-                obj: Any,
-                ctm: tuple[float, float, float, float, float, float],
-                depth: int,
-                path_sig: str,
-            ) -> None:
-                if not obj or depth > 8:
-                    return
-                otype = int(get_type(obj))
-                if otype == form_type:
-                    if get_mat(obj, fmat):
-                        nctm = _compose_ctm(ctm, (fmat.a, fmat.b, fmat.c, fmat.d, fmat.e, fmat.f))
-                    else:
-                        nctm = ctm
-                    for j in range(int(count_form(obj))):
-                        _walk(get_form_obj(obj, j), nctm, depth + 1, f"{path_sig}.{j}")
-                    return
-                if otype != image_type:
-                    return
-                if not get_bounds(obj, byref_l, byref_b, byref_r, byref_t):
-                    return
-                x0, y0, x1, y1 = _transform_bounds_to_top_left(
-                    l_val.value,
-                    b_val.value,
-                    r_val.value,
-                    t_val.value,
-                    ctm,
-                    crop_x0,
-                    crop_y0,
-                    unrot_w,
-                    unrot_h,
-                    rot,
-                )
-                raw = BBox(
-                    x0 / max(1.0, disp_w),
-                    y0 / max(1.0, disp_h),
-                    x1 / max(1.0, disp_w),
-                    y1 / max(1.0, disp_h),
-                    CoordinateSpace.PAGE_NORMALIZED,
-                )
-                # ponytail: visible_bbox clamps to CropBox-normalized [0, 1]; clip-path bounds skipped
-                # (FPDFClipPath has no bounds API; add segment walk only if a clipped case needs it).
-                visible = raw.clamped()
-                if visible.is_empty:
-                    return
-                if get_mat(obj, fmat):
-                    own = (fmat.a, fmat.b, fmat.c, fmat.d, fmat.e, fmat.f)
-                else:
-                    own = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
-                width_px = 0
-                height_px = 0
-                if get_pixel_size is not None:
-                    px_w.value = 0
-                    px_h.value = 0
-                    get_pixel_size(obj, byref_pw, byref_ph)
-                    width_px = int(px_w.value)
-                    height_px = int(px_h.value)
-                results.append(
-                    PdfImageObj(
-                        source_obj_id=f"p{page_index + 1}_img_{path_sig}",
-                        page=page_index,
-                        raw_bbox=raw,
-                        visible_bbox=visible,
-                        ctm=_compose_ctm(ctm, own),
-                        width_px=width_px,
-                        height_px=height_px,
-                        form_depth=depth,
-                        is_clipped=visible != raw,
-                        digest=None,
-                    )
-                )
-
-            identity = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
-            for idx in range(int(pdfium_c.FPDFPage_CountObjects(page))):
-                _walk(pdfium_c.FPDFPage_GetObject(page, idx), identity, 0, str(idx))
-            return tuple(results)
-        finally:
-            page.close()
+        layout = (
+            distill_page_vector_layout(page_index + 1, raw_items, disp_w, disp_h)
+            if collect_vectors
+            else None
+        )
+        return (layout, tuple(image_results) if collect_images else None)
 
     def extract_native_hints(self) -> PdfNativeHints:
         if self._closed:

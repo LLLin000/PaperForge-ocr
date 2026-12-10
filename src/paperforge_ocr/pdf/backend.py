@@ -402,6 +402,12 @@ class PdfDocumentHandle(Protocol):
         """Extract native PDF image placements in PAGE_NORMALIZED space (additive VOE evidence)."""
         return ()
 
+    def extract_page_vectors_and_images(
+        self, page_index: int
+    ) -> tuple[PageVectorLayout, tuple[PdfImageObj, ...]]:
+        """Single-pass combined vector+image extraction (additive; default = two calls)."""
+        return (self.extract_page_vectors(page_index), self.extract_page_images(page_index))
+
     def extract_native_hints(self) -> PdfNativeHints:
         """Extract sanitized TOC, named destinations, and repeating margin icon hints."""
         ...
