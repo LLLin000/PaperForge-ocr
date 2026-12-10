@@ -1,11 +1,11 @@
 {
   "manifest_schema_version": 1,
-  "engine_version": "0.1.2",
+  "engine_version": "0.1.3",
   "stage_versions": {
     "raw_ingest": 1,
-    "semantics": 2,
-    "figure_assoc": 2,
-    "table_assoc": 2,
+    "semantics": 3,
+    "figure_assoc": 3,
+    "table_assoc": 3,
     "render": 1
   },
   "signal_bits": {
