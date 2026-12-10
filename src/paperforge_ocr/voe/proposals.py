@@ -40,8 +40,23 @@ _CHART_RAW_LABELS = frozenset({"chart"})
 _IMAGE_RAW_LABELS = frozenset({"image", "figure"})
 _FORMAL_CAPTION_ROLES = frozenset({"figure_caption", "table_caption", "caption", "formal_caption"})
 _LONG_BODY_ROLES = frozenset({"body_paragraph", "abstract_body", "reference_item"})
+_CHROME_RAW_LABELS = frozenset({"header", "footer", "number", "aside_text", "header_image", "footer_image"})
+_CHROME_ROLES = frozenset({"noise", "watermark", "page_header", "page_footer", "author_bio_asset"})
+_PROTECTED_HEADING_ROLES = frozenset(
+    {
+        "section_heading",
+        "subsection_heading",
+        "sub_subsection_heading",
+        "abstract_heading",
+        "paper_title",
+        "title",
+        "backmatter_heading",
+        "backmatter_boundary_heading",
+        "reference_heading",
+    }
+)
+_OUTSIDE_EXCLUDED_ROLES = _PROTECTED_HEADING_ROLES | frozenset({"reference_item"})
 _NON_PROSE_TOKENS = ("caption", "inner", "label", "heading", "footnote", "noise", "title")
-
 _FORMAL_CAPTION_RE = re.compile(
     r"^\s*(figure|fig\.?|figs\.?|table|tab\.?|tbl\.?|scheme|chart|plate)\s+[\dIVXLCDM\w-]*[\.:)]?",
     re.IGNORECASE,
@@ -229,8 +244,11 @@ def build_asset_proposals(
     for block in bundle.visual_blocks:
         if block.bbox.is_empty or block.block_id in chosen:
             continue
+        if (block.raw_label or "").strip().lower() in {"header_image", "footer_image"}:
+            continue
+        if (block.current_role or "").strip().lower() in _CHROME_ROLES:
+            continue
         chosen[block.block_id] = (block, False)
-
     for block in bundle.text_blocks:
         if block.bbox.is_empty or block.block_id in chosen:
             continue
@@ -411,11 +429,20 @@ def build_text_candidates(
         if not any(_intersects_closed(rect, e) for e in expanded):
             continue
         role = (block.current_role or "").strip().lower()
-        if (
-            role in _LONG_BODY_ROLES
-            and len(text) > 140
-            and not any(_overlaps(rect, ar) for ar in asset_rects)
-        ):
+        seed_r = (block.seed_role or "").strip().lower()
+        raw_l = (block.raw_label or "").strip().lower()
+        overlaps_asset = any(_overlaps(rect, ar) for ar in asset_rects)
+        # Anti-Swallow invariant: confirmed headings, titles, references, and long body prose
+        # are NEVER child text candidates (cannot be swallowed into figure_inner_text).
+        if role in _OUTSIDE_EXCLUDED_ROLES or seed_r in _PROTECTED_HEADING_ROLES:
+            continue
+        if role in {"abstract_body", "reference_item"}:
+            continue
+        if raw_l in _CHROME_RAW_LABELS and (role in _CHROME_ROLES or role == "unknown_structural" or not overlaps_asset):
+            continue
+        if role in _CHROME_ROLES and not overlaps_asset:
+            continue
+        if role in _LONG_BODY_ROLES and (len(text) >= 80 or not overlaps_asset):
             continue
         out.append(
             TextCandidate(

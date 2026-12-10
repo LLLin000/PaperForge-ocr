@@ -195,7 +195,8 @@ def test_text_candidates_halo_inclusions_and_body_exclusion() -> None:
     props = build_asset_proposals(bundle)
     cands = build_text_candidates(bundle, props)
     ids = {c.block_id for c in cands}
-    assert {"legend", "abbrev", "inner", "cap", "noise_blk", "foot", "front", "subhead"} <= ids
+    assert {"legend", "abbrev", "inner", "cap", "noise_blk", "foot", "front"} <= ids
+    assert "subhead" not in ids  # Anti-Swallow invariant: headings never swallowed as child inner_text
     assert "body_far" not in ids  # distant long prose
     assert "body_near" not in ids  # in halo but long body prose, no asset overlap
     assert "empty_noise" not in ids

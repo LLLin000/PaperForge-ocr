@@ -29,19 +29,19 @@ from paperforge_ocr.voe.schema import (
     PdfPathObj,
 )
 
-_VISUAL_RAW_LABELS = frozenset(
-    {"image", "chart", "figure", "table", "table_image", "header_image", "footer_image"}
-)
+_VISUAL_RAW_LABELS = frozenset({"image", "chart", "figure", "table", "table_image"})
 _VISUAL_ROLES = frozenset({"media_asset", "figure_asset", "table_html", "table_asset"})
 
 
 def _lookup(mapping: Mapping[int, Any] | None, page: int) -> Any:
-    """Exact 1-based key first; fall back to 0-based key (page - 1)."""
+    """Exact 1-based key first; fall back to 0-based key (page - 1) only if genuinely 0-based."""
     if not mapping:
         return None
     if page in mapping:
         return mapping[page]
-    return mapping.get(page - 1)
+    if 0 in mapping:
+        return mapping.get(page - 1)
+    return None
 
 
 def _seq_bbox(block: Mapping[str, Any]) -> BBox | None:

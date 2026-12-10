@@ -2040,9 +2040,12 @@ class HybridOCRArbiter:
         return float(sum(scores) / len(scores)) if scores else None
 
     def score_table_caption_match_batch(
-        self, page_num: int, pairs: list[tuple[dict[str, Any], dict[str, Any]]], page_blocks: list[dict[str, Any]]
-    ) -> list[float] | None:
-        # Symmetric table counterpart of caption_match; absent in v6 bundles -> zero overhead.
+        self,
+        page_num: int,
+        pairs: list[tuple[dict[str, Any], dict[str, Any] | list[dict[str, Any]]]],
+        page_blocks: list[dict[str, Any]],
+    ) -> list[float | None] | None:
+        # Symmetric table counterpart of caption_match; accepts either (cap, asset) or (cap, [assets]).
         if self._bundle is None or self.mode == "off" or not pairs:
             return None
         store = self._bundle["store"]
@@ -2053,8 +2056,26 @@ class HybridOCRArbiter:
             or "table_caption_match_vis__roots" in store
         ):
             return None
-        return self._score_pair_task_batch("table_caption_match", page_num, pairs, page_blocks)
-
+        flat: list[tuple[dict[str, Any], dict[str, Any]]] = []
+        spans: list[tuple[int, int]] = []
+        for cap, asset_or_list in pairs:
+            start = len(flat)
+            if isinstance(asset_or_list, list):
+                for a in asset_or_list:
+                    if isinstance(a, dict):
+                        flat.append((cap, a))
+            elif isinstance(asset_or_list, dict):
+                flat.append((cap, asset_or_list))
+            spans.append((start, len(flat)))
+        if not flat:
+            return [None] * len(pairs)
+        scores = self._score_pair_task_batch("table_caption_match", page_num, flat, page_blocks)
+        if not scores:
+            return None
+        out: list[float | None] = []
+        for s, e in spans:
+            out.append(float(sum(scores[s:e]) / (e - s)) if e > s else None)
+        return out
     def _figure_asset_blocks(
         self, figure: dict[str, Any], page_blocks: list[dict[str, Any]], ref_block: dict[str, Any] | None = None
     ) -> list[dict[str, Any]]:
@@ -2070,8 +2091,8 @@ class HybridOCRArbiter:
                     "block_id": figure.get("figure_id") or "fig",
                     "raw_label": "figure",
                     "bbox": list(cb[:4]),
-                    "page_width": (ref_block or {}).get("page_width") or figure.get("page_width") or 1200.0,
-                    "page_height": (ref_block or {}).get("page_height") or figure.get("page_height") or 1600.0,
+                    "page_width": figure.get("page_width") or (ref_block or {}).get("page_width") or 1200.0,
+                    "page_height": figure.get("page_height") or (ref_block or {}).get("page_height") or 1600.0,
                 }
             ]
         return []

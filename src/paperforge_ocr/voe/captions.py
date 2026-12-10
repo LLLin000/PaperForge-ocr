@@ -106,9 +106,24 @@ def _kind_of(word: str) -> str:
 
 
 def parse_caption_ref(text: str) -> CaptionRef | None:
-    """Parse a formal caption head at the start of ``text``; None for body citations."""
+    """Parse a formal caption head at the start of ``text`` (or line 2 for 注：...\\n图 N); None for body citations."""
     raw = str(text or "")
     m = _HEAD.match(raw)
+    if not m and "\n" in raw:
+        # Only fall back to line 2-3 when line 0 is a genuine note/panel prefix
+        # (e.g. "注：（a）...\n图 2" or "(a) ...\nFigure 1"), never wrapped body prose.
+        lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+        first_ln = lines[0] if lines else ""
+        is_note_prefix = bool(
+            re.match(r"^(?:注|註|notes?|abbreviations?|\(?[a-zA-Z0-9]{1,2}\)|（[a-zA-Z0-9]{1,2}）)\s*[:：.\s]?", first_ln, re.I)
+        )
+        if is_note_prefix:
+            for line_s in lines[1:3]:
+                m2 = _HEAD.match(line_s)
+                if m2 is not None:
+                    raw = line_s
+                    m = m2
+                    break
     if not m:
         return None
     if m.group("arabic") is not None:
@@ -194,6 +209,19 @@ _CAPTION_ROLES = frozenset(
 _BODY_ROLES = frozenset(
     {"body_paragraph", "paragraph", "body", "backmatter_body", "tail_candidate_body"}
 )
+_HEADING_EXCLUDE_ROLES = frozenset(
+    {
+        "section_heading",
+        "subsection_heading",
+        "sub_subsection_heading",
+        "abstract_heading",
+        "paper_title",
+        "title",
+        "backmatter_heading",
+        "backmatter_boundary_heading",
+        "reference_heading",
+    }
+)
 
 
 def build_caption_style_profile(
@@ -264,16 +292,47 @@ def _font_matches(a: float | None, b: float | None) -> bool:
     return a is not None and b is not None and abs(a - b) <= max(0.5, 0.05 * max(a, b))
 
 
+_END_TERMINATED_RE = re.compile(
+    r"(?:[.。?!]|(?:doi\s*:|https?://)\S+)\s*$",
+    re.IGNORECASE,
+)
+
+
+def _is_body_prose_blocker(
+    cand: EvidenceBlock, head: EvidenceBlock, profile: CaptionStyleProfile
+) -> bool:
+    """True when ``cand`` is main-body prose rather than a caption continuation."""
+    rl = (cand.raw_label or "").strip().lower()
+    if _role(cand) not in _BODY_ROLES or rl in ("figure_title", "table_title"):
+        return False
+    ct = str(cand.text or "").strip()
+    if head.font_size is not None and cand.font_size is not None:
+        if float(cand.font_size) > float(head.font_size) + 0.4:
+            return True
+    if (
+        profile.modal_body_font_size is not None
+        and profile.modal_caption_font_size is not None
+        and profile.modal_body_font_size > profile.modal_caption_font_size + 0.4
+        and _font_matches(cand.font_size, profile.modal_body_font_size)
+        and not _font_matches(cand.font_size, profile.modal_caption_font_size)
+    ):
+        return True
+    if len(ct) >= 450 and not _PANEL.match(ct) and not _font_matches(cand.font_size, head.font_size):
+        return True
+    return False
+
+
 def _cue(block: EvidenceBlock, head: EvidenceBlock, profile: CaptionStyleProfile) -> bool:
     t = str(block.text or "").strip()
     if not t:
+        return False
+    if _is_body_prose_blocker(block, head, profile):
         return False
     if t[0].islower() or _PANEL.match(t):
         return True
     return _font_matches(block.font_size, head.font_size) or _font_matches(
         block.font_size, profile.modal_caption_font_size
     )
-
 
 def _gap(a: BBox, b: BBox) -> float:
     dx = max(0.0, max(a.x0 - b.x1, b.x0 - a.x1))
@@ -310,23 +369,65 @@ def assemble_page_captions(
     *,
     repeating_chrome_keys: AbstractSet[tuple[int, str]] = frozenset(),
 ) -> tuple[CaptionUnit, ...]:
+    _asset_block_ids = {str(bid) for a in asset_proposals for bid in a.source_block_ids}
     blocks = [
         b for b in _all_blocks(bundle)
         if not b.is_visual and str(b.text or "").strip()
+        and str(b.block_id) not in _asset_block_ids
         and (bundle.page, b.block_id) not in repeating_chrome_keys
         and (int(b.page), b.block_id) not in repeating_chrome_keys
+        and not (
+            (_role(b) in _HEADING_EXCLUDE_ROLES or (b.seed_role or "").strip().lower() in _HEADING_EXCLUDE_ROLES)
+            and _role(b) not in _CAPTION_ROLES
+        )
     ]
     assets = [a for a in asset_proposals if int(a.page) == bundle.page]
     refs = {b.block_id: parse_caption_ref(b.text) for b in blocks}
 
     # --- non-siloed candidate intake ---
     reason: dict[str, str] = {}
+    _PANEL_SUBTITLE_RE = re.compile(r"^(?:\([a-zA-Z0-9]{1,3}\)|[A-Z]\s+[A-Z][a-z]+)")
+    _TABLE_FOOTNOTE_RE = re.compile(
+        r"^(?:continuous\s+variables|values\s+are\s+(?:presented|expressed|shown)|data\s+are\s+(?:presented|expressed|shown)|abbreviations?\s*[:.]|note[s]?\s*[:.]|(?:[\*†‡§]|\$\s*\^?\{?[\*†‡§]\}\s*\$)\s*p\s*[<≤>≥=]|[A-Z][A-Za-z0-9+/\-]{1,10}(?:\s+[A-Z][A-Za-z0-9+/\-]{1,10})?\s+(?:indicates|denotes|represents|stands\s+for)\b)",
+        re.I,
+    )
+    _BARE_SUBPANEL_REF_RE = re.compile(
+        r"^\s*(?:fig(?:ure|\.)?|table|tab\.?)\s*\d+\s*[-–—]?\s*[A-Za-z]\s*\.?\s*$",
+        re.I,
+    )
+    full_formal_nums: set[tuple[str, int]] = set()
     for b in blocks:
-        if refs[b.block_id] is not None:
+        r_b = refs[b.block_id]
+        if r_b is not None and r_b.number is not None and len(str(b.text or "").strip()) >= 25 and not _BARE_SUBPANEL_REF_RE.match(str(b.text or "").strip()):
+            full_formal_nums.add((r_b.kind, r_b.number))
+
+    for b in blocks:
+        bt = str(b.text or "").strip()
+        r_b = refs[b.block_id]
+        if r_b is not None:
+            if _BARE_SUBPANEL_REF_RE.match(bt) and (
+                r_b.number is not None and (r_b.kind, r_b.number) in full_formal_nums
+            ):
+                continue
             reason[b.block_id] = "ref"
-        elif _role(b) in _CAPTION_ROLES:
+        elif bt.startswith(("-", "◇", "◆", "○", "●", "■", "□", "•", "▪", "☑", "☐")) or any(
+            ch in bt for ch in ("🔍", "🔗", "●", "■", "▲", "▼", "◆", "◇", "☑")
+        ):
+            continue
+        elif len(bt) < 12 or _TABLE_FOOTNOTE_RE.match(bt):
+            continue
+        elif _role(b) == "figure_inner_text" and _PANEL_SUBTITLE_RE.match(bt):
+            continue
+        elif (b.raw_label or "").strip().lower() == "footnote" and bundle.page == 1 and re.search(
+            r"university|hospital|college|department\s+of|institute\s+of|\bemail\b|@", bt, re.I
+        ):
+            continue
+        elif _role(b) in _CAPTION_ROLES and (
+            len(bt) >= 25 or _caption_like(bt)
+        ):
             reason[b.block_id] = "role"
-        elif (b.raw_label or "").strip().lower() in _RAW_ADJACENT and _caption_like(b.text) \
+        elif (b.raw_label or "").strip().lower() in _RAW_ADJACENT and _caption_like(bt) \
+                and len(bt) >= 25 \
                 and any(_gap(b.bbox, a.bbox) <= 0.10 for a in assets):
             reason[b.block_id] = "adjacent"
     candidates = [b for b in blocks if b.block_id in reason]
@@ -371,13 +472,24 @@ def assemble_page_captions(
         # Pattern 2: horizontal 2-column continuation
         if head.bbox.x1 <= 0.54:
             left_t = str(head.text).strip()
-            terminated = left_t.endswith((".", "。"))
+            terminated = bool(_END_TERMINATED_RE.search(left_t))
+            has_wide_asset = (not assets) or any(
+                (a.bbox.width >= 0.48 or (a.bbox.x0 < 0.48 and a.bbox.x1 > 0.52))
+                and _gap(head.bbox, a.bbox) <= 0.16
+                for a in assets
+            )
             best: EvidenceBlock | None = None
             best_key: tuple[float, float, str] | None = None
             for r in blocks:
                 if r.block_id in used or refs[r.block_id] is not None or r.block_id in protected:
                     continue
                 if r.bbox.x0 < 0.46 or abs(r.bbox.y0 - head.bbox.y0) > 0.025:
+                    continue
+                r_is_body = _role(r) in _BODY_ROLES and (r.raw_label or "").strip().lower() not in (
+                    "figure_title",
+                    "table_title",
+                )
+                if r_is_body and (not has_wide_asset or _is_body_prose_blocker(r, head, style_profile)):
                     continue
                 rt = str(r.text).strip()
                 cue = (not terminated) or rt[0].islower() or bool(_PANEL.match(rt)) \
@@ -412,11 +524,20 @@ def assemble_page_captions(
             box = _union(members)
             best = None
             best_key = None
+            last_txt = str(members[-1].text or "").strip()
+            last_terminated = bool(_END_TERMINATED_RE.search(last_txt))
             for r in blocks:
                 if r.block_id in used or refs[r.block_id] is not None or r.block_id in protected:
                     continue
                 v_gap = r.bbox.y0 - box.y1
                 if not (0.0 <= v_gap <= 0.035) or _hoverlap(box, r.bbox) < 0.45:
+                    continue
+                rt = str(r.text or "").strip()
+                if len(rt) < 10 and _PANEL_SUBTITLE_RE.match(rt):
+                    continue
+                if _is_body_prose_blocker(r, head, style_profile):
+                    continue
+                if last_terminated and _role(r) in _BODY_ROLES and (r.raw_label or "").strip().lower() not in ("figure_title", "table_title") and not _PANEL.match(rt) and not rt.lower().startswith(("abbreviations", "note:", "notes:")):
                     continue
                 if not _cue(r, head, style_profile):
                     continue
@@ -443,10 +564,12 @@ def assemble_page_captions(
     for idx, members in enumerate(grown):
         head = members[0]
         ref = refs[head.block_id]
-        # reading order inside group: horizontal left->right, vertical top->bottom
-        ordered = tuple(sorted(members, key=lambda b: (b.bbox.y0, b.bbox.x0, b.block_id))
-                        if len(members) > 1 and _is_horizontal(members) else members)
-        if ref is None and len(members) > 1:  # merged group always has formal head first
+        # Keep formal caption head strictly first; sort continuation tails cleanly.
+        if ref is not None:
+            ordered = (head, *members[1:])
+        elif len(members) > 1 and _is_horizontal(members):
+            ordered = tuple(sorted(members, key=lambda b: (b.bbox.y0, b.bbox.x0, b.block_id)))
+        else:
             ordered = members
         if ref is not None:
             slot, formal = "primary_caption", True

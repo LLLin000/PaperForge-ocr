@@ -429,6 +429,12 @@ def main(argv: list[str] | None = None) -> None:
     data: dict[str, dict[str, list[Any]]] = {
         t: {k: [] for k in ("split", "Xg", "Xc", "y", "v3", "meta")} for t in tasks
     }
+    _splits_seen = {str(r.get("split")) for r in records}
+    assert _splits_seen <= {"train", "eval"}, f"Unexpected (non train/eval) splits in teacher labels: {_splits_seen}"
+    _tr_j = {str(r.get("journal")) for r in records if r.get("split") == "train"}
+    _ev_j = {str(r.get("journal")) for r in records if r.get("split") == "eval"}
+    assert not (_tr_j & _ev_j), f"Journal leakage train/eval overlap: {_tr_j & _ev_j}"
+    assert int(split_e1.get("journal_overlap", -1)) == 0, "phase_e1_split journal_overlap != 0"
     table_data: dict[str, list[Any]] = {k: [] for k in ("split", "Xg", "Xc", "y", "v3", "meta")}
     asset_cls_data: dict[str, list[Any]] = {"split": [], "Xg": [], "Xv": [], "y": []}
     paper_pages_cache: dict[str, int] = {}
@@ -484,7 +490,12 @@ def main(argv: list[str] | None = None) -> None:
         boxes_n = [te.norm_box(b) for b in pblocks]
         cnn_vecs = numpy_roi_align_mean(feat_chw, boxes_n)
         asset_indices = [idx for idx, b in enumerate(pblocks) if te.is_raw_asset(b)]
-        if not asset_indices:
+        table_asset_indices = [
+            idx
+            for idx, b in enumerate(pblocks)
+            if str(b.get("role") or "") == "table_html" or str(b.get("raw_label") or "").lower() == "table"
+        ]
+        if not asset_indices and not table_asset_indices:
             continue
 
         if key not in paper_pages_cache:
@@ -550,6 +561,31 @@ def main(argv: list[str] | None = None) -> None:
                         )
                     elif si in t_cap_fig and sj in t_asset_table:
                         pair_specs.append(("table_caption_match", i, j, 0, 0))
+            # table_html/table assets are not raw figure assets, so they
+            # never enter asset_indices above; emit each table-head pair
+            # once per (block, table_asset) here, outside the figure loop.
+            for tj in table_asset_indices:
+                if te.is_raw_asset(bi) or tj == i or tj in asset_indices:
+                    continue
+                sj = str(pblocks[tj].get("block_id"))
+                pair_specs.append(
+                    (
+                        "table_caption_match",
+                        i,
+                        tj,
+                        1
+                        if (
+                            si in t_cap_table
+                            and sj in t_asset_table
+                            and t_cap_table[si] == t_asset_table[sj]
+                        )
+                        else 0,
+                        0,
+                    )
+                )
+
+        _pair_keys = [(tname, key, pg, i, j) for tname, i, j, _, _ in pair_specs]
+        assert len(_pair_keys) == len(set(_pair_keys)), "duplicate pair_specs entries"
 
         uniq_pairs = sorted({(i, j) for _, i, j, _, _ in pair_specs})
         if not uniq_pairs:
@@ -654,6 +690,12 @@ def main(argv: list[str] | None = None) -> None:
             Xc_tr = np.hstack([Xc_tr_raw[:, :2], pca.transform(Xc_tr_raw[:, 2:])]).astype(np.float32)
             Xc_ev = np.hstack([Xc_ev_raw[:, :2], pca.transform(Xc_ev_raw[:, 2:])]).astype(np.float32)
 
+            # ponytail: caption heads are heavily negative-skewed (every non-caption
+            # text x asset pair is a negative); balanced weights lift recall at
+            # fixed 50-dim feature contract. Other pair heads keep v6 recipe.
+            _pair_kw: dict[str, Any] = (
+                {"class_weight": "balanced"} if tname in ("caption_match", "table_caption_match") else {}
+            )
             store[f"{tname}__geom_dim"] = np.array([Xg_tr.shape[1]], dtype=np.int32)
             gbdt_g = lgb.LGBMClassifier(
                 n_estimators=150,
@@ -666,6 +708,7 @@ def main(argv: list[str] | None = None) -> None:
                 random_state=42,
                 verbosity=-1,
                 n_jobs=1,
+                **_pair_kw,
             ).fit(Xg_tr, y_tr)
             pack_lgbm_arrays(f"{tname}_geom", gbdt_g, store)
             p_g = numpy_lgbm_predict_proba(f"{tname}_geom", store, Xg_ev)
@@ -685,6 +728,7 @@ def main(argv: list[str] | None = None) -> None:
                 random_state=42,
                 verbosity=-1,
                 n_jobs=1,
+                **_pair_kw,
             ).fit(X_v_tr, y_tr)
             pack_lgbm_arrays(f"{tname}_vis", gbdt_v, store)
             p_v = numpy_lgbm_predict_proba(f"{tname}_vis", store, X_v_ev)

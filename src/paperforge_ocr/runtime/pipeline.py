@@ -12,7 +12,12 @@ from pathlib import Path
 from typing import Any, Literal
 
 from paperforge_ocr.arbiter import create_ocr_arbiter
-from paperforge_ocr.association import commit_object_roles, run_association_stage
+from paperforge_ocr.association import (
+    ObjectStageResult,
+    commit_object_roles,
+    run_association_stage,
+    synthesize_reader_figures,
+)
 from paperforge_ocr.evidence import (
     backfill_missing_text_from_pdf,
     backfill_span_metadata_from_pdf,
@@ -79,8 +84,10 @@ from paperforge_ocr.storage import (
     dump_compact_json,
     write_text_atomic,
 )
+from paperforge_ocr.voe.commit import commit_voe_graph_to_blocks
+from paperforge_ocr.voe.schema import PdfImageObj
 
-_EVIDENCE_CACHE_VERSION = "l2_evidence_cache_v1"
+_EVIDENCE_CACHE_VERSION = "l2_evidence_cache_v2"
 _PDF_DELTA_KEYS: tuple[str, ...] = (
     "span_metadata",
     "_in_visual_container",
@@ -112,6 +119,42 @@ def _get_pdf_backend_version(backend_name: str) -> str:
         except Exception:
             return "pymupdf:unknown"
     return f"{backend_name}:unknown"
+
+
+def _pdf_image_to_json(img: PdfImageObj) -> dict[str, Any]:
+    def _bb(b: Any) -> list[float]:
+        return [float(b.x0), float(b.y0), float(b.x1), float(b.y1)]
+    return {
+        "source_obj_id": str(img.source_obj_id),
+        "page": int(img.page),
+        "raw_bbox": _bb(img.raw_bbox),
+        "visible_bbox": _bb(img.visible_bbox),
+        "ctm": [float(v) for v in img.ctm],
+        "width_px": int(img.width_px),
+        "height_px": int(img.height_px),
+        "form_depth": int(img.form_depth),
+        "is_clipped": bool(img.is_clipped),
+        "digest": img.digest,
+    }
+
+
+def _pdf_image_from_json(data: Mapping[str, Any]) -> PdfImageObj:
+    def _bb(raw: Any) -> BBox:
+        vals = [float(v) for v in raw]
+        return BBox(vals[0], vals[1], vals[2], vals[3], space=CoordinateSpace.PAGE_NORMALIZED)
+    return PdfImageObj(
+        source_obj_id=str(data.get("source_obj_id") or ""),
+        page=int(data.get("page") or 1),
+        raw_bbox=_bb(data.get("raw_bbox") or [0, 0, 0, 0]),
+        visible_bbox=_bb(data.get("visible_bbox") or data.get("raw_bbox") or [0, 0, 0, 0]),
+        ctm=tuple(float(v) for v in (data.get("ctm") or (1.0, 0.0, 0.0, 1.0, 0.0, 0.0))),
+        width_px=int(data.get("width_px") or 0),
+        height_px=int(data.get("height_px") or 0),
+        form_depth=int(data.get("form_depth") or 0),
+        is_clipped=bool(data.get("is_clipped") or False),
+        digest=data.get("digest"),
+    )
+
 
 _ROLE_TO_IR_ENUM: dict[str, BlockRole] = {
     **{r.value: r for r in BlockRole},
@@ -151,8 +194,7 @@ class EngineOptions:
     pdf_backend: Literal["pdfium", "pymupdf"] = "pdfium"
     materialize_assets: bool = True
     export_markdown: bool = True
-
-
+    association_engine: Literal["legacy", "voe_v2"] = "voe_v2"
 @dataclass(frozen=True, slots=True)
 class BundleResult:
     """Complete result returned by ``parse_document`` and ``derive_document``."""
@@ -494,6 +536,7 @@ def derive_document(
         native_hints = PdfNativeHints()
         page_pdf_lines: dict[int, list[dict[str, Any]]] = {}
         vector_layouts_by_page: dict[int, PageVectorLayout] = {}
+        pdf_images_by_page: dict[int, tuple[PdfImageObj, ...]] = {}
         evidence_cache_hit = False
         existing_doc_ev_path = bundle.evidence_dir / "document_evidence.json"
         existing_cache_path = bundle.evidence_dir / "evidence_cache.json"
@@ -519,6 +562,10 @@ def derive_document(
                         int(pg): from_dict(PageVectorLayout, vl_dict)
                         for pg, vl_dict in (cached.get("vector_layouts") or {}).items()
                     }
+                    pdf_images_by_page = {
+                        int(pg): tuple(_pdf_image_from_json(d) for d in (imgs or []))
+                        for pg, imgs in (cached.get("pdf_images") or {}).items()
+                    }
                     evidence_cache_payload = cached
                     evidence_cache_hit = True
             except Exception:
@@ -528,6 +575,7 @@ def derive_document(
                 page_pdf_lines = {}
                 native_hints = PdfNativeHints()
                 vector_layouts_by_page = {}
+                pdf_images_by_page = {}
 
         if evidence_cache_hit and evidence_cache_payload is not None:
             working_blocks, page_dims_by_page = _raw_document_to_working_blocks(
@@ -550,6 +598,7 @@ def derive_document(
                 page_pdf_lines = {}
                 native_hints = PdfNativeHints()
                 vector_layouts_by_page = {}
+                pdf_images_by_page = {}
 
         if not evidence_cache_hit:
             if has_pdf and pdf_file is not None:
@@ -575,6 +624,13 @@ def derive_document(
                 for ev in page_evidences:
                     if ev.vector_layout is not None:
                         vector_layouts_by_page[ev.page] = ev.vector_layout
+                for _pno in range(doc_handle.page_count):
+                    try:
+                        _imgs = doc_handle.extract_page_images(_pno)
+                    except Exception:
+                        _imgs = ()
+                    if _imgs:
+                        pdf_images_by_page[_pno + 1] = tuple(_imgs)
 
             working_blocks, page_dims_by_page = _raw_document_to_working_blocks(
                 raw_doc,
@@ -614,6 +670,10 @@ def derive_document(
                     "native_hints": to_dict(native_hints),
                     "vector_layouts": {
                         str(pg): to_dict(vl) for pg, vl in vector_layouts_by_page.items()
+                    },
+                    "pdf_images": {
+                        str(pg): [_pdf_image_to_json(im) for im in imgs]
+                        for pg, imgs in pdf_images_by_page.items()
                     },
                     "block_deltas": block_deltas,
                     "removed_keys": removed_keys,
@@ -659,13 +719,80 @@ def derive_document(
 
         live_rows, doc_struct = pre_match_normalize(ordered, arbiter=arbiter_for_seam1)
 
-        # 5. Object association (Figure 12-pass + Table 5-pass + Pairing + OwnershipLedger)
-        stage_res = run_association_stage(
-            live_rows,
-            page_pdf_lines_by_page=page_pdf_lines or None,
-            arbiter=arbiter,
-        )
-
+        # 5. Object association (legacy 18-pass OR unified VOE v2 engine)
+        if opts.association_engine == "voe_v2":
+            bp = getattr(arbiter, "_blueprint", None)
+            chrome_keys = (
+                getattr(bp, "repeating_chrome_keys", frozenset()) if bp is not None else frozenset()
+            )
+            voe_res = run_voe_association(
+                live_rows,
+                doc_id=raw_doc.doc_id,
+                doc_handle=doc_handle if has_pdf else None,
+                vector_layouts_by_page=vector_layouts_by_page or None,
+                pdf_images_by_page=pdf_images_by_page or None,
+                page_dims_by_page=pdf_page_dims or None,
+                arbiter=arbiter,
+                repeating_chrome_keys=chrome_keys,
+            )
+            reader_payload = synthesize_reader_figures(voe_res.figure_inventory, live_rows)
+            _preserve_keys: set[tuple[int, str]] = set()
+            _heading_roles = {
+                "section_heading",
+                "subsection_heading",
+                "sub_subsection_heading",
+                "abstract_heading",
+                "paper_title",
+                "title",
+                "backmatter_heading",
+                "backmatter_boundary_heading",
+                "reference_heading",
+            }
+            for _row in live_rows:
+                _r = str(_row.get("role") or "").strip().lower()
+                _sr = str(_row.get("seed_role") or "").strip().lower()
+                if (_r in _heading_roles or _sr in _heading_roles) and _r not in ("figure_caption", "table_caption"):
+                    _pg = _row.get("page")
+                    _bid = _row.get("block_id")
+                    if _pg is not None and _bid is not None:
+                        _preserve_keys.add((int(_pg), str(_bid)))
+            for _rec in getattr(voe_res.graph, "unmatched_records", ()) or ():
+                if getattr(_rec, "record_kind", "") == "unmatched_caption" and getattr(_rec, "preserve_in_render", False):
+                    for _bid in getattr(_rec, "ocr_block_ids", ()) or ():
+                        _preserve_keys.add((int(_rec.page), str(_bid)))
+            for _ent in voe_res.figure_inventory.get("unmatched_legends") or []:
+                _pg = _ent.get("page")
+                for _bid in _ent.get("block_ids") or ([_ent.get("block_id")] if _ent.get("block_id") else []):
+                    if _pg is not None and _bid:
+                        _preserve_keys.add((int(_pg), str(_bid)))
+            if _preserve_keys and isinstance(reader_payload, dict):
+                _kept = []
+                for _item in reader_payload.get("consumed_caption_block_ids") or []:
+                    if isinstance(_item, Mapping):
+                        _pg = _item.get("page")
+                        _bid = _item.get("block_id")
+                        if _bid is not None and _pg is not None and (int(_pg), str(_bid)) in _preserve_keys:
+                            continue
+                        if _bid is not None and _pg is None and any(str(_bid) == _b for _p, _b in _preserve_keys):
+                            continue
+                    elif isinstance(_item, (list, tuple)) and len(_item) >= 2:
+                        if (int(_item[0]), str(_item[1])) in _preserve_keys:
+                            continue
+                    elif _item is not None and any(str(_item) == _b for _p, _b in _preserve_keys):
+                        continue
+                    _kept.append(_item)
+                reader_payload["consumed_caption_block_ids"] = _kept
+            stage_res = ObjectStageResult(
+                figures=voe_res.figure_inventory,
+                tables=voe_res.table_inventory,
+                reader_payload=reader_payload,
+            )
+        else:
+            stage_res = run_association_stage(
+                live_rows,
+                page_pdf_lines_by_page=page_pdf_lines or None,
+                arbiter=arbiter,
+            )
         # 6. Post-match claim reassertion + object role commit + Seam 4 inner_text writeback
         final_rows, doc_struct = post_match_normalize(
             live_rows,
@@ -674,7 +801,10 @@ def derive_document(
             document_structure=doc_struct,
             arbiter=arbiter_for_seam1,
         )
-        commit_object_roles(final_rows, stage_res.figures, stage_res.tables, arbiter=arbiter)
+        if opts.association_engine == "voe_v2":
+            commit_voe_graph_to_blocks(final_rows, voe_res.graph, stage_res.figures, stage_res.tables)
+        else:
+            commit_object_roles(final_rows, stage_res.figures, stage_res.tables, arbiter=arbiter)
         _sync_render_index_defaults(final_rows)
 
         doc_struct.abstract_span = build_document_abstract_span(final_rows)

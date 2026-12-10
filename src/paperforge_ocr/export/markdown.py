@@ -897,10 +897,16 @@ def render_fulltext_markdown(
 
         # Inline object emission at caption position before checking consumed skip
         if role in {"figure_caption", "figure_caption_candidate"} and bkey is not None and bkey in figure_by_legend_key:
+            start_ln = len(lines)
             _emit_figure(figure_by_legend_key[bkey])
+            if len(lines) > start_ln:
+                _record_block_event(block, start_ln, len(lines), "figure_caption")
             continue
         if role == "table_caption" and bkey is not None and bkey in table_by_caption_key:
+            start_ln = len(lines)
             _emit_table(table_by_caption_key[bkey])
+            if len(lines) > start_ln:
+                _record_block_event(block, start_ln, len(lines), "table_caption")
             continue
 
         # Never emit inner_text or consumed blocks (Design Rule 3)
