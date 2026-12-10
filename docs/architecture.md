@@ -25,15 +25,15 @@ src/paperforge_ocr/
 ├── evidence/         # Single-open PDF spans, text backfill, Layer-0 DocumentBlueprint, xy_cut_plus_order
 ├── layout/           # Fast XY-Cut++ page ordering + container-atomic grouping + read-only diagnostics
 ├── semantics/        # Thin seed_roles, non-destructive structural gates, DecisionLog, claim reassertion
-├── arbiter/          # ONNX MobileNetV3 + NumPy GBDT/MLP hybrid arbiter + frozen 2026.12.01-v1 model bundle
+├── arbiter/          # ONNX MobileNetV3 + NumPy GBDT/MLP hybrid arbiter (see arbiter/models/manifest.json)
 ├── association/      # OwnershipLedger, branch-and-bound pairing solver, figure/table passes, Seam 4 writeback
 ├── materialization/  # PageRenderContext LRU, 3-tier PDF cropping, inner_text expansion, crash-safe journal
-├── export/           # Pure GFM Markdown renderer, role-index, structure-tree, frontmatter projection
+├── export/           # Pure GFM Markdown renderer, role-index, structure-tree, frontmatter, host-agnostic project_bundle
 ├── quality/          # HealthSummary, 6-indicator readiness gate, hash-bound feedback, IR consistency audit
 ├── storage/          # Transactional DocumentBundle with immutable raw/ and atomic derived swap
 ├── runtime/          # Unified parse_document() / derive_document() pipeline and typed error taxonomy
-├── compat/           # Opt-in PaperForge V2 downstream compatibility projector
-└── cli.py            # `paperforge-ocr` CLI (parse, rebuild, inspect, doctor, providers, schema, export-v2)
+├── versioning.py     # Stage-version manifest and selective rebuild signals (`engine_manifest.json`)
+└── cli.py            # `paperforge-ocr` CLI (parse, rebuild, inspect, doctor, providers, schema, export)
 ```
 
 ## ML-First Pipeline Flow
