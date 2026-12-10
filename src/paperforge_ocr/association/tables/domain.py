@@ -221,12 +221,12 @@ def assemble_table_inventory(
         for record in candidate_index.caption_records
         if (resource_page(record["caption"]) or 0, record["caption_block_id"])
         not in matched_caption_keys
-        and record.get("status") != "held"
+        and record.get("status") not in ("held", "merged_into_parent")
     ]
     unmatched_table_entries: list[dict[str, Any]] = []
     for record in candidate_index.caption_records:
         cap_key = (resource_page(record["caption"]) or 0, record["caption_block_id"])
-        if cap_key in matched_caption_keys or record.get("status") == "held":
+        if cap_key in matched_caption_keys or record.get("status") in ("held", "merged_into_parent"):
             continue
         caption = record["caption"]
         unmatched_table_entries.append(

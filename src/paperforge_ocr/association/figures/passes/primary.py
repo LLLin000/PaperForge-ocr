@@ -13,6 +13,7 @@ from paperforge_ocr.association._helpers import (
 )
 from paperforge_ocr.association.figures.scoring import (
     _FIGURE_CONTINUATION_PATTERN,
+    cluster_bbox,
     estimate_page_height,
     extract_figure_marker,
     extract_figure_number,
@@ -224,6 +225,69 @@ def _caption_guided_split_proposals(
         return proposals, split_ids
     return [p for p in proposals if id(p) not in remove_ids] + additions, split_ids
 
+def _unnumbered_caption_between(
+    upper: dict[str, Any], lower: dict[str, Any], page_blocks: list[dict[str, Any]]
+) -> dict[str, Any] | None:
+    ub = upper.get("bbox") or []
+    lb = lower.get("bbox") or []
+    if len(ub) < 4 or len(lb) < 4:
+        return None
+    up_page = resource_page(upper)
+    for blk in page_blocks:
+        if up_page is not None and resource_page(blk) != up_page:
+            continue
+        if str(blk.get("role") or blk.get("seed_role") or "") not in {
+            "figure_caption",
+            "figure_caption_candidate",
+        }:
+            continue
+        txt = str(blk.get("text") or "").strip()
+        if len(txt) < 25 or extract_figure_number(txt) is not None:
+            continue
+        cbb = blk.get("bbox") or []
+        if len(cbb) < 4:
+            continue
+        if not (float(cbb[1]) >= float(ub[3]) and float(cbb[3]) <= float(lb[1])):
+            continue
+        if all(
+            max(0.0, min(float(cbb[2]), float(xbb[2])) - max(float(cbb[0]), float(xbb[0])))
+            / max(1e-6, min(float(cbb[2]) - float(cbb[0]), float(xbb[2]) - float(xbb[0])))
+            >= 0.45
+            for xbb in (ub, lb)
+        ):
+            return blk
+    return None
+
+
+def _split_group_by_unnumbered_captions(
+    group: dict[str, Any], page_blocks: list[dict[str, Any]]
+) -> list[list[dict[str, Any]]]:
+    assets = list(group.get("media_blocks") or [])
+    if len(assets) < 2:
+        return [assets] if assets else []
+    ordered = sorted(
+        assets,
+        key=lambda a: (
+            float((a.get("bbox") or [0, 0, 0, 0])[1]),
+            float((a.get("bbox") or [0, 0, 0, 0])[0]),
+        ),
+    )
+    subgroups: list[list[dict[str, Any]]] = [[ordered[0]]]
+    for asset in ordered[1:]:
+        ab = asset.get("bbox") or [0, 0, 0, 0]
+        separated = any(
+            len(prev.get("bbox") or []) >= 4
+            and len(ab) >= 4
+            and float((prev.get("bbox") or [0, 0, 0, 0])[3]) <= float(ab[1])
+            and _unnumbered_caption_between(prev, asset, page_blocks) is not None
+            for prev in subgroups[-1]
+        )
+        if separated:
+            subgroups.append([asset])
+        else:
+            subgroups[-1].append(asset)
+    return subgroups
+
 
 class PrimarySamePagePass:
     """Match formal legends to same-page semantic candidate groups."""
@@ -267,7 +331,29 @@ class PrimarySamePagePass:
                 continue
 
             legend_fig_no = extract_figure_number(str(legend.get("text", "")))
-            page_groups = [g for g in state.candidate_index.candidate_groups if resource_page(g) == page]
+            raw_page_groups = [
+                g for g in state.candidate_index.candidate_groups if resource_page(g) == page
+            ]
+            page_groups: list[dict[str, Any]] = []
+            for grp in raw_page_groups:
+                pieces = _split_group_by_unnumbered_captions(grp, page_blocks_map.get(page, []))
+                if len(pieces) <= 1:
+                    page_groups.append(grp)
+                    continue
+                for k, piece_assets in enumerate(pieces):
+                    sub = dict(grp)
+                    sub["media_blocks"] = piece_assets
+                    sub["asset_block_ids"] = [
+                        a.get("block_id") for a in piece_assets if a.get("block_id") is not None
+                    ]
+                    sub["cluster_bbox"] = cluster_bbox(
+                        [a.get("bbox", [0, 0, 0, 0]) for a in piece_assets]
+                    )
+                    sub["group_id"] = f"{grp.get('group_id') or 'group'}__sep{k}"
+                    sub["group_evidence"] = list(grp.get("group_evidence") or []) + [
+                        "unnumbered_caption_separator"
+                    ]
+                    page_groups.append(sub)
             is_complex_page = len(page_groups) >= 2 or numbered_count_by_page.get(page, 0) >= 2
             cand_evals: list[tuple[dict[str, Any], dict[str, Any], bool, float]] = []
             batch_items: list[tuple[dict[str, Any], list[dict[str, Any]]]] = []

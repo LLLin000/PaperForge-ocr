@@ -282,6 +282,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default="",
         help="Comma-separated pair heads to preserve from `--preserve-npz` (e.g. `inner_text`).",
     )
+    parser.add_argument(
+        "--with-table-caption-match",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Train optional table_caption_match head when >=10 train positives exist (journal-disjoint).",
+    )
     return parser
 
 
@@ -423,6 +429,7 @@ def main(argv: list[str] | None = None) -> None:
     data: dict[str, dict[str, list[Any]]] = {
         t: {k: [] for k in ("split", "Xg", "Xc", "y", "v3", "meta")} for t in tasks
     }
+    table_data: dict[str, list[Any]] = {k: [] for k in ("split", "Xg", "Xc", "y", "v3", "meta")}
     asset_cls_data: dict[str, list[Any]] = {"split": [], "Xg": [], "Xv": [], "y": []}
     paper_pages_cache: dict[str, int] = {}
     paper_bp_cache: dict[str, Any] = {}
@@ -461,6 +468,13 @@ def main(argv: list[str] | None = None) -> None:
                 t_inner_fig[str(iid)] = f_idx
             for cid in f.get("caption_ids") or []:
                 t_cap_fig[str(cid)] = f_idx
+        t_tables = (rec.get("teacher") or {}).get("tables") or []
+        t_asset_table, t_cap_table = {}, {}
+        for t_idx, tt in enumerate(t_tables):
+            for aid in tt.get("asset_ids") or []:
+                t_asset_table[str(aid)] = t_idx
+            for cid in tt.get("caption_ids") or []:
+                t_cap_table[str(cid)] = t_idx
 
         img_rgb = render_page_rgb(pdf_p, pg, target_w=384, target_h=512)
         feat_chw, ms_ort = run_onnx_page(img_rgb)
@@ -524,6 +538,18 @@ def main(argv: list[str] | None = None) -> None:
                             1 if (si in cap_owner and sj in asset_owner and cap_owner[si] == asset_owner[sj]) else 0,
                         )
                     )
+                    if si in t_cap_table:
+                        pair_specs.append(
+                            (
+                                "table_caption_match",
+                                i,
+                                j,
+                                1 if (sj in t_asset_table and t_cap_table[si] == t_asset_table[sj]) else 0,
+                                0,
+                            )
+                        )
+                    elif si in t_cap_fig and sj in t_asset_table:
+                        pair_specs.append(("table_caption_match", i, j, 0, 0))
 
         uniq_pairs = sorted({(i, j) for _, i, j, _, _ in pair_specs})
         if not uniq_pairs:
@@ -554,7 +580,7 @@ def main(argv: list[str] | None = None) -> None:
             vi, vj, vu = cnn_vecs[i], cnn_vecs[j], union_map[(i, j)]
             cos_ij = float(np.dot(vi, vj) / (np.linalg.norm(vi) * np.linalg.norm(vj) + 1e-6))
             l2_ij = float(np.linalg.norm(vi - vj))
-            d = data[tname]
+            d = table_data if tname == "table_caption_match" else data[tname]
             d["split"].append(split_name)
             xg_vec = geom_cache[(i, j)]
             if tname == "same_figure":
@@ -571,6 +597,17 @@ def main(argv: list[str] | None = None) -> None:
         f"[3/3] ONNX + Pure-NumPy RoIAlign: median={metrics['onnx_cpu_median_ms_per_page']}ms/page "
         f"(p95={metrics['onnx_cpu_p95_ms_per_page']}ms)"
     )
+
+    # Optional table head: reuse journal-disjoint train/eval splits above; only when train positives suffice.
+    if getattr(args, "with_table_caption_match", True) and table_data["y"]:
+        _ts = np.array(table_data["split"])
+        _ty = np.array(table_data["y"], dtype=np.int64)
+        _tr_pos = int(_ty[_ts == "train"].sum()) if (_ts == "train").any() else 0
+        _tr_neg = int((_ty[_ts == "train"] == 0).sum()) if (_ts == "train").any() else 0
+        _ev_m = _ts == "eval"
+        if _tr_pos >= 10 and _tr_neg >= 10 and int(_ev_m.sum()) >= 2 and int(_ty[_ev_m].sum()) >= 1:
+            tasks = (*tasks, "table_caption_match")
+            data["table_caption_match"] = table_data
 
     preserve_heads = {h.strip() for h in str(args.preserve_heads or "").split(",") if h.strip()}
     preserve_store: dict[str, np.ndarray] = {}
@@ -678,6 +715,11 @@ def main(argv: list[str] | None = None) -> None:
             t_metric["multifig_v3_f1"] = round(float(f1_score(y_ev[mf], v3_ev[mf], zero_division=0)), 4)
             t_metric["multifig_late_fusion_f1"] = round(float(f1_score(y_ev[mf], lf_pred[mf], zero_division=0)), 4)
         metrics[tname] = t_metric
+        if tname == "table_caption_match":
+            store[f"{tname}__geom_init"] = np.array([0.0], dtype=np.float32)
+            store[f"{tname}__vis_init"] = np.array([0.0], dtype=np.float32)
+            t_metric["n_train_pos"] = _tr_pos
+            t_metric["n_eval_pos"] = int(y_ev.sum())
 
     a_splits = np.array(asset_cls_data["split"])
     a_tr, a_ev = a_splits == "train", a_splits == "eval"
@@ -842,6 +884,14 @@ def main(argv: list[str] | None = None) -> None:
             "asset_real_fig_vis_total": int(aXv_tr.shape[1]),
             "asset_is_table_geom": int(tXg_tr.shape[1]),
             "asset_is_table_vis_total": int(tXv_tr.shape[1]),
+            **(
+                {
+                    "table_caption_match_geom": int(store["table_caption_match__geom_dim"][0]),
+                    "table_caption_match_vis_total": int(metrics["table_caption_match"]["vis_dim"]),
+                }
+                if "table_caption_match" in metrics
+                else {}
+            ),
         },
         "training_corpus": {
             "role_train_papers": int(split_e1.get("train_count", 0)),

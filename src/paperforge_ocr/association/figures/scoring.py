@@ -715,6 +715,28 @@ def _cluster_semantic_page_assets(
     )
     eff_rescue_h = rescue_h_cap * (1.5 if single_shared_cap_txt else 1.0)
     eff_rescue_v = rescue_v_cap * (1.5 if single_shared_cap_txt else 1.0)
+    def _shares_full_width_caption(ab: list[float], bb: list[float]) -> bool:
+        if len(ab) < 4 or len(bb) < 4:
+            return False
+        row_top = min(float(ab[1]), float(bb[1]))
+        row_bot = max(float(ab[3]), float(bb[3]))
+        y_tol = max(page_height * 0.01, 10.0 if page_height > 10.0 else 0.01)
+        for cbb, _fnum, _txt in formal_numbered_caps:
+            if len(cbb) < 4:
+                continue
+            spans_both = all(
+                max(0.0, min(float(cbb[2]), float(xbb[2])) - max(float(cbb[0]), float(xbb[0])))
+                >= 0.5 * max(1e-6, float(xbb[2]) - float(xbb[0]))
+                for xbb in (ab, bb)
+            )
+            if not spans_both:
+                continue
+            if -y_tol <= float(cbb[1]) - row_bot <= page_height * 0.12:
+                return True
+            if -y_tol <= row_top - float(cbb[3]) <= page_height * 0.12:
+                return True
+        return False
+
 
     def _nearest_caption_idx(asset_bbox: list[float]) -> int | None:
         best_idx: int | None = None
@@ -774,12 +796,21 @@ def _cluster_semantic_page_assets(
             has_sep = has_text_separator(a, b, page_blocks) or (i, j) in caption_hard_cuts
             a_band = column_band_id(ab, page_width)
             b_band = column_band_id(bb, page_width)
+            _y_ov_ratio = max(0.0, min(ab[3], bb[3]) - max(ab[1], bb[1])) / max(
+                1e-6, min(ab[3] - ab[1], bb[3] - bb[1])
+            )
+            _aligned_shared_fw = (
+                _y_ov_ratio >= 0.65
+                and h_gap <= h_threshold
+                and _shares_full_width_caption(ab, bb)
+            )
             cross_col_stack_veto = (
                 h_gap > 0
                 and a_band is not None
                 and b_band is not None
                 and a_band != b_band
                 and (i in same_column_neighbors or j in same_column_neighbors)
+                and not _aligned_shared_fw
             )
             rule_merge = (
                 h_gap <= h_threshold
@@ -817,6 +848,7 @@ def _cluster_semantic_page_assets(
         fpw, fph = infer_page_dims(page_blocks or page_assets) if vlayout is not None else (1200.0, 1600.0)
 
         col_distinct_caps: dict[int, set[str]] = {}
+        col_distinct_cap_boxes: dict[int, list[tuple[str, list[float]]]] = {}
         for blk in page_blocks:
             cap_txt = str(blk.get("text") or "").strip()
             cap_bb = blk.get("bbox")
@@ -828,6 +860,19 @@ def _cluster_semantic_page_assets(
             fnum = extract_figure_number(cap_txt)
             if fnum is not None:
                 col_distinct_caps.setdefault(cap_band, set()).add(str(fnum))
+                col_distinct_cap_boxes.setdefault(cap_band, []).append((str(fnum), cap_bb))
+
+        def _near_distinct_fnums(band: int | None, asset_bb: list[float]) -> set[str]:
+            if band is None or len(asset_bb) < 4:
+                return set()
+            out: set[str] = set()
+            for fnum_s, cbb in col_distinct_cap_boxes.get(band, []):
+                if len(cbb) < 4:
+                    continue
+                v_gap = max(0.0, float(cbb[1]) - float(asset_bb[3]), float(asset_bb[1]) - float(cbb[3]))
+                if v_gap <= page_height * 0.18:
+                    out.add(fnum_s)
+            return out
 
         corr_scores: dict[tuple[int, int], float] = {}
         hard_cuts: set[tuple[int, int]] = set(caption_hard_cuts)
@@ -845,6 +890,8 @@ def _cluster_semantic_page_assets(
             a, b = page_assets[i], page_assets[j]
             a_band = column_band_id(a.get("bbox", [0, 0, 0, 0]), page_width)
             b_band = column_band_id(b.get("bbox", [0, 0, 0, 0]), page_width)
+            _near_a = _near_distinct_fnums(a_band, a.get("bbox", [0, 0, 0, 0]))
+            _near_b = _near_distinct_fnums(b_band, b.get("bbox", [0, 0, 0, 0]))
             if (
                 not rule_merge
                 and a_band is not None
@@ -853,6 +900,9 @@ def _cluster_semantic_page_assets(
                 and col_distinct_caps.get(a_band)
                 and col_distinct_caps.get(b_band)
                 and col_distinct_caps[a_band].isdisjoint(col_distinct_caps[b_band])
+                and (_near_a - _near_b)
+                and (_near_b - _near_a)
+                and not _shares_full_width_caption(a.get("bbox", [0, 0, 0, 0]), b.get("bbox", [0, 0, 0, 0]))
             ):
                 hard_cuts.add((i, j))
                 continue
@@ -1334,7 +1384,7 @@ def build_composite_parent_figure_groups_visual_only(
     structured_blocks: list[dict[str, Any]],
     page_width: float,
 ) -> list[dict[str, Any]]:
-    del assets, structured_blocks, page_width
+    del assets, page_width
     groups_by_page: dict[int, list[dict[str, Any]]] = {}
     for group in atomic_groups:
         groups_by_page.setdefault(resource_page(group) or 0, []).append(group)
@@ -1351,6 +1401,40 @@ def build_composite_parent_figure_groups_visual_only(
             overlap = max(0.0, min(b1[2], b2[2]) - max(b1[0], b2[0]))
             min_w = min(b1[2] - b1[0], b2[2] - b2[0])
             return overlap / min_w if min_w > 0 else 0.0
+
+        def _has_intervening_unnumbered_caption(
+            b1: list[float], b2: list[float], _page: int = page
+        ) -> bool:
+            if len(b1) < 4 or len(b2) < 4:
+                return False
+            if float(b1[3]) <= float(b2[1]):
+                upper, lower = b1, b2
+            elif float(b2[3]) <= float(b1[1]):
+                upper, lower = b2, b1
+            else:
+                return False
+            for blk in structured_blocks:
+                if resource_page(blk) != _page:
+                    continue
+                if str(blk.get("role") or blk.get("seed_role") or "") not in {
+                    "figure_caption",
+                    "figure_caption_candidate",
+                }:
+                    continue
+                txt_c = str(blk.get("text") or "").strip()
+                if len(txt_c) < 25 or extract_figure_number(txt_c) is not None:
+                    continue
+                cbb = blk.get("bbox") or []
+                if len(cbb) < 4 or not (float(cbb[1]) >= float(upper[3]) and float(cbb[3]) <= float(lower[1])):
+                    continue
+                if all(
+                    max(0.0, min(float(cbb[2]), float(xbb[2])) - max(float(cbb[0]), float(xbb[0])))
+                    / max(1e-6, min(float(cbb[2]) - float(cbb[0]), float(xbb[2]) - float(xbb[0])))
+                    >= 0.45
+                    for xbb in (upper, lower)
+                ):
+                    return True
+            return False
 
         def _sim(b1: list[float], b2: list[float], idx0: int, idx1: int) -> float:
             if len(b1) < 4 or len(b2) < 4:
@@ -1377,8 +1461,12 @@ def build_composite_parent_figure_groups_visual_only(
                 bj = page_groups[j].get("cluster_bbox") or [0, 0, 0, 0]
                 if len(bi) < 4 or len(bj) < 4:
                     continue
-                if _x_overlap_ratio(bi, bj) >= 0.5 and (
-                    _sim(bi, bj, 1, 3) >= 0.4 or _sim(bi, bj, 0, 2) >= 0.5
+                if (
+                    _x_overlap_ratio(bi, bj) >= 0.5
+                    and (
+                        _sim(bi, bj, 1, 3) >= 0.4 or _sim(bi, bj, 0, 2) >= 0.5
+                    )
+                    and not _has_intervening_unnumbered_caption(bi, bj)
                 ):
                     union(i, j)
 

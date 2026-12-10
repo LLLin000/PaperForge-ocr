@@ -229,6 +229,17 @@ class TableWeakCaptionRecoveryPass:
             record["caption"] = materialized
             record["caption_text"] = str(materialized.get("text", "") or "")
             record["continuation_ids"] = continuation_ids
+            if continuation_ids:
+                parent_page = resource_page(caption)
+                for other_record in state.candidate_index.caption_records:
+                    if other_record is record:
+                        continue
+                    if str(other_record.get("caption_block_id", "")) not in continuation_ids:
+                        continue
+                    if resource_page(other_record["caption"]) != parent_page:
+                        continue
+                    other_record["status"] = "merged_into_parent"
+                    other_record["merged_into_caption_block_id"] = record["caption_block_id"]
             if record["is_validation_first_candidate"]:
                 cp = resource_page(caption) or 0
                 same_page_assets = state.candidate_index.assets_by_page.get(cp, [])
@@ -567,6 +578,7 @@ class TableSamePagePass:
             )
             weights: dict[tuple[int, int], float] = {}
             score_lookup: dict[tuple[int, int], dict[str, Any]] = {}
+            ml_pairs: list[tuple[int, int, float, dict[str, Any], dict[str, Any]]] = []
             for ci, rec in enumerate(pg_records_sorted):
                 cap = rec["caption"]
                 cbb = cap.get("bbox") or [0, 0, 0, 0]
@@ -599,6 +611,23 @@ class TableSamePagePass:
                         tie_adj = 0.001 * float(_bare_table_tie_break(sc, cap, asset)[1])
                     weights[(ci, ai)] = base + (0.12 if in_own_band else 0.0) + tie_adj
                     score_lookup[(ci, ai)] = sc
+                    ml_pairs.append((ci, ai, base, cap, asset))
+            if arb_hybrid and ml_pairs:
+                ml_fn = resolve_arbiter_method(arbiter, "score_table_caption_match_batch")
+                if ml_fn is not None:
+                    pg_blocks = [b for b in state.corpus.blocks if resource_page(b) == pg]
+                    ml_probs = ml_fn(pg, [(cap0, [asset0]) for _, _, _, cap0, asset0 in ml_pairs], pg_blocks)
+                    if ml_probs is not None:
+                        for (ci, ai, base, _cap0, _asset0), p_ml in zip(ml_pairs, ml_probs, strict=False):
+                            if not isinstance(p_ml, (int, float)) or isinstance(p_ml, bool):
+                                continue
+                            fused = 0.45 * base + 0.55 * float(p_ml)
+                            weights[(ci, ai)] += fused - base
+                            sc = score_lookup[(ci, ai)]
+                            sc["score"] = fused
+                            ev = sc.setdefault("evidence", [])
+                            if isinstance(ev, list):
+                                ev.append("arbiter_table_caption_match")
             assignment = solve_optimal_bipartite_assignment(
                 len(pg_records_sorted), len(avail_assets), weights, min_weight=0.40
             )

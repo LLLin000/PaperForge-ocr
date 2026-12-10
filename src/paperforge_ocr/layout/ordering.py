@@ -269,8 +269,68 @@ def split_merged_heading_blocks(blocks: list[dict[str, Any]]) -> list[dict[str, 
     return result
 
 
+_DEDUP_MEDIA_LABELS = frozenset(
+    {"figure", "table", "image", "figure_image", "table_image", "chart", "diagram", "illustration", "photo", "media_asset"}
+)
+_DEDUP_MEDIA_ROLES = frozenset({"media_asset", "figure_image", "table_image", "figure", "table", "image"})
+
+
+def _norm_text_for_dedup(s: str) -> str:
+    return re.sub(r"[^\w]+", "", s.lower(), flags=re.UNICODE)
+
+
+def _suppress_nested_duplicate_text_boxes(blocks: list[dict[str, Any]]) -> None:
+    """Suppress non-empty sub-boxes whose text is a verbatim subset of a larger
+    overlapping parent on the same page (e.g. OCR re-detecting one catalog
+    line inside a wider frontmatter block). Parent and non-subset blocks stay."""
+    by_page: dict[int, list[dict[str, Any]]] = defaultdict(list)
+    for b in blocks:
+        by_page[int(b.get("page") or 0)].append(b)
+    for page_blocks in by_page.values():
+        cands: list[tuple[dict[str, Any], tuple[float, float, float, float], float, str]] = []
+        for b in page_blocks:
+            if str(b.get("role") or "").lower() == "noise":
+                continue
+            labels = {
+                str(b.get(k) or "").lower()
+                for k in ("raw_label", "block_label", "label", "role")
+            }
+            if labels & _DEDUP_MEDIA_LABELS or labels & _DEDUP_MEDIA_ROLES:
+                continue
+            text = str(b.get("text") or b.get("block_content") or "").strip()
+            if not text:
+                continue
+            bb = _bbox_tuple(b)
+            if bb is None:
+                continue
+            area = max(0.0, bb[2] - bb[0]) * max(0.0, bb[3] - bb[1])
+            if area <= 0.0:
+                continue
+            cands.append((b, bb, area, _norm_text_for_dedup(text)))
+        if len(cands) < 2:
+            continue
+        parents = sorted(cands, key=lambda c: -c[2])
+        for b, bb, area_b, norm_b in cands:
+            if len(norm_b) < 4:
+                continue
+            for a, abb, area_a, norm_a in parents:
+                if a is b or area_a <= area_b:
+                    continue
+                if norm_b not in norm_a:
+                    continue
+                ix = max(0.0, min(bb[2], abb[2]) - max(bb[0], abb[0]))
+                iy = max(0.0, min(bb[3], abb[3]) - max(bb[1], abb[1]))
+                if (ix * iy) / area_b >= 0.85:
+                    b["role"] = "noise"
+                    b["render_default"] = False
+                    b["index_default"] = False
+                    b["_duplicate_of"] = str(a.get("block_id") or "")
+                    break
+
+
 def merge_box_content(blocks: list[dict[str, Any]]) -> None:
     """Merge callout box body blocks (`Box N` / `Key insights`) into `_container_text`."""
+    _suppress_nested_duplicate_text_boxes(blocks)
     page_widths: dict[int, float] = {}
     for b in blocks:
         pg = int(b.get("page") or 0)
