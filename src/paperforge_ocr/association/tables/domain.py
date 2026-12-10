@@ -82,6 +82,8 @@ def classify_table_asset_family(block: dict[str, Any]) -> str:
         or block.get("asset_family_hint") == "table_like"
     ):
         return "table_like"
+    if raw_label in {"chart", "figure"}:
+        return "figure_like"
     if role == "media_asset" or explicit_role == "media_asset":
         return "ambiguous"
     if block.get("asset_family_hint") == "figure_like":

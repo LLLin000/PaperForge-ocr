@@ -200,3 +200,107 @@ def test_extended_data_table_caption_rescued() -> None:
     matched = [t for t in inv["tables"] if t.get("has_asset")]
     assert len(matched) == 1
     assert matched[0]["asset_block_id"] == "ed_asset"
+
+class _StubIsTableArbiter:
+    mode = "hybrid"
+
+    def __init__(self, probs: dict[str, float]) -> None:
+        self.probs = probs
+        self.calls: list[int] = []
+
+    def get_blueprint(self) -> None:
+        return None
+
+    def record_shadow_event(self, _event: dict[str, Any]) -> None:
+        pass
+
+    def score_same_figure_batch(self, *_args: Any, **_kwargs: Any) -> None:
+        return None
+
+    def score_caption_match_batch(self, *_args: Any, **_kwargs: Any) -> None:
+        return None
+
+    def score_assets_real_figure_batch(self, _page: int, assets: list[dict[str, Any]], *_args: Any) -> list[float]:
+        return [1.0 for _ in assets]
+
+    def score_assets_is_table_batch(
+        self, page: int, assets: list[dict[str, Any]], _page_blocks: list[dict[str, Any]], vlayout: Any = None
+    ) -> list[float]:
+        self.calls.append(page)
+        return [self.probs.get(str(a.get("block_id", "")), 0.0) for a in assets]
+
+
+def test_e_hybrid_precision_guard_real_figure_not_stolen_as_table() -> None:
+    arbiter = _StubIsTableArbiter({"fig_img": 0.05})
+    blocks = [
+        _blk(
+            "tbl_cap",
+            1,
+            role="table_caption",
+            raw_label="figure_title",
+            bbox=[100.0, 100.0, 600.0, 130.0],
+            text="Table 1. Results",
+        ),
+        _blk(
+            "fig_img",
+            1,
+            role="media_asset",
+            raw_label="image",
+            bbox=[100.0, 200.0, 1100.0, 600.0],
+        ),
+    ]
+    res = run_association_stage(blocks, arbiter=arbiter)
+    assert arbiter.calls
+    tables = [t for t in res.tables["tables"] if t.get("has_asset")]
+    assert tables == []
+    fig_blk = next(b for b in blocks if b["block_id"] == "fig_img")
+    assert fig_blk.get("asset_is_table") == 0.05
+    assert fig_blk.get("_asset_is_table_scored") is True
+    assert fig_blk.get("asset_family_hint") != "table_like"
+
+
+def test_f_hybrid_ml_image_table_rescue_with_existing_page_asset() -> None:
+    arbiter = _StubIsTableArbiter({"fig_img": 0.04, "tbl_img": 0.88})
+    blocks = [
+        _blk(
+            "fig_cap",
+            1,
+            role="figure_caption_candidate",
+            raw_label="figure_title",
+            bbox=[100.0, 100.0, 600.0, 130.0],
+            text="Figure 1. Chart",
+        ),
+        _blk(
+            "fig_img",
+            1,
+            role="media_asset",
+            raw_label="image",
+            bbox=[100.0, 150.0, 600.0, 400.0],
+        ),
+        _blk(
+            "tbl_cap",
+            1,
+            role="table_caption",
+            raw_label="figure_title",
+            bbox=[100.0, 450.0, 600.0, 480.0],
+            text="Table 1. Results",
+        ),
+        _blk(
+            "tbl_img",
+            1,
+            role="media_asset",
+            raw_label="image",
+            bbox=[100.0, 500.0, 1100.0, 800.0],
+        ),
+    ]
+    res = run_association_stage(blocks, arbiter=arbiter)
+    assert arbiter.calls
+    tables = [t for t in res.tables["tables"] if t.get("has_asset")]
+    assert len(tables) == 1
+    assert tables[0]["asset_block_id"] == "tbl_img"
+    fig_owned = {
+        str(a.get("block_id"))
+        for fig in res.figures.get("matched_figures", [])
+        for a in (fig.get("matched_assets") or [])
+    }
+    assert fig_owned == {"fig_img"}

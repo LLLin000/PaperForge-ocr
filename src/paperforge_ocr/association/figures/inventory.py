@@ -937,9 +937,7 @@ def _collect_table_owned_asset_ids(table_inventory: dict[str, Any]) -> set[tuple
     for table in table_inventory.get("tables", []):
         if not table.get("has_asset"):
             continue
-        aid = asset_page_id(resource_page(table) or 0, table.get("asset_block_id", ""))
-        if aid is not None:
-            owned.add(aid)
+        owned.update(_table_asset_keys(table))
     return owned
 
 
@@ -1153,6 +1151,13 @@ def _continuous_cross_type_evidence(
     p_table = asset_is_table_probability(asset)
     if p_table:
         tbl_ev += 0.30 * p_table
+    if (
+        asset.get("_asset_is_table_scored")
+        and raw_label not in {"table", "table_image"}
+        and role not in {"table_html", "table_asset"}
+        and not asset.get("_has_vector_table")
+    ):
+        fig_ev += 0.35 * (1.0 - p_table)
     for caption, is_table in ((figure_caption, False), (table_caption, True)):
         gap = _edge_gap(caption if isinstance(caption, dict) else None, asset, height)
         prox = 0.20 * max(0.0, 1.0 - gap / 0.25) if gap is not None else 0.0
@@ -1449,6 +1454,9 @@ def resolve_media_asset_conflicts(
 
     kept_figures: list[dict[str, Any]] = []
     blocks_map = _blocks_by_key(structured) if structured else {}
+    losing_fig_ids: set[str] = set()
+    dropped_fig_ids: set[str] = set()
+    table_asset_regions: list[tuple[int, list[float]]] = []
 
     for fig in figure_inventory.get("matched_figures", []):
         fig_keys = sorted(_matched_asset_keys(fig))
@@ -1563,6 +1571,14 @@ def resolve_media_asset_conflicts(
                         blk["role"] = "table_html"
                         if blk.get("role_candidate") == "figure_asset":
                             blk["role_candidate"] = "table_html"
+                    _fig_id = str(fig.get("figure_id") or "")
+                    if _fig_id:
+                        losing_fig_ids.add(_fig_id)
+                        if not fig_survives:
+                            dropped_fig_ids.add(_fig_id)
+                    _tbl_bbox = (blk.get("bbox") if blk is not None else None) or table.get("asset_bbox") or []
+                    if len(_tbl_bbox) >= 4:
+                        table_asset_regions.append((int(conflict_id[0]), [float(_tbl_bbox[0]), float(_tbl_bbox[1]), float(_tbl_bbox[2]), float(_tbl_bbox[3])]))
                 else:
                     tables_by_asset.pop(conflict_id, None)
 
@@ -1587,6 +1603,37 @@ def resolve_media_asset_conflicts(
                 for u in unmatched
             ):
                 unmatched.append({"block_id": leg_bid, "page": leg_page, "text": fig.get("text", "")})
+    if structured and (losing_fig_ids or dropped_fig_ids or table_asset_regions):
+        surviving_ids = {str(f.get("figure_id") or "") for f in kept_figures if f.get("figure_id")}
+        for blk in structured:
+            owner = str(blk.get("_object_owner_id") or "")
+            if owner and owner in surviving_ids and owner not in losing_fig_ids:
+                continue
+            bb = blk.get("bbox") or []
+            in_table_region = False
+            if len(bb) >= 4:
+                blk_page = resource_page(blk) or 0
+                for tpg, tb in table_asset_regions:
+                    if tpg == blk_page and float(bb[0]) >= tb[0] and float(bb[1]) >= tb[1] and not float(bb[2]) > tb[2] and not float(bb[3]) > tb[3]:
+                        in_table_region = True
+                        break
+            reset_owner = bool(owner and (owner in dropped_fig_ids or (owner in losing_fig_ids and in_table_region)))
+            clear_contained = bool(blk.get("_figure_contained") and in_table_region)
+            if reset_owner:
+                blk["_figure_contained"] = False
+                for own_key in ("_object_owner_family", "_object_owner_id", "_object_owner_role", "_object_association_reason", "_object_writeback_phase", "_object_consumed"):
+                    blk.pop(own_key, None)
+                if str(blk.get("role") or "") == "figure_inner_text":
+                    seed = str(blk.get("seed_role") or "")
+                    blk["role"] = seed if seed and seed != "figure_inner_text" else "body_paragraph"
+                    blk["render_default"] = True
+                    blk["index_default"] = True
+            elif clear_contained:
+                blk["_figure_contained"] = False
+                if str(blk.get("role") or "") == "figure_inner_text" and not owner:
+                    blk["role"] = "body_paragraph"
+                    blk["render_default"] = True
+                    blk["index_default"] = True
 
     figure_inventory["matched_figures"] = kept_figures
     figure_inventory["official_figure_count"] = len(kept_figures)

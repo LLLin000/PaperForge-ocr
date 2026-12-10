@@ -354,14 +354,20 @@ def score_table_match(
     if p_table >= 0.45 and "table_family" not in evidence:
         score += 0.15 * p_table
         evidence.append("ml_table_evidence")
+    if asset.get("_has_vector_table") and "table_family" not in evidence:
+        score += 0.15
+        evidence.append("vector_table_evidence")
+    # ponytail: blind geometry fallback only when no ML score exists (non-hybrid);
+    # scored assets rely on ml/vector evidence above, never on x-overlap alone.
     if (
-        "table_family" not in evidence
+        not asset.get("_asset_is_table_scored")
+        and "table_family" not in evidence
         and len(caption_bbox) >= 4
         and len(asset_bbox) >= 4
         and _bbox_x_overlap_ratio(caption_bbox, asset_bbox) >= 0.5
         and asset_page is not None
         and caption_page is not None
-        and abs(int(asset_page) - int(caption_page)) <= 1
+        and abs(int(asset_page) - int(caption_page)) in {0, 1}
     ):
         score += 0.10
         evidence.append("geometry_table_candidate")
