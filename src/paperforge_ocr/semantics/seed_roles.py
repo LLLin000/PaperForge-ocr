@@ -129,6 +129,27 @@ def _is_cjk_dominant(text: str) -> bool:
     cjk_cnt = len(_CJK_CHAR_RE.findall(text))
     return cjk_cnt >= max(2, int(len(text) * 0.25))
 
+_CHROME_FOOTER_RE = re.compile(
+    r"(https?://|www\.|\bdoi\b|10\.\d{4,9}/|©|copyright|all rights reserved|creative commons|\blicen[cs]e\b"
+    r"|downloaded from|correspondence|e-?mail|[a-z0-9._%+\-]+@[a-z0-9.\-]+\.[a-z]{2,}"
+    r"|\breceived\b|\baccepted\b|published online|\bvol(?:ume)?\.?\s*\d+|\bissue\b"
+    r"|neutral with regard to jurisdictional|jurisdictional claims|institutional affiliations"
+    r"|open access article distributed|permission to reproduce)",
+    re.I,
+)
+
+
+def _is_long_footer_prose(text: str) -> bool:
+    if 80 > len(text):
+        return False
+    if _CHROME_FOOTER_RE.search(text):
+        return False
+    alpha = [ch for ch in text if ch.isalpha()]
+    if len(alpha) >= 10 and sum(ch.isupper() for ch in alpha) >= 0.8 * len(alpha):
+        return False
+    return len(text.split()) >= 10 or len(_CJK_CHAR_RE.findall(text)) >= 30
+
+
 
 _PAGE1_CALLOUT_HEADS = frozenset(
     {
@@ -500,6 +521,8 @@ def assign_seed_role(
         return RoleAssignment("structured_insert_candidate", 0.70, ["bulleted list labeled table"])
     if raw_label in {"image", "chart", "figure", "table"}:
         return RoleAssignment("media_asset", 0.90, [f"media label: {raw_label}"])
+    if raw_label == "footer" and _is_long_footer_prose(text):
+        return RoleAssignment("body_paragraph", 0.62, ["long footer prose guard"])
     if raw_label in {"header", "header_image", "footer", "footer_image", "number"}:
         return RoleAssignment("noise", 0.90, [f"chrome label: {raw_label}"])
     if raw_label == "aside_text" and x1 <= 0.14 and text and all(ch.isdigit() or ch.isspace() for ch in text):

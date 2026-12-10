@@ -1,0 +1,76 @@
+"""Unified Visual Object Engine (VOE) — Frozen Data & Interface Contracts.
+
+RFC reference: ``docs/VOE_ARCHITECTURE_RFC.md`` (Frozen v1.0).
+
+This package is strictly additive in Phase 1: it defines the immutable four-layer
+contracts (Evidence -> Proposal -> Association -> VisualObject Graph) and never
+mutates legacy association pools, ownership ledgers, or writeback flows.
+"""
+
+from paperforge_ocr.voe.schema import (
+    AssetProposal,
+    AssetRef,
+    BlockOwnershipEntry,
+    BlockTerminalState,
+    CaptionEdgeScore,
+    CaptionRef,
+    CaptionSlotKind,
+    CaptionUnit,
+    ChildTextEdgeScore,
+    ChildTextRef,
+    ColumnContext,
+    CompositionKind,
+    EvidenceBlock,
+    EvidenceBundle,
+    EvidenceProvider,
+    FloatRegionProposal,
+    ObjectProfile,
+    ObjectProvenance,
+    ObjectRoleKind,
+    ObjectStatus,
+    PageEvidenceBundle,
+    PageGeometry,
+    PairEdgeScore,
+    PdfImageObj,
+    PdfPathObj,
+    RepresentationKind,
+    SemanticKind,
+    TextCandidate,
+    UnmatchedTerminalRecord,
+    VisualObject,
+    VisualObjectGraph,
+)
+
+__all__ = [
+    "AssetProposal",
+    "AssetRef",
+    "BlockOwnershipEntry",
+    "BlockTerminalState",
+    "CaptionEdgeScore",
+    "CaptionRef",
+    "CaptionSlotKind",
+    "CaptionUnit",
+    "ChildTextEdgeScore",
+    "ChildTextRef",
+    "ColumnContext",
+    "CompositionKind",
+    "EvidenceBlock",
+    "EvidenceBundle",
+    "EvidenceProvider",
+    "FloatRegionProposal",
+    "ObjectProfile",
+    "ObjectProvenance",
+    "ObjectRoleKind",
+    "ObjectStatus",
+    "PageEvidenceBundle",
+    "PageGeometry",
+    "PairEdgeScore",
+    "PdfImageObj",
+    "PdfPathObj",
+    "RepresentationKind",
+    "SemanticKind",
+    "TextCandidate",
+    "UnmatchedTerminalRecord",
+    "VisualObject",
+    "VisualObjectGraph",
+]

@@ -16,6 +16,7 @@ from paperforge_ocr.evidence.blueprint import (
     parse_pdf_native_hints_raw,
     xy_cut_plus_order,
 )
+from paperforge_ocr.evidence.float_regions import compute_pair_float_features, propose_float_regions
 from paperforge_ocr.evidence.pdf_spans import (
     backfill_missing_text_from_pdf,
     backfill_span_metadata_from_pdf,
@@ -32,6 +33,7 @@ __all__ = [
     "backfill_missing_text_from_pdf",
     "backfill_span_metadata_from_pdf",
     "build_document_blueprint",
+    "compute_pair_float_features",
     "count_h_rules_in_box",
     "decode_macro_zones",
     "detect_split_paragraph_continuations",
@@ -47,5 +49,6 @@ __all__ = [
     "overlaps_table_band",
     "parse_pdf_native_hints_raw",
     "pdf_lines_from_evidences",
+    "propose_float_regions",
     "xy_cut_plus_order",
 ]

@@ -6,7 +6,7 @@ import os
 from collections import defaultdict
 from contextlib import redirect_stderr
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from PIL import Image
 
@@ -24,6 +24,9 @@ from paperforge_ocr.pdf.backend import (
     sanitize_native_hints,
     strip_font_subset_prefix,
 )
+
+if TYPE_CHECKING:
+    from paperforge_ocr.voe.schema import PdfImageObj
 
 
 class PyMuPDFDocumentHandle:
@@ -171,6 +174,10 @@ class PyMuPDFDocumentHandle:
                 }
             )
         return distill_page_vector_layout(page_index + 1, raw_items, float(rect.width), float(rect.height))
+
+    def extract_page_images(self, page_index: int) -> tuple[PdfImageObj, ...]:
+        # ponytail: PyMuPDF backend intentionally returns no VOE image evidence in Phase 1 (pdfium is primary).
+        return ()
 
     def extract_native_hints(self) -> PdfNativeHints:
         n_pgs = len(self._doc)

@@ -2243,14 +2243,26 @@ class HybridOCRArbiter:
                 "unknown_structural",
                 "body_paragraph",
                 "footnote",
+                "figure_caption",
                 "figure_caption_candidate",
+                "table_caption",
+                "table_caption_candidate",
             ):
-                can_demote = True
-                if old_role == "body_paragraph" and rl_low not in ("header", "footer", "number", "aside_text"):
+                txt_c = str(b.get("text") or b.get("block_content") or "").strip()
+                if RE_FIG_CAP.match(txt_c) or RE_TBL_CAP.match(txt_c):
+                    can_demote = False
+                elif old_role in (
+                    "figure_caption",
+                    "figure_caption_candidate",
+                    "table_caption",
+                    "table_caption_candidate",
+                ) or (old_role == "body_paragraph" and rl_low not in ("header", "footer", "number", "aside_text")):
                     if pg not in page_dims_cache:
                         page_dims_cache[pg] = infer_page_dims([x for x in structured_blocks if int(x.get("page") or 1) == pg])
                     nb_c = norm_box(b, *page_dims_cache[pg])
-                    can_demote = nb_c[3] <= 0.13 or nb_c[1] >= 0.87 or nb_c[2] <= 0.12 or nb_c[0] >= 0.88
+                    can_demote = (0.13 >= nb_c[3]) or (nb_c[1] >= 0.87) or (0.12 >= nb_c[2]) or (nb_c[0] >= 0.88)
+                else:
+                    can_demote = True
                 if can_demote:
                     _emit(b, old_role, "noise", 0.99, "blueprint_repeating_chrome", render_default=False, index_default=False)
                     continue

@@ -34,6 +34,7 @@ from paperforge_ocr.pdf.backend import (
     sanitize_native_hints,
     strip_font_subset_prefix,
 )
+from paperforge_ocr.voe.schema import PdfImageObj
 
 _CROP_ROUND_EPS = 1e-6
 _DEFAULT_CHAR_DIR: tuple[float, float] = (1.0, -0.0)
@@ -895,6 +896,129 @@ class PdfiumDocumentHandle:
         layout = distill_page_vector_layout(page_index + 1, raw_items, disp_w, disp_h)
         self._cache_put(self._vectors_cache, page_index, layout)
         return layout
+
+    def extract_page_images(self, page_index: int) -> tuple[PdfImageObj, ...]:
+        """Extract native PDF image placements via recursive Form walk (VOE P0-B, additive-only).
+
+        Never rasterizes or decodes pixels: bounds come from FPDFPageObj_GetBounds
+        composed with ancestor Form CTMs, then mapped through the exact CropBox
+        and page rotation into PAGE_NORMALIZED (same convention as extract_page_vectors).
+        """
+        disp_w, disp_h, rot, _ = self._page_geom(page_index)
+        page = self._doc[page_index]
+        try:
+            try:
+                cb = page.get_cropbox()
+                crop_x0, crop_y0 = float(cb[0]), float(cb[1])
+                crop_x1, crop_y1 = float(cb[2]), float(cb[3])
+            except Exception:
+                # ponytail: _page_geom's cached crop falls back to display size; derive unrotated dims.
+                unrot_w0, unrot_h0 = (disp_h, disp_w) if rot in (90, 270) else (disp_w, disp_h)
+                crop_x0, crop_y0, crop_x1, crop_y1 = 0.0, 0.0, unrot_w0, unrot_h0
+            unrot_w = max(1.0, crop_x1 - crop_x0)
+            unrot_h = max(1.0, crop_y1 - crop_y0)
+
+            results: list[PdfImageObj] = []
+            l_val = ctypes.c_float()
+            b_val = ctypes.c_float()
+            r_val = ctypes.c_float()
+            t_val = ctypes.c_float()
+            px_w = ctypes.c_uint()
+            px_h = ctypes.c_uint()
+            fmat = pdfium_c.FS_MATRIX()
+            byref_l = ctypes.byref(l_val)
+            byref_b = ctypes.byref(b_val)
+            byref_r = ctypes.byref(r_val)
+            byref_t = ctypes.byref(t_val)
+            byref_pw = ctypes.byref(px_w)
+            byref_ph = ctypes.byref(px_h)
+            get_type = pdfium_c.FPDFPageObj_GetType
+            get_mat = pdfium_c.FPDFPageObj_GetMatrix
+            count_form = pdfium_c.FPDFFormObj_CountObjects
+            get_form_obj = pdfium_c.FPDFFormObj_GetObject
+            get_bounds = pdfium_c.FPDFPageObj_GetBounds
+            get_pixel_size = getattr(pdfium_c, "FPDFImageObj_GetImagePixelSize", None)
+            form_type = pdfium_c.FPDF_PAGEOBJ_FORM
+            image_type = pdfium_c.FPDF_PAGEOBJ_IMAGE
+
+            def _walk(
+                obj: Any,
+                ctm: tuple[float, float, float, float, float, float],
+                depth: int,
+                path_sig: str,
+            ) -> None:
+                if not obj or depth > 8:
+                    return
+                otype = int(get_type(obj))
+                if otype == form_type:
+                    if get_mat(obj, fmat):
+                        nctm = _compose_ctm(ctm, (fmat.a, fmat.b, fmat.c, fmat.d, fmat.e, fmat.f))
+                    else:
+                        nctm = ctm
+                    for j in range(int(count_form(obj))):
+                        _walk(get_form_obj(obj, j), nctm, depth + 1, f"{path_sig}.{j}")
+                    return
+                if otype != image_type:
+                    return
+                if not get_bounds(obj, byref_l, byref_b, byref_r, byref_t):
+                    return
+                x0, y0, x1, y1 = _transform_bounds_to_top_left(
+                    l_val.value,
+                    b_val.value,
+                    r_val.value,
+                    t_val.value,
+                    ctm,
+                    crop_x0,
+                    crop_y0,
+                    unrot_w,
+                    unrot_h,
+                    rot,
+                )
+                raw = BBox(
+                    x0 / max(1.0, disp_w),
+                    y0 / max(1.0, disp_h),
+                    x1 / max(1.0, disp_w),
+                    y1 / max(1.0, disp_h),
+                    CoordinateSpace.PAGE_NORMALIZED,
+                )
+                # ponytail: visible_bbox clamps to CropBox-normalized [0, 1]; clip-path bounds skipped
+                # (FPDFClipPath has no bounds API; add segment walk only if a clipped case needs it).
+                visible = raw.clamped()
+                if visible.is_empty:
+                    return
+                if get_mat(obj, fmat):
+                    own = (fmat.a, fmat.b, fmat.c, fmat.d, fmat.e, fmat.f)
+                else:
+                    own = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+                width_px = 0
+                height_px = 0
+                if get_pixel_size is not None:
+                    px_w.value = 0
+                    px_h.value = 0
+                    get_pixel_size(obj, byref_pw, byref_ph)
+                    width_px = int(px_w.value)
+                    height_px = int(px_h.value)
+                results.append(
+                    PdfImageObj(
+                        source_obj_id=f"p{page_index + 1}_img_{path_sig}",
+                        page=page_index,
+                        raw_bbox=raw,
+                        visible_bbox=visible,
+                        ctm=_compose_ctm(ctm, own),
+                        width_px=width_px,
+                        height_px=height_px,
+                        form_depth=depth,
+                        is_clipped=visible != raw,
+                        digest=None,
+                    )
+                )
+
+            identity = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+            for idx in range(int(pdfium_c.FPDFPage_CountObjects(page))):
+                _walk(pdfium_c.FPDFPage_GetObject(page, idx), identity, 0, str(idx))
+            return tuple(results)
+        finally:
+            page.close()
 
     def extract_native_hints(self) -> PdfNativeHints:
         if self._closed:

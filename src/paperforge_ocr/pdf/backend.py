@@ -6,7 +6,7 @@ import re
 from collections import defaultdict
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 from PIL import Image
 
@@ -19,6 +19,9 @@ from paperforge_ocr.ir.layers import (
     VectorRect,
     VectorRule,
 )
+
+if TYPE_CHECKING:
+    from paperforge_ocr.voe.schema import PdfImageObj
 
 _RE_TOC_OPAQUE_CODE = re.compile(r"^[a-zA-Z]{1,3}\d+[a-zA-Z]?$")
 _RE_TOC_REFERENCE = re.compile(
@@ -394,6 +397,10 @@ class PdfDocumentHandle(Protocol):
     def extract_page_vectors(self, page_index: int) -> PageVectorLayout:
         """Extract normalized vector rules, rects, and table bands for 0-based page_index."""
         ...
+
+    def extract_page_images(self, page_index: int) -> tuple[PdfImageObj, ...]:
+        """Extract native PDF image placements in PAGE_NORMALIZED space (additive VOE evidence)."""
+        return ()
 
     def extract_native_hints(self) -> PdfNativeHints:
         """Extract sanitized TOC, named destinations, and repeating margin icon hints."""

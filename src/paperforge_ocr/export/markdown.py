@@ -896,7 +896,7 @@ def render_fulltext_markdown(
             emitted_pages.add(pg_int)
 
         # Inline object emission at caption position before checking consumed skip
-        if role == "figure_caption" and bkey is not None and bkey in figure_by_legend_key:
+        if role in {"figure_caption", "figure_caption_candidate"} and bkey is not None and bkey in figure_by_legend_key:
             _emit_figure(figure_by_legend_key[bkey])
             continue
         if role == "table_caption" and bkey is not None and bkey in table_by_caption_key:
@@ -915,7 +915,8 @@ def render_fulltext_markdown(
         if bkey is not None and bkey in abstract_keys:
             continue
         if role not in {"structured_insert", "callout_box"} and not block.get("render_default", True):
-            continue
+            if not (role == "figure_caption_candidate" and not block.get("_object_owner_id")):
+                continue
         if role in _NON_RENDER_ROLES:
             continue
 

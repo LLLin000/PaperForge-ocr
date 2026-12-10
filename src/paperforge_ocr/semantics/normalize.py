@@ -71,7 +71,10 @@ def _sync_render_index_defaults(rows: list[dict[str, Any]]) -> None:
             row["render_default"] = False
             row["index_default"] = False
             continue
-        row["render_default"] = role not in (non_render | CANDIDATE_ROLES)
+        if role == "figure_caption_candidate" and not row.get("_object_owner_id") and not row.get("_object_consumed"):
+            row["render_default"] = True
+        else:
+            row["render_default"] = role not in (non_render | CANDIDATE_ROLES)
         row["index_default"] = role not in (non_index | CANDIDATE_ROLES)
 
 
