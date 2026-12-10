@@ -658,7 +658,11 @@ def _cluster_semantic_page_assets(
     page_height: float,
     *,
     arbiter: Any = None,
+    pair_metadata: dict[str, Any] | None = None,
 ) -> list[list[dict[str, Any]]]:
+    if pair_metadata is not None:
+        pair_metadata.setdefault("pair_scores", {})
+        pair_metadata.setdefault("hard_cut_pairs", set())
     if not page_assets:
         return []
     if len(page_assets) == 1:
@@ -711,6 +715,54 @@ def _cluster_semantic_page_assets(
     )
     eff_rescue_h = rescue_h_cap * (1.5 if single_shared_cap_txt else 1.0)
     eff_rescue_v = rescue_v_cap * (1.5 if single_shared_cap_txt else 1.0)
+
+    def _nearest_caption_idx(asset_bbox: list[float]) -> int | None:
+        best_idx: int | None = None
+        best_dist = float("inf")
+        for cap_idx, (cbb, _fnum, _txt) in enumerate(formal_numbered_caps):
+            if len(cbb) < 4 or len(asset_bbox) < 4:
+                continue
+            dist = max(0.0, cbb[0] - asset_bbox[2], asset_bbox[0] - cbb[2]) + max(
+                0.0, cbb[1] - asset_bbox[3], asset_bbox[1] - cbb[3]
+            )
+            if dist < best_dist:
+                best_dist = dist
+                best_idx = cap_idx
+        return best_idx
+
+    nearest_cap_by_asset = [
+        _nearest_caption_idx(asset.get("bbox") or [0, 0, 0, 0]) for asset in page_assets
+    ]
+
+    def _seam3_rescue_threshold(i: int, j: int) -> float:
+        """Calibrated off-rule rescue bar: 0.68 when both assets share the same
+        single nearest formal caption (and no different-numbered caption
+        intervenes in their union rect), else 0.78."""
+        ni = nearest_cap_by_asset[i] if i < len(nearest_cap_by_asset) else None
+        nj = nearest_cap_by_asset[j] if j < len(nearest_cap_by_asset) else None
+        if ni is None or nj is None:
+            return 0.78
+        if ni != nj and not single_shared_cap_txt:
+            return 0.78
+        shared_fnum = formal_numbered_caps[ni][1]
+        if ni != nj and formal_numbered_caps[nj][1] != shared_fnum:
+            return 0.78
+        ab_i = page_assets[i].get("bbox") or [0, 0, 0, 0]
+        ab_j = page_assets[j].get("bbox") or [0, 0, 0, 0]
+        if len(ab_i) >= 4 and len(ab_j) >= 4:
+            union_bb = [
+                min(ab_i[0], ab_j[0]),
+                min(ab_i[1], ab_j[1]),
+                max(ab_i[2], ab_j[2]),
+                max(ab_i[3], ab_j[3]),
+            ]
+            for cbb, fnum, _txt in formal_numbered_caps:
+                if fnum == shared_fnum or len(cbb) < 4:
+                    continue
+                area_c = max(1e-6, (cbb[2] - cbb[0]) * (cbb[3] - cbb[1]))
+                if _rect_intersection_area(union_bb, cbb) / area_c >= 0.30:
+                    return 0.78
+        return 0.68
 
     for i in range(len(page_assets)):
         for j in range(i + 1, len(page_assets)):
@@ -825,7 +877,7 @@ def _cluster_semantic_page_assets(
                         },
                     )
                     hard_cuts.add((i, j))
-                elif not rule_merge and p_same >= 0.90:
+                elif not rule_merge and p_same >= _seam3_rescue_threshold(i, j):
                     record_arbiter_event(
                         arbiter,
                         {
@@ -838,7 +890,7 @@ def _cluster_semantic_page_assets(
                             "applied": True,
                         },
                     )
-                    corr_scores[(i, j)] = float(p_same)
+                    corr_scores[(i, j)] = max(0.85, float(p_same))
                 elif rule_merge:
                     corr_scores[(i, j)] = max(0.65, float(p_same))
                 else:
@@ -859,6 +911,11 @@ def _cluster_semantic_page_assets(
                         corr_scores.get((i, j), 0.0), min(0.85, float(p_same) + 0.15)
                     )
 
+        if pair_metadata is not None:
+            for dec_idx, (i, j, _rule_merge, _has_sep) in enumerate(pair_decisions):
+                if dec_idx in batch_scores:
+                    pair_metadata["pair_scores"][(i, j)] = float(batch_scores[dec_idx])
+            pair_metadata["hard_cut_pairs"] = set(hard_cuts)
         idx_clusters = solve_correlation_clustering(
             len(page_assets), corr_scores, hard_cuts, merge_min_mean=0.58, merge_min_edge=0.25
         )
@@ -884,7 +941,7 @@ def _cluster_semantic_page_assets(
                 )
                 if arb_hybrid:
                     should_merge = False
-            elif not rule_merge and not has_sep and p_same >= 0.90:
+            elif not rule_merge and not has_sep and p_same >= _seam3_rescue_threshold(i, j):
                 record_arbiter_event(
                     arbiter,
                     {
@@ -901,6 +958,14 @@ def _cluster_semantic_page_assets(
                     should_merge = True
         if should_merge:
             union(i, j)
+
+    if pair_metadata is not None:
+        for dec_idx, (i, j, rule_merge, has_sep) in enumerate(pair_decisions):
+            p_val = batch_scores.get(dec_idx)
+            if p_val is not None:
+                pair_metadata["pair_scores"][(i, j)] = float(p_val)
+            if has_sep or (rule_merge and p_val is not None and p_val < 0.20):
+                pair_metadata["hard_cut_pairs"].add((i, j))
 
     clusters: dict[int, list[dict[str, Any]]] = {}
     for i, block in enumerate(page_assets):
@@ -944,9 +1009,13 @@ def _build_semantic_figure_groups_from_assets(
     for page, page_media in by_page.items():
         page_blocks = [b for b in all_blocks if (resource_page(b) or 0) == page]
         page_height = estimate_page_height(page_blocks)
+        pair_metadata: dict[str, Any] = {}
         clusters = _cluster_semantic_page_assets(
-            page_media, page_blocks, page_width, page_height, arbiter=arbiter
+            page_media, page_blocks, page_width, page_height, arbiter=arbiter, pair_metadata=pair_metadata
         )
+        index_by_obj = {id(block): idx for idx, block in enumerate(page_media)}
+        pair_scores: dict[tuple[int, int], float] = pair_metadata.get("pair_scores", {})
+        hard_cut_pairs: set[tuple[int, int]] = set(pair_metadata.get("hard_cut_pairs", set()))
         page_groups: list[dict[str, Any]] = []
         for cluster in clusters:
             gt = "distance_cluster" if len(cluster) >= 2 else "single_asset"
@@ -960,6 +1029,20 @@ def _build_semantic_figure_groups_from_assets(
             page_groups.append(entry)
             next_id += 1
             entry["column_band"] = group_column_band(cluster, page_width)
+            if len(cluster) >= 2:
+                cluster_idx = {index_by_obj[id(block)] for block in cluster if id(block) in index_by_obj}
+
+                media_ids = [str(b.get("block_id", "")) for b in page_media]
+                entry["_pair_scores"] = {
+                    f"{media_ids[pair[0]]}|{media_ids[pair[1]]}": round(float(score), 4)
+                    for pair, score in pair_scores.items()
+                    if pair[0] in cluster_idx and pair[1] in cluster_idx
+                }
+                entry["_hard_cut_pairs"] = sorted(
+                    f"{media_ids[pair[0]]}|{media_ids[pair[1]]}"
+                    for pair in hard_cut_pairs
+                    if pair[0] in cluster_idx and pair[1] in cluster_idx
+                )
 
         page_group_count = len(page_groups)
         page_distance_cluster_count = sum(1 for g in page_groups if g["group_type"] == "distance_cluster")

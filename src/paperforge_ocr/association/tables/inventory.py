@@ -55,24 +55,48 @@ def build_table_inventory(
 
 
 def write_back_table_roles(inventory: dict[str, Any], structured_blocks: list[dict[str, Any]]) -> None:
-    """Update structured block roles for matched tables from media_asset/table_asset to table_html."""
+    """Update structured block roles/ownership for matched tables, all segments."""
+    by_key: dict[tuple[int, str], dict[str, Any]] = {}
+    for block in structured_blocks:
+        pg = resource_page(block)
+        if pg is not None:
+            by_key[(int(pg), str(block.get("block_id", "")))] = block
     for table in inventory.get("tables", []):
-        asset_bid = table.get("asset_block_id")
-        if not asset_bid:
+        if not isinstance(table, dict) or not table.get("has_asset"):
             continue
+        table_id = str(table.get("table_id") or table.get("asset_block_id") or "")
+        keys: list[tuple[int, str]] = []
+        seen: set[tuple[int, str]] = set()
+        asset_bid = table.get("asset_block_id")
         segs = table.get("segments") or []
-        seg_page = segs[0].get("page") if segs and isinstance(segs[0], dict) else None
         raw_asset_page = table.get("asset_page")
-        tpage = (
-            int(raw_asset_page)
-            if raw_asset_page is not None
-            else (int(seg_page) if seg_page is not None else resource_page(table))
+        seg_page0 = segs[0].get("page") if segs and isinstance(segs[0], dict) else None
+        primary_page = int(raw_asset_page) if raw_asset_page is not None else (
+            int(seg_page0) if seg_page0 is not None else int(resource_page(table) or 0)
         )
-        for block in structured_blocks:
-            if block.get("block_id") == asset_bid and resource_page(block) == tpage:
-                if block.get("role") in {"media_asset", "table_asset"}:
-                    block["role"] = "table_html"
-                break
+        if asset_bid:
+            key = (primary_page, str(asset_bid))
+            keys.append(key)
+            seen.add(key)
+        for seg in segs:
+            if not isinstance(seg, dict) or not seg.get("asset_block_id"):
+                continue
+            sp = seg.get("page") if seg.get("page") is not None else primary_page
+            key = (int(sp), str(seg.get("asset_block_id", "")))
+            if key not in seen:
+                keys.append(key)
+                seen.add(key)
+        for pg, bid in keys:
+            block = by_key.get((pg, bid))
+            if block is None:
+                continue
+            if block.get("role") in {"media_asset", "table_asset", "figure_asset", "table_html"} or not block.get("role"):
+                block["role"] = "table_html"
+            if table_id:
+                block["_object_owner_id"] = table_id
+                block["_object_owner_family"] = "table"
+                block["_object_owner_role"] = "asset"
+                block["_object_association_reason"] = "matched_asset"
 
 
 def write_table_inventory(dst: Path, inventory: dict[str, Any]) -> None:

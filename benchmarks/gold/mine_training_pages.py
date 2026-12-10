@@ -26,6 +26,13 @@ if str(BENCH_DIR) not in sys.path:
 
 from eval_migration_vs_legacy import build_db_pdf_map, resolve_pdf_for_key  # noqa: E402
 
+from gold.split_firewall import (  # noqa: E402
+    UNKNOWN_JOURNAL,
+    audit_split_isolation,
+    canonicalize_doi,
+    canonicalize_journal,
+)
+
 _RE_UNBOXED_CALLOUT = re.compile(
     r"(?im)^(?:#+\s*)?(?:highlights?|key\s+points?|research\s+in\s+context|"
     r"what\s+is\s+(?:already\s+)?known|what\s+this\s+(?:study|paper)\s+adds|"
@@ -42,8 +49,7 @@ _RE_BILINGUAL_CN = re.compile(r"[\u4e00-\u9fff]")
 
 
 def _normalize_journal(name: str | None) -> str:
-    s = re.sub(r"[^a-z0-9]+", " ", (name or "").lower()).strip()
-    return s or "unknown_journal"
+    return canonicalize_journal(name)
 
 
 def _load_db_metadata(db_path: Path | None) -> dict[str, dict[str, str]]:
@@ -57,7 +63,7 @@ def _load_db_metadata(db_path: Path | None) -> dict[str, dict[str, str]]:
                 "journal": _normalize_journal(r[1]),
                 "journal_raw": str(r[1] or ""),
                 "year": str(r[2] or ""),
-                "doi": str(r[3] or "").strip().lower(),
+                "doi": canonicalize_doi(r[3]),
             }
             for r in rows
         }
@@ -184,17 +190,24 @@ def mine_candidates(
 
     corpus_keys = {str(p["key"]) for p in (corpus.get("papers") or ())}
     sealed_papers = [p for p in (corpus.get("papers") or ()) if p.get("split") == "sealed_holdout"]
-    sealed_keys = {str(p["key"]) for p in sealed_papers}
-    sealed_journals = {
-        _normalize_journal(p.get("journal"))
-        for p in sealed_papers
-        if p.get("journal") and _normalize_journal(p.get("journal")) != "unknown_journal"
-    }
+    sealed_journals = {canonicalize_journal(p.get("journal")) for p in sealed_papers}
     sealed_dois = {
-        meta_by_key[k]["doi"]
-        for k in sealed_keys
-        if k in meta_by_key and meta_by_key[k].get("doi")
+        d
+        for d in (
+            canonicalize_doi(p.get("doi")) or canonicalize_doi(meta_by_key.get(str(p.get("key")), {}).get("doi"))
+            for p in sealed_papers
+        )
+        if d
     }
+    sealed_records: list[dict[str, Any]] = []
+    for p in sealed_papers:
+        rec: dict[str, Any] = {"key": str(p.get("key") or ""), "journal": p.get("journal")}
+        doi_v = canonicalize_doi(p.get("doi")) or canonicalize_doi(meta_by_key.get(str(p.get("key")), {}).get("doi"))
+        if doi_v:
+            rec["doi"] = doi_v
+        if p.get("pdf_sha256"):
+            rec["pdf_sha256"] = p.get("pdf_sha256")
+        sealed_records.append(rec)
 
     if quotas is None:
         quotas = {
@@ -223,9 +236,9 @@ def mine_candidates(
             excluded_corpus += 1
             continue
         m = meta_by_key.get(key, {})
-        journal = m.get("journal") or "unknown_journal"
-        doi = m.get("doi") or ""
-        if journal != "unknown_journal" and journal in sealed_journals:
+        journal = canonicalize_journal(m.get("journal"))
+        doi = canonicalize_doi(m.get("doi"))
+        if journal in sealed_journals:
             excluded_sealed_journal += 1
             continue
         if doi and doi in sealed_dois:
@@ -275,23 +288,27 @@ def mine_candidates(
             pk = (cand["key"], int(cand["page"]))
             if pk in seen_pages:
                 continue
-            j = cand["journal"]
-            if j != "unknown_journal" and journal_counts[j] >= max_per_journal:
+            j = canonicalize_journal(cand["journal"])
+            if journal_counts[j] >= max_per_journal:
                 continue
             seen_pages.add(pk)
             journal_counts[j] += 1
             bucket_counts[bname] += 1
             selected.append(cand)
 
-    # Strict post-selection isolation proof
+    # Strict post-selection isolation proof via the shared firewall (no unknown exemption).
     sel_keys = {c["key"] for c in selected}
-    sel_journals = {c["journal"] for c in selected if c["journal"] != "unknown_journal"}
-    sel_dois = {c["doi"] for c in selected if c.get("doi")}
+    sel_journals = {canonicalize_journal(c["journal"]) for c in selected} - {UNKNOWN_JOURNAL}
+    _audit = audit_split_isolation(selected, sealed_records)
     isolation_audit = {
         "corpus_key_overlap": len(sel_keys & corpus_keys),
-        "sealed_key_overlap": len(sel_keys & sealed_keys),
-        "sealed_journal_overlap": len(sel_journals & sealed_journals),
-        "sealed_doi_overlap": len(sel_dois & sealed_dois),
+        "sealed_key_overlap": _audit["key_overlap_count"],
+        "sealed_journal_overlap": _audit["canonical_journal_overlap_count"],
+        "sealed_doi_overlap": _audit["doi_overlap_count"],
+        "pdf_sha256_overlap": _audit["pdf_sha256_overlap_count"],
+        "unknown_journal_conflict": _audit["unknown_journal_conflict"],
+        "is_clean": _audit["is_clean"],
+        "firewall": _audit,
     }
 
     return {

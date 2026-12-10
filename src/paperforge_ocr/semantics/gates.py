@@ -9,6 +9,28 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from paperforge_ocr.semantics.structural_cues import (
+    FRONTMATTER_EXCLUDED_PREFIXES,
+    RE_BODY_VERB_AFTER_FIG,
+    RE_EDITORIAL_HISTORY,
+    RE_FIG_CAP,
+    RE_FRONTMATTER_META,
+    RE_REF_HEAD,
+    RE_TBL_CAP,
+)
+
+__all__ = [
+    "FRONTMATTER_EXCLUDED_PREFIXES",
+    "RE_BODY_VERB_AFTER_FIG",
+    "RE_EDITORIAL_HISTORY",
+    "RE_FIG_CAP",
+    "RE_FRONTMATTER_META",
+    "RE_REF_HEAD",
+    "RE_TBL_CAP",
+    "build_document_abstract_span",
+    "evaluate_structural_gate",
+]
+
 _HEADING_ROLES = frozenset({"section_heading", "subsection_heading", "sub_subsection_heading"})
 _NON_ABSTRACT_ROLES = frozenset(
     {
@@ -36,11 +58,7 @@ _EXCLUDED_FRONTMATTER_SEED_ROLES = frozenset(
         *_NON_ABSTRACT_ROLES,
     }
 )
-_EXCLUDED_FRONTMATTER_PREFIXES = (
-    "doi", "submitted", "accepted", "published", "open access",
-    "distributed under", "corresponding author", "academic editor", "subjects",
-    "article history", "received ", "available online", "contents lists available",
-)
+_EXCLUDED_FRONTMATTER_PREFIXES = FRONTMATTER_EXCLUDED_PREFIXES
 _STRUCTURED_ABSTRACT_HEADS = frozenset(
     {
         "background", "objective", "objectives", "methods", "method", "results",

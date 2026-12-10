@@ -234,13 +234,27 @@ def is_weak_explicit_table_caption(block: dict[str, Any]) -> bool:
     return is_validation_first_table_candidate(block) and is_insufficient_table_caption_evidence(block)
 
 
+def asset_is_table_probability(asset: dict[str, Any]) -> float:
+    """Best available ML/vector estimate that ``asset`` is a table (0 when absent)."""
+    if not isinstance(asset, dict):
+        return 0.0
+    for key in ("asset_is_table", "_asset_is_table", "p_table", "table_probability", "asset_table_probability"):
+        val = asset.get(key)
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            return max(0.0, min(1.0, float(val)))
+    if asset.get("asset_family_hint") == "table_like":
+        conf = asset.get("asset_family_confidence")
+        if isinstance(conf, (int, float)) and not isinstance(conf, bool):
+            return max(0.0, min(1.0, float(conf)))
+    return 0.0
+
+
 def _bbox_x_overlap_ratio(a: list[float], b: list[float]) -> float:
     if len(a) < 4 or len(b) < 4:
         return 0.0
     overlap = max(0.0, min(a[2], b[2]) - max(a[0], b[0]))
     denom = max(1e-6, min(a[2] - a[0], b[2] - b[0]))
     return overlap / denom
-
 
 def score_table_match(
     caption: dict[str, Any], asset: dict[str, Any], *, is_continuation: bool = False
@@ -258,6 +272,9 @@ def score_table_match(
     elif asset_page is not None and caption_page is not None and asset_page == caption_page - 1:
         score += 0.2
         evidence.append("previous_page")
+    elif asset_page is not None and caption_page is not None and asset_page == caption_page + 1:
+        score += 0.2
+        evidence.append("next_page")
 
     pw = float(caption.get("page_width") or asset.get("page_width") or 1200.0)
     ph = float(caption.get("page_height") or asset.get("page_height") or 1600.0)
@@ -310,6 +327,15 @@ def score_table_match(
             if asset_bbox[3] >= (bot_thresh if ph <= 10.0 else min(900.0, ph * 0.56)):
                 score += 0.1
                 evidence.append("asset_near_previous_page_bottom")
+        elif asset_page is not None and caption_page is not None and asset_page == caption_page + 1:
+            norm_cap_bot = float(caption_bbox[3]) / ph if ph > 10.0 else float(caption_bbox[3])
+            norm_asset_top = float(asset_bbox[1]) / ph if ph > 10.0 else float(asset_bbox[1])
+            if norm_cap_bot >= 0.75:
+                score += 0.1
+                evidence.append("caption_near_bottom")
+            if norm_asset_top <= 0.25:
+                score += 0.1
+                evidence.append("asset_near_next_page_top")
 
     if is_continuation and same_page:
         score += 0.15
@@ -324,6 +350,27 @@ def score_table_match(
     ):
         score += 0.15
         evidence.append("table_family")
+    p_table = asset_is_table_probability(asset)
+    if p_table >= 0.45 and "table_family" not in evidence:
+        score += 0.15 * p_table
+        evidence.append("ml_table_evidence")
+    if asset.get("_has_vector_table") and "table_family" not in evidence:
+        score += 0.15
+        evidence.append("vector_table_evidence")
+    # ponytail: blind geometry fallback only when no ML score exists (non-hybrid);
+    # scored assets rely on ml/vector evidence above, never on x-overlap alone.
+    if (
+        not asset.get("_asset_is_table_scored")
+        and "table_family" not in evidence
+        and len(caption_bbox) >= 4
+        and len(asset_bbox) >= 4
+        and _bbox_x_overlap_ratio(caption_bbox, asset_bbox) >= 0.5
+        and asset_page is not None
+        and caption_page is not None
+        and abs(int(asset_page) - int(caption_page)) in {0, 1}
+    ):
+        score += 0.10
+        evidence.append("geometry_table_candidate")
 
     score = max(0.0, min(1.0, score))
     if is_continuation and score >= 0.6:

@@ -129,10 +129,11 @@ def run_association_stage(
         page_pdf_lines_by_page=page_pdf_lines_by_page,
         arbiter=arbiter,
     )
-    write_back_figure_roles(figures, structured)
-
+    # Build tables from the SAME unmodified snapshot: figure writeback would
+    # pre-mutate ambiguous media_asset blocks into figure_asset and starve tables.
     tables = build_table_inventory(structured, arbiter=arbiter)
     resolve_media_asset_conflicts(figures, tables, structured=structured)
+    write_back_figure_roles(figures, structured)
 
     # Seam 4 visual asset semantic filter (uncaged across all pages):
     # prune decorative badges & author portraits AFTER table inventory + conflict resolution.

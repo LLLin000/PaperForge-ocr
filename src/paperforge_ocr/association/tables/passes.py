@@ -250,6 +250,209 @@ class TableWeakCaptionRecoveryPass:
         return report
 
 
+_INTERVENING_ROLES = frozenset(
+    {
+        "body_paragraph",
+        "table_caption",
+        "table_caption_candidate",
+        "figure_caption",
+        "figure_caption_candidate",
+        "section_heading",
+        "subsection_heading",
+        "sub_subsection_heading",
+    }
+)
+
+
+def _table_family_key(asset: dict[str, Any]) -> str:
+    hint = str(asset.get("asset_family_hint") or "")
+    raw = str(asset.get("raw_label", "") or "").strip().lower()
+    role = str(asset.get("role") or "").strip()
+    if hint == "table_like" or raw in {"table", "table_image"} or role in {"table_html", "table_asset"}:
+        return "table"
+    if hint == "ambiguous" or role == "media_asset" or raw == "image":
+        return "media"
+    return hint or raw or role
+
+
+def _x_overlap_ratio(a: list[float], b: list[float]) -> float:
+    if len(a) < 4 or len(b) < 4:
+        return 0.0
+    overlap = max(0.0, min(a[2], b[2]) - max(a[0], b[0]))
+    return overlap / max(1e-6, min(a[2] - a[0], b[2] - b[0]))
+
+def _is_native_table_like(asset: dict[str, Any]) -> bool:
+    raw = str(asset.get("raw_label", "") or "").strip().lower()
+    role = str(asset.get("role", "") or "").strip()
+    return (
+        raw in {"table", "table_image"}
+        or role in {"table_html", "table_asset"}
+        or asset.get("asset_family_hint") == "table_like"
+    )
+
+
+def _passes_hybrid_precision_gate(asset: dict[str, Any], arb_hybrid: bool) -> bool:
+    if not arb_hybrid:
+        return True
+    if _is_native_table_like(asset):
+        return True
+    raw_p = asset.get("asset_is_table")
+    p_tbl = float(raw_p) if isinstance(raw_p, (int, float)) and not isinstance(raw_p, bool) else 0.0
+    if p_tbl >= 0.72:
+        return True
+    return bool(asset.get("_has_vector_table") and p_tbl >= 0.45)
+
+
+def _attach_continuation_segments(state: Any, match: dict[str, Any], primary_asset: dict[str, Any]) -> int:
+    """Attach directly-below same-page continuation table segments; claim each in ledger."""
+    attached = 0
+    _arb = getattr(state, "arbiter", None)
+    _arb_hybrid = _arb is not None and getattr(_arb, "mode", "off") == "hybrid"
+    asset_page = resource_page(primary_asset) or 0
+    caption_page = int(match.get("page") or resource_page(match) or 0)
+    owner = ResourceRef(
+        kind="legend",
+        page=caption_page,
+        block_id=str(match.get("caption_block_id", "")),
+        figure_no=match.get("formal_table_number"),
+    )
+    current_bbox = list(primary_asset.get("bbox") or [])
+    current_asset = primary_asset
+    ph = float(primary_asset.get("page_height") or 1600.0)
+    while len(current_bbox) >= 4:
+        best: dict[str, Any] | None = None
+        best_key: tuple[float, str] | None = None
+        for _, cand in state.candidate_index.assets_by_page.get(asset_page, []):
+            if str(cand.get("block_id", "")) == str(current_asset.get("block_id", "")):
+                continue
+            if state.ledger.owner_of_asset(page=asset_page, block_id=str(cand.get("block_id", ""))) is not None:
+                continue
+            cb = cand.get("bbox") or []
+            if len(cb) < 4:
+                continue
+            gap = float(cb[1]) - float(current_bbox[3])
+            max_gap = ph * 0.06 if ph > 10.0 else 0.06
+            if gap < -0.01 * (ph if ph > 10.0 else 1.0) or gap > max_gap:
+                continue
+            if _x_overlap_ratio(current_bbox, cb) < 0.60:
+                continue
+            if _table_family_key(cand) != _table_family_key(current_asset):
+                continue
+            if _arb_hybrid and not _passes_hybrid_precision_gate(cand, True):
+                continue
+            intervening = False
+            for blk in state.corpus.blocks:
+                if (resource_page(blk) or 0) != asset_page:
+                    continue
+                if str(blk.get("block_id", "")) in {
+                    str(current_asset.get("block_id", "")),
+                    str(cand.get("block_id", "")),
+                }:
+                    continue
+                if str(blk.get("role") or "") not in _INTERVENING_ROLES and str(blk.get("role_candidate") or "") not in _INTERVENING_ROLES:
+                    continue
+                bb = blk.get("bbox") or []
+                if len(bb) < 4:
+                    continue
+                if float(bb[3]) > float(current_bbox[3]) and float(bb[1]) < float(cb[1]) and _x_overlap_ratio(current_bbox, bb) > 0:
+                    intervening = True
+                    break
+            if intervening:
+                continue
+            key = (gap, str(cand.get("block_id", "")))
+            if best_key is None or key < best_key:
+                best_key = key
+                best = cand
+        if best is None:
+            break
+        asset_ref = ResourceRef(kind="asset", page=asset_page, block_id=str(best.get("block_id", "")))
+        if state.ledger.try_claim_assets([asset_ref], owner=owner, reason="table_multi_segment") is not None:
+            break
+        match.setdefault("segments", []).append(
+            {
+                "page": asset_page,
+                "asset_block_id": best.get("block_id", ""),
+                "asset_bbox": best.get("bbox", [0, 0, 0, 0]),
+                "is_continuation": bool(match.get("is_continuation")),
+            }
+        )
+        consumed = match.setdefault("consumed_block_ids", [])
+        if str(best.get("block_id", "")) not in {str(c) for c in consumed}:
+            consumed.append(best.get("block_id", ""))
+        attached += 1
+        current_asset = best
+        current_bbox = list(best.get("bbox") or [])
+    return attached
+
+
+def _persist_rescued_assets(state: Any, page: int, rescued: list[dict[str, Any]]) -> None:
+    """Persist ML/vector-rescued image assets into candidate_index for later passes."""
+    existing = state.candidate_index.assets_by_page.setdefault(page, [])
+    known = {str(a.get("block_id", "")) for _, a in existing}
+    next_idx = max((idx for idx, _ in existing), default=-1) + 1
+    for asset in rescued:
+        bid = str(asset.get("block_id", ""))
+        if bid in known:
+            continue
+        existing.append((next_idx, asset))
+        known.add(bid)
+        next_idx += 1
+
+def _score_hybrid_table_assets(state: Any, arbiter: Any) -> None:
+    score_tbl_fn = resolve_arbiter_method(arbiter, "score_assets_is_table_batch")
+    if score_tbl_fn is None:
+        return
+    get_vl = resolve_arbiter_method(arbiter, "get_page_vector_layout")
+    get_bp = resolve_arbiter_method(arbiter, "get_blueprint")
+    anchors = bp_table_anchor_pages(get_bp()) if get_bp is not None else {}
+    candidate_pages: set[int] = set()
+    for record in state.candidate_index.caption_records:
+        if record.get("status") != "pending":
+            continue
+        cp = resource_page(record["caption"]) or 0
+        candidate_pages.update({cp - 1, cp, cp + 1})
+        ftn = record.get("formal_table_number")
+        anchor_pg = anchors.get(int(ftn)) if (anchors and ftn is not None) else None
+        if anchor_pg is not None and anchor_pg >= 1:
+            candidate_pages.add(int(anchor_pg))
+    for pg in sorted(p for p in candidate_pages if p >= 1):
+        pg_all = [b for b in state.corpus.blocks if resource_page(b) == pg]
+        if not pg_all:
+            continue
+        cand_imgs = [
+            b
+            for b in pg_all
+            if str(b.get("raw_label", "") or "").lower() in {"image", "figure", "chart"}
+            and str(b.get("role", "") or "") in {"media_asset", "figure_asset"}
+            and not b.get("_non_body_media")
+            and b.get("asset_family_hint") != "table_like"
+            and not b.get("_asset_is_table_scored")
+            and state.ledger.owner_of_asset(page=pg, block_id=str(b.get("block_id", ""))) is None
+        ]
+        if not cand_imgs:
+            continue
+        vl = get_vl(pg) if get_vl is not None else None
+        tbl_probs = score_tbl_fn(pg, cand_imgs, pg_all, vlayout=vl)
+        if tbl_probs is None:
+            continue
+        fpw, fph = infer_page_dims(pg_all)
+        rescued: list[dict[str, Any]] = []
+        for ci, img_blk in enumerate(cand_imgs):
+            p_tbl = float(tbl_probs[ci]) if len(tbl_probs) > ci else 0.0
+            nb = norm_box(img_blk, fpw, fph)
+            has_vec_tbl = bool(vl is not None and (vec_overlaps_table_band(vl, nb) or vec_count_h_rules_in_box(vl, nb) >= 2))
+            img_blk["_asset_is_table_scored"] = True
+            img_blk["asset_is_table"] = p_tbl
+            img_blk["_has_vector_table"] = has_vec_tbl
+            if p_tbl >= 0.72 or (has_vec_tbl and p_tbl >= 0.45):
+                img_blk["asset_family_hint"] = "table_like"
+                img_blk["asset_family_confidence"] = round(max(p_tbl, 0.75 if has_vec_tbl else p_tbl), 4)
+                img_blk["asset_family_evidence"] = ["arbiter_image_table"] + (["pdf_vector_table_band"] if has_vec_tbl else [])
+                rescued.append(img_blk)
+        if rescued:
+            _persist_rescued_assets(state, pg, rescued)
+
+
 class TableSamePagePass:
     """Match table captions to same-page HTML or ML/vector-rescued image tables."""
 
@@ -340,24 +543,27 @@ class TableSamePagePass:
         arbiter = getattr(state, "arbiter", None)
         arb_hybrid = arbiter is not None and getattr(arbiter, "mode", "off") == "hybrid"
 
-        pending_by_page: dict[int, list[dict[str, Any]]] = {}
+        # Persist ML/vector-rescued image tables first so bipartite + adjacent passes see them.
         if arb_hybrid:
-            for record in state.candidate_index.caption_records:
-                if record.get("status") == "pending":
-                    pg = resource_page(record["caption"]) or 0
-                    pending_by_page.setdefault(pg, []).append(record)
+            _score_hybrid_table_assets(state, arbiter)
+
+        # Global bipartite per page for ALL configurations (1xN, Nx1, NxM), hybrid or not.
+        pending_by_page: dict[int, list[dict[str, Any]]] = {}
+        for record in state.candidate_index.caption_records:
+            if record.get("status") == "pending":
+                pending_by_page.setdefault(resource_page(record["caption"]) or 0, []).append(record)
 
         for pg, pg_records in pending_by_page.items():
             avail_assets = [
                 (idx, asset)
                 for idx, asset in state.candidate_index.assets_by_page.get(pg, [])
                 if state.ledger.owner_of_asset(page=pg, block_id=str(asset.get("block_id", ""))) is None
+                and _passes_hybrid_precision_gate(asset, arb_hybrid)
             ]
-            if len(pg_records) < 2 or len(avail_assets) < 2:
+            if not pg_records or not avail_assets:
                 continue
             pg_records_sorted = sorted(
-                pg_records,
-                key=lambda r: float((r["caption"].get("bbox") or [0, 0, 0, 0])[1]),
+                pg_records, key=lambda r: float((r["caption"].get("bbox") or [0, 0, 0, 0])[1])
             )
             weights: dict[tuple[int, int], float] = {}
             score_lookup: dict[tuple[int, int], dict[str, Any]] = {}
@@ -371,45 +577,48 @@ class TableSamePagePass:
                     else 1e9
                 )
                 scored = _score_candidate_assets(avail_assets, cap, is_continuation=rec["is_continuation"])
-                scored_by_idx = {idx: sc for idx, _, sc in scored}
+                scored_by_bid = {str(a.get("block_id", "")): sc for _, a, sc in scored}
                 rec["candidate_assets"] = [
-                    {"asset_block_id": asset.get("block_id", ""), "match_score": sc}
-                    for _, asset, sc in scored[:3]
+                    {"asset_block_id": asset.get("block_id", ""), "match_score": sc} for _, asset, sc in scored[:3]
                 ]
                 ph = float(cap.get("page_height") or 1600.0)
                 band_pad_top = max(15.0, ph * 0.01) if ph > 10.0 else 0.01
                 band_pad_bot = max(10.0, ph * 0.006) if ph > 10.0 else 0.006
-                for ai, (orig_idx, asset) in enumerate(avail_assets):
-                    sc = scored_by_idx.get(orig_idx)
+                for ai, (_orig_idx, asset) in enumerate(avail_assets):
+                    sc = scored_by_bid.get(str(asset.get("block_id", "")))
                     if not sc:
                         continue
                     base = float(sc.get("score", 0.0))
-                    if base < 0.4:
+                    if base < 0.40:
                         continue
                     abb = asset.get("bbox") or [0, 0, 0, 0]
                     ay0 = float(abb[1]) if len(abb) >= 4 else 0.0
                     in_own_band = (cap_y1 - band_pad_top) <= ay0 < (next_cap_y0 + band_pad_bot)
-                    weights[(ci, ai)] = base + (0.12 if in_own_band else 0.0)
+                    tie_adj = 0.0
+                    if rec.get("is_weak_explicit_caption"):
+                        tie_adj = 0.001 * float(_bare_table_tie_break(sc, cap, asset)[1])
+                    weights[(ci, ai)] = base + (0.12 if in_own_band else 0.0) + tie_adj
                     score_lookup[(ci, ai)] = sc
-
             assignment = solve_optimal_bipartite_assignment(
                 len(pg_records_sorted), len(avail_assets), weights, min_weight=0.40
             )
+            emitted_pairs: list[tuple[dict[str, Any], dict[str, Any]]] = []
             for ci, ai, _w in assignment:
                 rec = pg_records_sorted[ci]
                 _, asset = avail_assets[ai]
-                self._emit_match(state, report, rec, asset, score_lookup[(ci, ai)])
-
+                if self._emit_match(state, report, rec, asset, score_lookup[(ci, ai)]) and state.matches:
+                    emitted_pairs.append((state.matches[-1], asset))
+            for match_entry, primary_asset in emitted_pairs:
+                _attach_continuation_segments(state, match_entry, primary_asset)
+        # Continuation captions with no same-page asset attach to same-page parent (not terminal).
         for record in state.candidate_index.caption_records:
             if record.get("status") != "pending":
                 continue
-            caption = record["caption"]
-            caption_page = resource_page(caption) or 0
+            caption_page = resource_page(record["caption"]) or 0
             page_assets = [
-                (idx, asset)
-                for idx, asset in state.candidate_index.assets_by_page.get(caption_page, [])
-                if state.ledger.owner_of_asset(page=caption_page, block_id=str(asset.get("block_id", "")))
-                is None
+                a
+                for _, a in state.candidate_index.assets_by_page.get(caption_page, [])
+                if state.ledger.owner_of_asset(page=caption_page, block_id=str(a.get("block_id", ""))) is None
             ]
             if arb_hybrid and not page_assets and record["is_continuation"] and record["formal_table_number"] is not None:
                 same_pg_parent = next(
@@ -425,81 +634,8 @@ class TableSamePagePass:
                 if same_pg_parent is not None:
                     same_pg_parent.setdefault("consumed_block_ids", []).append(record["caption_block_id"])
                     record["status"] = "matched"
-                    continue
+            # ponytail: unresolved records stay pending for TableAdjacentPagePass; never terminal ambiguous here.
 
-            if arb_hybrid and not page_assets and record["formal_table_number"] is not None:
-                pg_all = [b for b in state.corpus.blocks if resource_page(b) == caption_page]
-                cand_imgs = [
-                    b
-                    for b in pg_all
-                    if str(b.get("raw_label", "") or "").lower() in ("image", "figure", "chart")
-                    and str(b.get("role", "") or "") in ("media_asset", "figure_asset")
-                    and not b.get("_non_body_media")
-                    and state.ledger.owner_of_asset(page=caption_page, block_id=str(b.get("block_id", "")))
-                    is None
-                ]
-                if cand_imgs:
-                    get_vl = resolve_arbiter_method(arbiter, "get_page_vector_layout")
-                    vl = get_vl(caption_page) if get_vl is not None else None
-                    score_tbl_fn = resolve_arbiter_method(arbiter, "score_assets_is_table_batch")
-                    tbl_probs = (
-                        score_tbl_fn(caption_page, cand_imgs, pg_all, vlayout=vl)
-                        if score_tbl_fn is not None
-                        else None
-                    )
-                    fpw, fph = infer_page_dims(pg_all)
-                    rescued_imgs: list[tuple[int, dict[str, Any]]] = []
-                    for ci, img_blk in enumerate(cand_imgs):
-                        p_tbl = float(tbl_probs[ci]) if (tbl_probs and ci < len(tbl_probs)) else 0.0
-                        nb = norm_box(img_blk, fpw, fph)
-                        has_vec_tbl = bool(
-                            vl is not None
-                            and (vec_overlaps_table_band(vl, nb) or vec_count_h_rules_in_box(vl, nb) >= 2)
-                        )
-                        if str(img_blk.get("role") or "") == "figure_asset" and not (
-                            has_vec_tbl and p_tbl >= 0.70
-                        ):
-                            continue
-                        if p_tbl >= 0.72 or (has_vec_tbl and p_tbl >= 0.45):
-                            img_blk["asset_family_hint"] = "table_like"
-                            img_blk["asset_family_confidence"] = round(
-                                max(p_tbl, 0.75 if has_vec_tbl else p_tbl), 4
-                            )
-                            img_blk["asset_family_evidence"] = ["arbiter_image_table"] + (
-                                ["pdf_vector_table_band"] if has_vec_tbl else []
-                            )
-                            rescued_imgs.append((-(ci + 1), img_blk))
-                    if rescued_imgs:
-                        page_assets = rescued_imgs
-
-            scored = _score_candidate_assets(page_assets, caption, is_continuation=record["is_continuation"])
-            record["candidate_assets"] = [
-                {"asset_block_id": asset.get("block_id", ""), "match_score": score}
-                for _, asset, score in scored[:3]
-            ]
-            if not scored:
-                continue
-            _, top_asset, top_score = scored[0]
-            second_score = scored[1][2].get("score", 0.0) if len(scored) > 1 else -1.0
-            top_score_val = top_score.get("score", 0.0)
-            if top_score_val < 0.4:
-                continue
-            if top_score_val - second_score < 0.15:
-                if record.get("is_weak_explicit_caption") and len(scored) > 1:
-                    scored.sort(
-                        key=lambda item: _bare_table_tie_break(item[2], caption, item[1]),
-                        reverse=True,
-                    )
-                    _, top_asset, top_score = scored[0]
-                    top_tie = _bare_table_tie_break(top_score, caption, top_asset)
-                    second_tie = _bare_table_tie_break(scored[1][2], caption, scored[1][1])
-                    if top_tie == second_tie:
-                        record["status"] = "ambiguous"
-                        continue
-                else:
-                    record["status"] = "ambiguous"
-                    continue
-            self._emit_match(state, report, record, top_asset, top_score)
         assign_deterministic_table_ids(state.matches, sort_tables=True)
         return report
 
@@ -517,80 +653,112 @@ class TableAdjacentPagePass:
         bp_obj = get_bp() if (arb_hybrid and get_bp is not None) else None
         pdf_tbl_anchors = bp_table_anchor_pages(bp_obj)
 
-        for record in state.candidate_index.caption_records:
-            if record.get("status") != "pending":
-                continue
+        pending = [r for r in state.candidate_index.caption_records if r.get("status") == "pending"]
+        if not pending:
+            assign_deterministic_table_ids(state.matches, sort_tables=True)
+            return report
+        if arb_hybrid:
+            _score_hybrid_table_assets(state, arbiter)
+        # Global left order: table number (monotonic preference), then page/y.
+        pending_sorted = sorted(
+            pending,
+            key=lambda r: (
+                r.get("formal_table_number") if r.get("formal_table_number") is not None else 10**9,
+                resource_page(r["caption"]) or 0,
+                float((r["caption"].get("bbox") or [0, 0, 0, 0])[1] if len(r["caption"].get("bbox") or []) >= 4 else 0.0),
+                str(r.get("caption_block_id", "")),
+            ),
+        )
+        # Global right pool: unclaimed assets on any relevant adjacent/anchor page.
+        relevant_pages: set[int] = set()
+        anchor_by_key: dict[tuple[int, str], int | None] = {}
+        for rec in pending_sorted:
+            cp = resource_page(rec["caption"]) or 0
+            relevant_pages.update({cp - 1, cp, cp + 1})
+            ftn = rec.get("formal_table_number")
+            anchor_pg = pdf_tbl_anchors.get(int(ftn)) if (ftn is not None and pdf_tbl_anchors) else None
+            anchor_by_key[(cp, str(rec.get("caption_block_id", "")))] = anchor_pg
+            if anchor_pg is not None and anchor_pg >= 1:
+                relevant_pages.add(int(anchor_pg))
+        right_assets: list[tuple[int, dict[str, Any]]] = []
+        seen_right: set[tuple[int, str]] = set()
+        for pg in sorted(p for p in relevant_pages if p >= 1):
+            for idx, asset in state.candidate_index.assets_by_page.get(pg, []):
+                key = (pg, str(asset.get("block_id", "")))
+                if key in seen_right:
+                    continue
+                if state.ledger.owner_of_asset(page=pg, block_id=key[1]) is not None:
+                    continue
+                if not _passes_hybrid_precision_gate(asset, arb_hybrid):
+                    continue
+                seen_right.add(key)
+                right_assets.append((idx, asset))
+        right_assets_sorted = sorted(
+            right_assets,
+            key=lambda ia: (
+                resource_page(ia[1]) or 0,
+                float((ia[1].get("bbox") or [0, 0, 0, 0])[1] if len(ia[1].get("bbox") or []) >= 4 else 0.0),
+                float((ia[1].get("bbox") or [0, 0, 0, 0])[0] if len(ia[1].get("bbox") or []) >= 4 else 0.0),
+                str(ia[1].get("block_id", "")),
+            ),
+        )
+        weights: dict[tuple[int, int], float] = {}
+        score_lookup: dict[tuple[int, int], dict[str, Any]] = {}
+        n_left, n_right = len(pending_sorted), len(right_assets_sorted)
+        for ci, record in enumerate(pending_sorted):
             caption = record["caption"]
             caption_page = resource_page(caption) or 0
-            ftn = record.get("formal_table_number")
-            anchor_pg = pdf_tbl_anchors.get(int(ftn)) if (ftn is not None and pdf_tbl_anchors) else None
-            candidate_pages = [caption_page - 1, caption_page, caption_page + 1]
-            if anchor_pg is not None and anchor_pg >= 1 and anchor_pg not in candidate_pages:
-                candidate_pages.append(anchor_pg)
-
-            all_candidates: list[tuple[int, dict[str, Any], dict[str, Any]]] = []
-            for page in candidate_pages:
-                if page < 1:
-                    continue
-                page_assets = [
-                    (idx, asset)
-                    for idx, asset in state.candidate_index.assets_by_page.get(page, [])
-                    if state.ledger.owner_of_asset(page=page, block_id=str(asset.get("block_id", "")))
-                    is None
-                ]
-                all_candidates.extend(
-                    _score_candidate_assets(page_assets, caption, is_continuation=record["is_continuation"])
-                )
-
-            for _, asset, score_dict in all_candidates:
+            anchor_pg = anchor_by_key.get((caption_page, str(record.get("caption_block_id", ""))))
+            cand_pages = {caption_page - 1, caption_page, caption_page + 1}
+            if anchor_pg is not None:
+                cand_pages.add(int(anchor_pg))
+            scored_all: list[dict[str, Any]] = []
+            for ai, (_idx, asset) in enumerate(right_assets_sorted):
                 a_page = resource_page(asset) or 0
+                if a_page not in cand_pages:
+                    continue
+                sc = score_table_match(caption, asset, is_continuation=record["is_continuation"])
                 if anchor_pg is not None and a_page == anchor_pg:
-                    score_dict["score"] = min(score_dict.get("score", 0.0) + 0.12, 1.0)
-                    score_dict.setdefault("evidence", []).append("pdf_named_dest_table_anchor")
+                    sc["score"] = min(float(sc.get("score", 0.0)) + 0.12, 1.0)
+                    sc.setdefault("evidence", []).append("pdf_named_dest_table_anchor")
                 if a_page == caption_page - 1:
                     ab = asset.get("bbox") or [0, 0, 0, 0]
                     cb = caption.get("bbox") or [0, 0, 0, 0]
                     if len(ab) >= 4 and len(cb) >= 4:
-                        x_ratio = (min(cb[2], ab[2]) - max(cb[0], ab[0])) / max(
-                            1e-6, min(cb[2] - cb[0], ab[2] - ab[0])
-                        )
+                        x_ratio = _x_overlap_ratio(cb, ab)
                         page_h = max(state.corpus.page_max_y.values()) if state.corpus.page_max_y else 1.0
                         if x_ratio >= 0.5 and float(ab[3]) >= page_h * 0.85 and float(cb[1]) <= page_h * 0.15:
-                            score_dict["score"] = min(score_dict.get("score", 0.0) + 0.15, 1.0)
-                            score_dict.setdefault("evidence", []).append("continuation_geometry_elevation")
+                            sc["score"] = min(float(sc.get("score", 0.0)) + 0.15, 1.0)
+                            sc.setdefault("evidence", []).append("continuation_geometry_elevation")
+                scored_all.append({"asset_block_id": asset.get("block_id", ""), "match_score": sc})
+                base = float(sc.get("score", 0.0))
+                if base < 0.35:
+                    continue
+                # Monotonic ordering preference (soft): normalized ranks should roughly agree.
+                order_adj = 0.0
+                if n_left > 1 and n_right > 1:
+                    order_adj = -0.05 * abs(ci / (n_left - 1) - ai / (n_right - 1))
+                weights[(ci, ai)] = base + order_adj
+                score_lookup[(ci, ai)] = sc
+            scored_all.sort(key=lambda d: float((d["match_score"] or {}).get("score", 0.0)), reverse=True)
+            record["candidate_assets"] = scored_all[:3]
 
-            all_candidates.sort(key=lambda item: item[2].get("score", 0.0), reverse=True)
-            record["candidate_assets"] = [
-                {"asset_block_id": asset.get("block_id", ""), "match_score": score}
-                for _, asset, score in all_candidates[:3]
-            ]
-            if not all_candidates:
-                record["status"] = "unmatched_caption"
-                continue
-            _, top_asset, top_score = all_candidates[0]
-            second_score = all_candidates[1][2].get("score", 0.0) if len(all_candidates) > 1 else -1.0
-            if top_score.get("score", 0.0) < 0.4:
-                record["status"] = "unmatched_caption"
-                continue
-            if top_score.get("score", 0.0) - second_score < 0.15:
-                record["status"] = "ambiguous"
-                continue
-
+        assignment = solve_optimal_bipartite_assignment(n_left, n_right, weights, min_weight=0.40)
+        assigned_left: set[int] = set()
+        emitted_adj_pairs: list[tuple[dict[str, Any], dict[str, Any]]] = []
+        for ci, ai, _w in assignment:
+            _, top_asset = right_assets_sorted[ai]
+            top_score = score_lookup[(ci, ai)]
+            caption_page = resource_page(record["caption"]) or 0
             asset_page = resource_page(top_asset) or 0
             owner = ResourceRef(
-                kind="legend",
-                page=caption_page,
-                block_id=record["caption_block_id"],
-                figure_no=record["formal_table_number"],
+                kind="legend", page=caption_page, block_id=record["caption_block_id"], figure_no=record["formal_table_number"]
             )
-            asset_ref = ResourceRef(
-                kind="asset", page=asset_page, block_id=str(top_asset.get("block_id", ""))
-            )
+            asset_ref = ResourceRef(kind="asset", page=asset_page, block_id=str(top_asset.get("block_id", "")))
             conflict = state.ledger.try_claim_assets([asset_ref], owner=owner, reason=self.name)
             if conflict is not None:
                 report.conflicts.append(conflict)
                 continue
-
             match_status = "matched" if top_score.get("score", 0.0) >= 0.6 else "matched_low_confidence"
             continuation_of = None
             if record["is_continuation"] and record["formal_table_number"] is not None:
@@ -600,7 +768,6 @@ class TableAdjacentPagePass:
                     ):
                         continuation_of = record["formal_table_number"]
                         break
-
             state.accept_match(
                 ClaimProposal(
                     pass_name=self.name,
@@ -623,6 +790,7 @@ class TableAdjacentPagePass:
                     "formal_table_number": record["formal_table_number"],
                     "table_namespace": record.get("table_namespace") or "main",
                     "asset_block_id": top_asset.get("block_id", ""),
+                    "asset_page": asset_page,
                     "asset_bbox": top_asset.get("bbox", [0, 0, 0, 0]),
                     "assistive_text": str(top_asset.get("text", "") or ""),
                     "truth_source": "image",
@@ -660,6 +828,14 @@ class TableAdjacentPagePass:
                 },
             )
             record["status"] = "matched"
+            assigned_left.add(ci)
+            if state.matches:
+                emitted_adj_pairs.append((state.matches[-1], top_asset))
+        for match_entry, primary_asset in emitted_adj_pairs:
+            _attach_continuation_segments(state, match_entry, primary_asset)
+        for ci, record in enumerate(pending_sorted):
+            if ci not in assigned_left and record.get("status") == "pending":
+                record["status"] = "unmatched_caption"
         assign_deterministic_table_ids(state.matches, sort_tables=True)
         return report
 

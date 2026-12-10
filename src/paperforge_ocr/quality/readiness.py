@@ -106,10 +106,31 @@ def _normalize_rendered_text_integrity(health: Mapping[str, Any]) -> dict[str, A
     evidence = [f"rendered_text_gap_count={gap_count}", f"body_spine_quality={body_spine}"]
 
     if gap_count > 10:
-        return _make_indicator("red", "applicable", signals, evidence)
-    if gap_count >= 4 or body_spine == "weak":
-        return _make_indicator("yellow", "applicable", signals, evidence)
-    return _make_indicator("green", "applicable", signals, evidence)
+        status = "red"
+    elif gap_count >= 4 or body_spine == "weak":
+        status = "yellow"
+    else:
+        status = "green"
+
+    coverage = health.get("pdf_native_coverage")
+    if isinstance(coverage, Mapping):
+        cov_status = str(coverage.get("status") or "")
+        try:
+            total_pdf_chars = int(coverage.get("total_pdf_chars") or 0)
+            prose_orphan_ratio = float(coverage.get("prose_orphan_ratio") or 0.0)
+        except (TypeError, ValueError):
+            total_pdf_chars, prose_orphan_ratio = 0, 0.0
+        if cov_status != "not_applicable" and total_pdf_chars >= 200:
+            signals["pdf_native_total_chars"] = total_pdf_chars
+            signals["pdf_native_prose_orphan_ratio"] = prose_orphan_ratio
+            evidence.append(f"pdf_native_prose_orphan_ratio={prose_orphan_ratio}")
+            rank = {"green": 3, "yellow": 2, "red": 0}
+            if prose_orphan_ratio > 0.35 and rank[status] > 0:
+                status = "red"
+            elif prose_orphan_ratio > 0.15 and status == "green":
+                status = "yellow"
+
+    return _make_indicator(status, "applicable", signals, evidence)
 
 
 def _normalize_body_reference_structure(

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -44,8 +45,34 @@ def collect_page_footnote_prior(structured_blocks: list[dict[str, Any]]) -> dict
     return result
 
 
+_EXTENDED_DATA_TABLE_RE = re.compile(
+    r"^\s*(?:extended\s+data\s+table|extended\s+table)\s+(?:S\.?\s*)?[A-Z0-9IVXLCDM]+\b",
+    re.IGNORECASE,
+)
+
+
+def _is_extended_data_table_caption(block: dict[str, Any]) -> bool:
+    """Rescue Extended Data Table captions upstream roles may have missed (RE_TBL_CAP lacks it)."""
+    text = str(block.get("text", "") or "")
+    if not _EXTENDED_DATA_TABLE_RE.match(text.strip()):
+        return False
+    role = match_role(block)
+    raw_label = str(block.get("raw_label", "") or "").strip().lower()
+    return role in {
+        "table_caption",
+        "table_caption_candidate",
+        "figure_caption",
+        "figure_caption_candidate",
+        "figure_title",
+    } or raw_label == "figure_title"
+
+
 def classify_table_asset_family(block: dict[str, Any]) -> str:
-    """Classify a candidate block as table_like, figure_like, or ambiguous."""
+    """Classify a candidate block as table_like, figure_like, or ambiguous.
+
+    Ambiguous ``media_asset`` blocks stay visible to the table corpus; only
+    strong native figure evidence hides a block from tables.
+    """
     raw_label = str(block.get("raw_label", "") or "").strip().lower()
     role = match_role(block)
     explicit_role = str(block.get("role", "") or "").strip()
@@ -55,8 +82,17 @@ def classify_table_asset_family(block: dict[str, Any]) -> str:
         or block.get("asset_family_hint") == "table_like"
     ):
         return "table_like"
-    if role == "figure_asset" or explicit_role == "figure_asset" or raw_label in {"chart", "figure"}:
+    if raw_label in {"chart", "figure"}:
         return "figure_like"
+    if role == "media_asset" or explicit_role == "media_asset":
+        return "ambiguous"
+    if block.get("asset_family_hint") == "figure_like":
+        return "figure_like"
+    if raw_label in {"chart", "figure"} and role == "figure_asset":
+        return "figure_like"
+    if role == "figure_asset" and explicit_role == "figure_asset" and raw_label in {"image", "chart", "figure"}:
+        # ponytail: figure_asset + generic image label is ambiguous, not figure_like; handled below
+        return "ambiguous"
     return "ambiguous"
 
 
@@ -77,6 +113,7 @@ class TableCorpus:
             for b in blocks
             if match_role(b) in {"table_caption", "table_caption_candidate"}
             or is_validation_first_table_candidate(b)
+            or _is_extended_data_table_caption(b)
         ]
         raw_assets: list[dict[str, Any]] = []
         for block in blocks:

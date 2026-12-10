@@ -372,6 +372,25 @@ def render_visual_benchmark_markdown(results: dict[str, Any]) -> str:
     vlm_ann = ag.get("vlm_annotated_blocks", ag.get("total_blocks", 0))
     ghost_cnt = ag.get("ghost_blocks", 0)
     ghost_sup = ge.get("duplicate_ghost_suppression") or {}
+    _vo_all = ge.get("visual_objects") or {}
+
+    def _vo(name: str) -> dict[str, Any]:
+        return _vo_all.get(name) or {}
+
+    def _vo_detail(name: str) -> str:
+        b = _vo(name)
+        prec = float(b.get("precision", 0.0) or 0.0)
+        interval = b.get("precision_interval") or [float(b.get("precision_worst_case", prec) or 0.0), prec]
+        masked_frac = float(b.get("masked_fraction", 0.0) or 0.0)
+        return (
+            f"P=`{prec:.4f}` R=`{float(b.get('recall', 0.0) or 0.0):.4f}` "
+            f"P-interval=`[{float(interval[0]):.4f}, {float(interval[1]):.4f}]` masked=`{masked_frac * 100:.2f}%`"
+        )
+
+    _bs = ge.get("body_survival") or {}
+    _broad_rate = float(_bs.get("broad_swallow_rate", _bs.get("false_swallow_rate", 0.0)) or 0.0)
+    _broad_n = _bs.get("broad_swallowed", _bs.get("false_swallowed", 0))
+    _dis = ge.get("disagreement_summary") or {}
     lines = [
         "# PaperForge-ocr Standard Visual Conversion Benchmark Report",
         "",
@@ -392,13 +411,15 @@ def render_visual_benchmark_markdown(results: dict[str, Any]) -> str:
         f"| **Heading Survival Recall** | `V2-Consensus` | **`{ge['heading_survival']['recall']*100:.2f}%`** | `{ge['heading_survival']['survived']}/{ge['heading_survival']['total']}` (`95% CI: {ge['heading_survival']['doc_bootstrap_95ci']}`) |",
         f"| **Body / Formula Survival Recall** | `V2-Consensus` | **`{ge['body_survival']['recall']*100:.2f}%`** | `{ge['body_survival']['survived']}/{ge['body_survival']['total']}` (`95% CI: {ge['body_survival']['doc_bootstrap_95ci']}`) |",
         f"| **False Body-Swallow Rate** (lower better) | `V2-Consensus` | **`{ge['body_survival']['false_swallow_rate']*100:.2f}%`** | `{ge['body_survival']['false_swallowed']}/{ge['body_survival']['total']}` |",
+        f"| **Broad Body-Swallow Rate** (lower better, SoM-comparable) | `V2-Consensus` | **`{_broad_rate*100:.2f}%`** | `{_broad_n}/{ge['body_survival']['total']}` |",
         f"| **Independent Chrome Suppression** | `V2-Consensus` | **`{ge['independent_chrome_suppression']['suppression_rate']*100:.2f}%`** | `{ge['independent_chrome_suppression']['suppressed']}/{ge['independent_chrome_suppression']['total_gt_chrome']}` (leaked: `{ge['independent_chrome_suppression']['leaked']}`) |",
         f"| **Duplicate Ghost Box Suppression** | `I1` | **`{ghost_sup.get('suppression_rate', 1.0)*100:.2f}%`** | `{ghost_sup.get('suppressed', 0)}/{ghost_sup.get('total_ghosts', 0)}` (leaked: `{ghost_sup.get('leaked', 0)}`) |",
         f"| **Overall Role Macro-F1** (consensus blocks) | `V2-Consensus` | **`{ge['macro_f1']:.4f}`** | Across {len(ge['per_class'])} active roles |",
-        f"| **Figure Multi-Panel Grouping F1** | `V2-Consensus` | **`{ge['visual_objects']['same_figure']['f1']:.4f}`** | P=`{ge['visual_objects']['same_figure']['precision']:.4f}` R=`{ge['visual_objects']['same_figure']['recall']:.4f}` |",
-        f"| **Figure `inner_text` Containment F1** | `V2-Consensus` | **`{ge['visual_objects']['inner_text']['f1']:.4f}`** | P=`{ge['visual_objects']['inner_text']['precision']:.4f}` R=`{ge['visual_objects']['inner_text']['recall']:.4f}` |",
-        f"| **Figure-Caption Pairing F1** | `V2-Consensus` | **`{ge['visual_objects']['caption_match']['f1']:.4f}`** | P=`{ge['visual_objects']['caption_match']['precision']:.4f}` R=`{ge['visual_objects']['caption_match']['recall']:.4f}` |",
-        f"| **Table-Caption Pairing F1** | `V2-Consensus` | **`{ge['visual_objects']['table_pairing']['f1']:.4f}`** | P=`{ge['visual_objects']['table_pairing']['precision']:.4f}` R=`{ge['visual_objects']['table_pairing']['recall']:.4f}` |",
+        f"| **Figure Multi-Panel Grouping F1** | `V2-Consensus` | **`{float(_vo('same_figure').get('f1', 0.0) or 0.0):.4f}`** | {_vo_detail('same_figure')} |",
+        f"| **Figure `inner_text` Containment F1** | `V2-Consensus` | **`{float(_vo('inner_text').get('f1', 0.0) or 0.0):.4f}`** | {_vo_detail('inner_text')} |",
+        f"| **Figure-Caption Pairing F1** | `V2-Consensus` | **`{float(_vo('caption_match').get('f1', 0.0) or 0.0):.4f}`** | {_vo_detail('caption_match')} |",
+        f"| **Table-Caption Pairing F1** | `V2-Consensus` | **`{float(_vo('table_pairing').get('f1', 0.0) or 0.0):.4f}`** | {_vo_detail('table_pairing')} |",
+        f"| **Complete Figure Exact-Match F1** | `V2-Consensus` | **`{float(_vo('complete_figure').get('f1', 0.0) or 0.0):.4f}`** | {_vo_detail('complete_figure')} (masked preds: `{_vo('complete_figure').get('masked_disagreement_preds', 0)}`) |",
         "",
         "### 2.1 Per-Class Structural Classification (`V2-Consensus`)",
         "",
@@ -407,6 +428,11 @@ def render_visual_benchmark_markdown(results: dict[str, Any]) -> str:
     ]
     for role, sc in ge["per_class"].items():
         lines.append(f"| `{role}` | `{sc['precision']:.4f}` | `{sc['recall']:.4f}` | **`{sc['f1']:.4f}`** | `{sc['tp'] + sc['fn']}` |")
+    if _dis:
+        lines.append(
+            f"- **Dual-VLM Disagreement Blocks**: `{_dis.get('total_disagreement_blocks', _dis.get('total', 0))}` "
+            f"(top pairs: `{json.dumps(_dis.get('top_pairs') or [], ensure_ascii=False)}`)"
+        )
 
     lines.extend(
         [

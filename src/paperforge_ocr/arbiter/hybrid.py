@@ -503,6 +503,61 @@ def _numpy_mlp_predict_proba(prefix: str, store: dict[str, Any], X: Any) -> Any:
     return ex / np.sum(ex, axis=1, keepdims=True)
 
 
+def apply_mc_neighborhood_stacker_numpy(
+    probs: Any,
+    seq_ids: Any,
+    container_ids: Any = None,
+    *,
+    coef: Any,
+    intercept: Any,
+    mean: Any = None,
+    scale: Any = None,
+) -> Any:
+    """Pure-NumPy ``seam1_meta_callout`` neighborhood stacker (v6).
+
+    Builds the exact ``[own, prev, next, container_mean]`` matrix used by
+    ``train_meta_callout_head.build_neighborhood_stack_features`` (rows must
+    be in reading order; prev/next fall back to own probs at sequence edges;
+    container mean defaults to the sequence group), optionally standardizes
+    it, then applies ``softmax(X @ coef.T + intercept)`` with a numerically
+    stable softmax. Matches sklearn ``LogisticRegression.predict_proba``.
+    """
+    import numpy as np
+
+    p = np.asarray(probs, dtype=np.float64)
+    if p.ndim == 1:
+        p = p.reshape(-1, 1)
+    coef_arr = np.asarray(coef, dtype=np.float64)
+    if coef_arr.ndim == 1:
+        coef_arr = coef_arr.reshape(1, -1)
+    intercept_arr = np.asarray(intercept, dtype=np.float64).ravel()
+    n_rows, n_cls = p.shape
+    if n_rows == 0:
+        return np.zeros((0, int(coef_arr.shape[0])), dtype=np.float64)
+    seq_list = [str(s) for s in list(seq_ids)]
+    cont_list = [str(c) for c in list(container_ids)] if container_ids is not None else list(seq_list)
+    cont_sum: dict[str, Any] = {}
+    cont_cnt: dict[str, int] = {}
+    for i_c in range(n_rows):
+        key_c = cont_list[i_c]
+        cont_sum[key_c] = p[i_c].copy() if key_c not in cont_sum else cont_sum[key_c] + p[i_c]
+        cont_cnt[key_c] = cont_cnt.get(key_c, 0) + 1
+    feats = np.zeros((n_rows, 4 * n_cls), dtype=np.float32)
+    for i_r in range(n_rows):
+        prev_i = i_r - 1 if i_r > 0 and seq_list[i_r - 1] == seq_list[i_r] else i_r
+        next_i = i_r + 1 if n_rows > i_r + 1 and seq_list[i_r + 1] == seq_list[i_r] else i_r
+        cont_mean = cont_sum[cont_list[i_r]] / max(1, cont_cnt[cont_list[i_r]])
+        feats[i_r] = np.concatenate([p[i_r], p[prev_i], p[next_i], cont_mean]).astype(np.float32)
+    x_feats = feats.astype(np.float64)
+    if mean is not None and scale is not None:
+        scale_arr = np.asarray(scale, dtype=np.float64).ravel()
+        x_feats = (x_feats - np.asarray(mean, dtype=np.float64).ravel()) / np.where(scale_arr == 0, 1.0, scale_arr)
+    logits = x_feats @ coef_arr.T + intercept_arr
+    logits = logits - np.max(logits, axis=1, keepdims=True)
+    ex = np.exp(logits)
+    return ex / np.sum(ex, axis=1, keepdims=True)
+
+
 def _numpy_lgbm_predict_proba(prefix: str, store: dict[str, Any], X: Any) -> Any:
     import numpy as np
 
@@ -1023,6 +1078,155 @@ def extract_meta_callout_features(
         )
 
     return np.asarray(feats, dtype=np.float32), texts, styles
+
+CALLOUT_VECTOR_DIM = 12
+CALLOUT_VISUAL_DIM = 16
+CALLOUT_VECTOR_VISUAL_DIM = CALLOUT_VECTOR_DIM + CALLOUT_VISUAL_DIM
+
+
+def _bbox_tuple(raw: Any) -> tuple[float, float, float, float]:
+    if hasattr(raw, "x0") and hasattr(raw, "y1"):
+        return (float(raw.x0), float(raw.y0), float(raw.x1), float(raw.y1))
+    vals = [float(v) for v in tuple(raw)[:4]]
+    return (vals[0], vals[1], vals[2], vals[3]) if len(vals) >= 4 else (0.0, 0.0, 0.0, 0.0)
+
+
+def extract_callout_vector_visual_features(
+    structured_blocks: list[dict[str, Any]],
+    bp: BlueprintAnalysis | None = None,
+    indices: list[int] | None = None,
+    *,
+    vlayouts_by_page: dict[int, Any] | None = None,
+    visual_embeddings: Any = None,
+) -> Any:
+    """Extract 28-dim L2 vector-enclosure + visual callout features (12 + 16).
+
+    Vector part (12): has_vlayout, best rect coverage, best rect IoU, h-rule
+    above, h-rule below, v-rule left, v-rule right, best rect filled, best
+    rect stroked/filled-color, width/page-width ratio, vertical gap
+    isolation, indent offset from the page column-left median. Rect/rule
+    geometry is PAGE_NORMALIZED. Visual part (16): bucket-mean pooled
+    RoI embedding, zero-filled when no visual embedding is supplied so
+    geometry-only callers and unit tests run seamlessly. This extractor is
+    additive research infrastructure; ``extract_meta_callout_features``
+    (the shipped 65-dim v5 contract) is unchanged.
+    """
+    import numpy as np
+
+    target_indices = list(range(len(structured_blocks))) if indices is None else list(indices)
+    if not target_indices:
+        return np.zeros((0, CALLOUT_VECTOR_VISUAL_DIM), dtype=np.float32)
+    by_page, page_dims, _med_h, _med_w = _compute_page_layout_stats(structured_blocks)
+    layouts = vlayouts_by_page or {}
+    col_left: dict[int, float] = {}
+    for pg_c, idxs_c in by_page.items():
+        xs = [norm_box(structured_blocks[i_c], *page_dims[pg_c])[0] for i_c in idxs_c]
+        col_left[pg_c] = float(np.median(xs)) if xs else 0.0
+
+    emb_arr = None
+    if visual_embeddings is not None and not isinstance(visual_embeddings, dict):
+        emb_arr = np.asarray(visual_embeddings, dtype=np.float32)
+        if emb_arr.ndim == 1:
+            emb_arr = emb_arr.reshape(1, -1)
+
+    def _visual16(global_idx: int, pos: int, blk: dict[str, Any]) -> list[float]:
+        vec: Any = None
+        if isinstance(visual_embeddings, dict):
+            pg_v = int(blk.get("page") or 1)
+            bid_v = str(blk.get("block_id") or "")
+            for key_v in ((pg_v, bid_v), bid_v, global_idx, str(global_idx), pos):
+                if key_v in visual_embeddings:
+                    vec = visual_embeddings[key_v]
+                    break
+        elif emb_arr is not None and emb_arr.size:
+            if emb_arr.shape[0] == len(structured_blocks):
+                vec = emb_arr[global_idx]
+            elif emb_arr.shape[0] == len(target_indices):
+                vec = emb_arr[pos]
+            elif emb_arr.shape[0] == 1:
+                vec = emb_arr[0]
+        if vec is None:
+            return [0.0] * CALLOUT_VISUAL_DIM
+        arr_v = np.asarray(vec, dtype=np.float64).ravel()
+        if arr_v.size == 0:
+            return [0.0] * CALLOUT_VISUAL_DIM
+        if arr_v.size < CALLOUT_VISUAL_DIM:
+            return [float(v) for v in arr_v] + [0.0] * (CALLOUT_VISUAL_DIM - int(arr_v.size))
+        chunks = np.array_split(arr_v, CALLOUT_VISUAL_DIM)
+        return [float(np.mean(ch)) if ch.size else 0.0 for ch in chunks]
+
+    tol = 0.03
+    feats: list[list[float]] = []
+    for pos, i in enumerate(target_indices):
+        b = structured_blocks[i]
+        pg = int(b.get("page") or 1)
+        fpw, fph = page_dims.get(pg, (1.0, 1.0))
+        x0, y0, x1, y1 = norm_box(b, fpw, fph)
+        bw, bh = max(0.0, x1 - x0), max(0.0, y1 - y0)
+        area = bw * bh
+        vl = layouts.get(pg)
+        has_vl = 1.0 if vl is not None else 0.0
+        best_cov = best_iou = 0.0
+        rect_filled = rect_stroked = 0.0
+        h_above = h_below = v_left = v_right = 0.0
+        if vl is not None and area > 0.0:
+            for rect in getattr(vl, "rects", ()) or ():
+                rx0, ry0, rx1, ry1 = _bbox_tuple(getattr(rect, "bbox", (0.0, 0.0, 0.0, 0.0)))
+                inter = max(0.0, min(x1, rx1) - max(x0, rx0)) * max(0.0, min(y1, ry1) - max(y0, ry0))
+                if inter <= 0.0:
+                    continue
+                cov = inter / area
+                union = area + max(0.0, (rx1 - rx0) * (ry1 - ry0)) - inter
+                iou = inter / union if union > 0.0 else 0.0
+                if cov > best_cov or (cov == best_cov and iou > best_iou):
+                    best_cov, best_iou = cov, iou
+                    rect_filled = 1.0 if getattr(rect, "is_filled", False) else 0.0
+                    rect_stroked = (
+                        1.0
+                        if (getattr(rect, "is_stroked", False) or getattr(rect, "fill_color", None) is not None)
+                        else 0.0
+                    )
+            for rule in getattr(vl, "h_rules", ()) or ():
+                rx0, ry0, rx1, ry1 = _bbox_tuple(getattr(rule, "bbox", (0.0, 0.0, 0.0, 0.0)))
+                ov = max(0.0, min(x1, rx1) - max(x0, rx0))
+                if bw <= 0.0 or ov / bw < 0.30:
+                    continue
+                if 0.0 <= y0 - ry1 <= tol:
+                    h_above = 1.0
+                if 0.0 <= ry0 - y1 <= tol:
+                    h_below = 1.0
+            for rule in getattr(vl, "v_rules", ()) or ():
+                rx0, ry0, rx1, ry1 = _bbox_tuple(getattr(rule, "bbox", (0.0, 0.0, 0.0, 0.0)))
+                ov = max(0.0, min(y1, ry1) - max(y0, ry0))
+                if bh <= 0.0 or ov / bh < 0.30:
+                    continue
+                if 0.0 <= x0 - rx1 <= tol:
+                    v_left = 1.0
+                if 0.0 <= rx0 - x1 <= tol:
+                    v_right = 1.0
+        gap_above = gap_below = 0.1
+        if i > 0 and int(structured_blocks[i - 1].get("page") or 1) == pg:
+            gap_above = y0 - norm_box(structured_blocks[i - 1], fpw, fph)[3]
+        if i + 1 < len(structured_blocks) and int(structured_blocks[i + 1].get("page") or 1) == pg:
+            gap_below = norm_box(structured_blocks[i + 1], fpw, fph)[1] - y1
+        isolation = max(0.0, min(1.0, min(gap_above, gap_below)))
+        indent = max(-1.0, min(1.0, x0 - col_left.get(pg, x0)))
+        vec12 = [
+            has_vl,
+            float(best_cov),
+            float(best_iou),
+            h_above,
+            h_below,
+            v_left,
+            v_right,
+            rect_filled,
+            rect_stroked,
+            float(min(1.0, bw)),
+            float(isolation),
+            float(indent),
+        ]
+        feats.append(vec12 + _visual16(i, pos, b))
+    return np.asarray(feats, dtype=np.float32)
 
 
 def extract_asset_geom_features(
@@ -2267,17 +2471,59 @@ class HybridOCRArbiter:
                 return
             mc_vocab = {str(t): idx for idx, t in enumerate(store["seam1_mc_vocab_terms"].tolist())}
             X_mc_struct, mc_texts, _ = extract_meta_callout_features(structured_blocks, bp, mc_indices)
-            mc_expected = int(store["seam1_meta_callout__mean"].shape[0]) - int(
+            expected_mc_struct = int(store["seam1_meta_callout__mean"].shape[0]) - int(
                 store["seam1_mc_svd_components"].shape[0]
             )
-            if X_mc_struct.shape[1] > mc_expected:
-                X_mc_struct = X_mc_struct[:, :mc_expected]
+            if expected_mc_struct > X_mc_struct.shape[1]:
+                # v6 (93-dim) bundle: append 28-dim L2 vector/visual features.
+                # Layouts are cached on the arbiter, so no extra PDF scans.
+                _mc_pages = sorted({int(structured_blocks[i].get("page") or 1) for i in mc_indices})
+                vlayouts_by_page = {pg: self.get_page_vector_layout(pg) for pg in _mc_pages}
+                X_vec = extract_callout_vector_visual_features(
+                    structured_blocks, bp, mc_indices, vlayouts_by_page=vlayouts_by_page
+                )
+                X_mc_struct = np.hstack([X_mc_struct, X_vec])
+            if X_mc_struct.shape[1] > expected_mc_struct:
+                X_mc_struct = X_mc_struct[:, :expected_mc_struct]
+            elif expected_mc_struct > X_mc_struct.shape[1]:
+                X_mc_struct = np.hstack(
+                    [
+                        X_mc_struct,
+                        np.zeros(
+                            (X_mc_struct.shape[0], expected_mc_struct - X_mc_struct.shape[1]),
+                            dtype=np.float32,
+                        ),
+                    ]
+                )
             X_mc_lex = _tfidf_svd_transform(
                 mc_texts, mc_vocab, store["seam1_mc_idf"], store["seam1_mc_svd_components"]
             )
             mc_probs = _numpy_mlp_predict_proba(
                 "seam1_meta_callout", store, np.hstack([X_mc_struct, X_mc_lex])
             )
+            # v6 trained neighborhood stacker replaces ad-hoc pooling/smoothing below.
+            _mc_stacker_applied = False
+            if "seam1_mc_stack_coef" in store and "seam1_mc_stack_intercept" in store:
+                _seq_ids_mc = [str(int(structured_blocks[i].get("page") or 1)) for i in mc_indices]
+                _container_ids_mc: list[str] = []
+                for _bi in mc_indices:
+                    _b = structured_blocks[_bi]
+                    _pg = str(int(_b.get("page") or 1))
+                    _cbb = _b.get("_container_bbox")
+                    if isinstance(_cbb, (list, tuple)) and len(_cbb) >= 4:
+                        _container_ids_mc.append(f"{_pg}:{tuple(round(float(v), 1) for v in _cbb[:4])}")
+                    else:
+                        _container_ids_mc.append(_pg)
+                mc_probs = apply_mc_neighborhood_stacker_numpy(
+                    mc_probs,
+                    _seq_ids_mc,
+                    _container_ids_mc,
+                    coef=store["seam1_mc_stack_coef"],
+                    intercept=store["seam1_mc_stack_intercept"],
+                    mean=store["seam1_mc_stack_mean"] if "seam1_mc_stack_mean" in store else None,
+                    scale=store["seam1_mc_stack_scale"] if "seam1_mc_stack_scale" in store else None,
+                )
+                _mc_stacker_applied = True
 
             # Container-level pooling for shared VectorRect visual boxes
             vgroups: dict[tuple[int, tuple[float, ...]], list[int]] = defaultdict(list)
@@ -2288,7 +2534,7 @@ class HybridOCRArbiter:
                     pg = int(b.get("page") or 1)
                     vgroups[(pg, tuple(round(float(x), 1) for x in cbb[:4]))].append(row_k)
             for grp_rows in vgroups.values():
-                if len(grp_rows) >= 2:
+                if len(grp_rows) >= 2 and not _mc_stacker_applied:
                     mean_p = np.mean(mc_probs[grp_rows], axis=0)
                     for rk in grp_rows:
                         mc_probs[rk] = 0.60 * mc_probs[rk] + 0.40 * mean_p
@@ -2338,7 +2584,7 @@ class HybridOCRArbiter:
 
             smoothed_rows: dict[int, Any] = {}
             for run in runs:
-                if len(run) < 2:
+                if 2 > len(run) or _mc_stacker_applied:
                     continue
                 L = len(run)
                 for pos, rk in enumerate(run):
@@ -2363,6 +2609,83 @@ class HybridOCRArbiter:
                 pred_id = int(np.argmax(p_vec))
                 pred_mc = META_CALLOUT_CLASSES[pred_id]
                 conf = float(p_vec[pred_id])
+                if pred_mc == "heading":
+                    # Heading rescue: the 5-class head's `heading` class is strong
+                    # (OOF F1 ~0.94) but unnumbered headings left as body_paragraph
+                    # by Pass 1B were discarded. Rescue only on confident,
+                    # physically standout (vs body median) short title text.
+                    zone_h = bp.macro_zone_for(b)
+                    pg_h = int(b.get("page") or 1)
+                    key_h = (pg_h, str(b.get("block_id") or ""))
+                    st_h = extract_pdf_style(b)
+                    eff_fs_h = st_h["font_size"]
+                    if eff_fs_h is None and st_h["rel_override"] is not None and bp.body_font_size:
+                        eff_fs_h = float(st_h["rel_override"]) * float(bp.body_font_size)
+                    gap_above_h = gap_below_h = 0.02
+                    dims_h = _mc_pdims.get(pg_h)
+                    if dims_h is not None:
+                        hx0, hy0, hx1, hy1 = norm_box(b, *dims_h)
+                        if blk_idx > 0 and int(structured_blocks[blk_idx - 1].get("page") or 1) == pg_h:
+                            gap_above_h = hy0 - norm_box(structured_blocks[blk_idx - 1], *dims_h)[3]
+                        if blk_idx + 1 < len(structured_blocks) and int(
+                            structured_blocks[blk_idx + 1].get("page") or 1
+                        ) == pg_h:
+                            gap_below_h = norm_box(structured_blocks[blk_idx + 1], *dims_h)[1] - hy1
+                    words_h = re.findall(r"[A-Za-z]+", txt)
+                    cased_h = [ch for ch in txt if ch.isalpha()]
+                    is_caps_h = len(cased_h) >= 2 and all(ch.isupper() for ch in cased_h)
+                    is_title_h = bool(words_h) and len(words_h) <= 8 and all(wd[0].isupper() for wd in words_h)
+                    caps_title_h = (is_caps_h or is_title_h) and (gap_above_h >= 0.012 or gap_below_h >= 0.012)
+                    standout_h = bool(
+                        (st_h["is_bold"] and not bp.body_is_bold)
+                        or (
+                            eff_fs_h is not None
+                            and bp.body_font_size is not None
+                            and eff_fs_h >= bp.body_font_size + 0.5
+                        )
+                        or caps_title_h
+                    )
+                    is_cap_ref_stat_h = bool(
+                        RE_FIG_CAP.match(txt)
+                        or RE_TBL_CAP.match(txt)
+                        or _RE_FORMAL_CAP_DELIM.match(txt)
+                        or _RE_BIB.search(txt)
+                        or re.search(
+                            r"\b(?:p\s*[<=>]|95%\s*CI|confidence\s+interval|odds\s+ratio|hazard\s+ratio)\b",
+                            txt,
+                            re.I,
+                        )
+                    )
+                    if (
+                        conf >= 0.86
+                        and old_role == "body_paragraph"
+                        and zone_h in ("BODY", "ABSTRACT")
+                        and not bp.is_before_first_body_section(b)
+                        and 3 <= len(txt) <= 100
+                        and not txt.endswith((".", "。", ",", ";"))
+                        and not is_cap_ref_stat_h
+                        and str(b.get("raw_label") or "").lower()
+                        not in ("figure_title", "table_title", "caption", "reference", "reference_content")
+                        and not b.get("_in_visual_container")
+                        and key_h not in bp.split_continuation_prev
+                        and standout_h
+                    ):
+                        lvl_h = infer_authoritative_heading_level(
+                            txt, st_h, bp, str(b.get("seed_role") or "")
+                        )
+                        if lvl_h == "sub_subsection_heading":
+                            lvl_h = "subsection_heading"
+                        _emit(
+                            b,
+                            old_role,
+                            lvl_h,
+                            conf,
+                            "arbiter_seam1_mc_heading_rescue",
+                            render_default=True,
+                            index_default=True,
+                            lock=False,
+                        )
+                    continue
                 if pred_mc not in ("meta_structured", "meta_noise", "callout_box"):
                     continue
 
