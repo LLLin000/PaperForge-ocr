@@ -13,17 +13,55 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import Any
 
-from paperforge_ocr.evidence.blueprint import (
+from paperforge_ocr.evidence.blueprint import norm_box
+from paperforge_ocr.semantics.structural_cues import (
+    RE_BACKMATTER_ANCHOR,
     RE_BODY_VERB_AFTER_FIG,
+    RE_BODY_VERB_AFTER_TBL,
+    RE_CAPTION_DELIM,
+    RE_EDITORIAL_HISTORY,
     RE_FIG_CAP,
+    RE_FIG_DESC_OPEN,
+    RE_FRONTIERS_FIG,
+    RE_FRONTMATTER_META,
     RE_H1_NUM,
     RE_H2_NUM,
     RE_H3_NUM,
+    RE_PANEL_LABEL,
+    RE_PREPROOF,
+    RE_REF_HEAD,
+    RE_ROMAN_TBL_CAP,
     RE_TBL_CAP,
     RE_TOP_LEVEL_ANCHOR,
     ROMAN_NUMERAL_TOKEN,
-    norm_box,
 )
+
+__all__ = [
+    "RE_BACKMATTER_ANCHOR",
+    "RE_BODY_VERB_AFTER_FIG",
+    "RE_BODY_VERB_AFTER_TBL",
+    "RE_EDITORIAL_HISTORY",
+    "RE_FIG_CAP",
+    "RE_FRONTMATTER_META",
+    "RE_H1_NUM",
+    "RE_H2_NUM",
+    "RE_H3_NUM",
+    "RE_REF_HEAD",
+    "RE_TBL_CAP",
+    "RE_TOP_LEVEL_ANCHOR",
+    "ROMAN_NUMERAL_TOKEN",
+    "CANDIDATE_ROLES",
+    "RoleAssignment",
+    "annotate_cover_page_drop",
+    "assign_seed_role",
+    "assign_seed_roles",
+    "has_figure_prefix",
+    "has_nonpreproof_cover_page_one",
+    "has_preproof_cover_page_one",
+    "has_table_prefix",
+    "is_preproof_marker",
+    "merge_adjacent_headings",
+]
 
 CANDIDATE_ROLES = frozenset(
     {
@@ -50,39 +88,17 @@ _NON_RENDER_ROLES = frozenset(
     }
 )
 
-_PREPROOF_RE = re.compile(
-    r"^(?:(?:journal\s+)?pre-?proof\b|accepted\s+manuscript\b|just\s+accepted(?:\s+manuscript)?\b)",
-    re.I,
-)
-_ROMAN_TBL_CAP_RE = re.compile(
-    rf"^\s*(?:[Ss]upplementary\s+)?(?:[Tt]able|TABLE|[Tt][Bb][Ll]\.?|TBL\.?)\s+"
-    rf"{ROMAN_NUMERAL_TOKEN}(?=\s*[:.\-–—]|\s+[A-Z0-9]|\s*$)"
-)
-_ROMAN_TBL_BODY_VERB_RE = re.compile(
-    rf"^\s*(?:[Tt]able|[Tt][Bb][Ll]\.?)\s+{ROMAN_NUMERAL_TOKEN}\s+"
-    r"(?:shows?|demonstrates?|illustrates?|presents?|summarizes?|depicts?|reveals?|compares?|indicates?|displays?|lists?|is\s+shown|was\s+used|can\s+be)\b",
-    re.I,
-)
-_PANEL_LABEL_RE = re.compile(
-    r"^(?:\(?[A-Za-z]\)?[\.:]?|(?:Fig(?:ure)?\.?)\s*\d+\s*[-–—.]?\s*[A-Za-z])$",
-    re.I,
-)
-_FRONTIERS_FIG_RE = re.compile(rf"^FIGURE\s+(?:\d+[A-Za-z]?|{ROMAN_NUMERAL_TOKEN})\s*\|\s+.+", re.I)
-_CAPTION_DELIM_RE = re.compile(
-    rf"^\s*(?:supplementary\s+|extended\s+data\s+)?(?:figure|fig\.?)\s*(?:[sS]?\d+[a-z]?|{ROMAN_NUMERAL_TOKEN})\s*[.:|—–-]",
-    re.I,
-)
-_REF_HEAD_RE = re.compile(
-    r"^(?:references?(?:\s+and\s+(?:notes?|further\s+reading))?|bibliography|cited\s+references?|works?\s+cited|literature\s+cited|reference\s+list|参考文献)\s*:?\s*$",
-    re.I,
-)
+_PREPROOF_RE = RE_PREPROOF
+_ROMAN_TBL_CAP_RE = RE_ROMAN_TBL_CAP
+_ROMAN_TBL_BODY_VERB_RE = RE_BODY_VERB_AFTER_TBL
+_PANEL_LABEL_RE = RE_PANEL_LABEL
+_FRONTIERS_FIG_RE = RE_FRONTIERS_FIG
+_CAPTION_DELIM_RE = RE_CAPTION_DELIM
+_REF_HEAD_RE = RE_REF_HEAD
 _REF_ITEM_RE = re.compile(
     r"^\s*(?:\[\d+\]\s+\S|\(\d+\)\s+[A-Z]|\d+\.\s+[A-Z][A-Za-z'\-]+|[A-Z][A-Za-z'\-]+(?:\s+[A-Z]{1,3})?,.*\(\d{4}[a-z]?\))"
 )
-_FIG_DESC_OPEN_RE = re.compile(
-    rf"^(?:this\s+fig(?:ure|\.)?|the\s+fig(?:ure|\.)?|fig(?:ure|\.)?\s*(?:\d+|{ROMAN_NUMERAL_TOKEN}))\b",
-    re.I,
-)
+_FIG_DESC_OPEN_RE = RE_FIG_DESC_OPEN
 _ROMAN_HEAD_RE = re.compile(r"^\s*[IVXLCDM]{1,4}\.\s+[A-Z]")
 _ALPHA_SUB_RE = re.compile(r"^\s*[A-Z]\.\s+[A-Z]")
 _HEADING_NUM_DEPTH_RE = re.compile(r"^\s*(\d+(?:\.\d+)*)")
@@ -131,11 +147,7 @@ _PAGE1_CALLOUT_HEADS = frozenset(
         "editorial note",
     }
 )
-_EDITORIAL_HISTORY_RE = re.compile(
-    r"^(?:article\s+history\s*:|contents\s+lists\s+available\s+at\b|journal\s+homepage\s*:|"
-    r"received\s+(?:\d{1,2}\s+)?[a-z]+\s+\d{4}\b.{0,120}\b(?:revised|accepted|published|available\s+online)\b)",
-    re.I | re.S,
-)
+_EDITORIAL_HISTORY_RE = RE_EDITORIAL_HISTORY
 _COVER_MARKERS = (
     "just accepted",
     "accepted manuscript",

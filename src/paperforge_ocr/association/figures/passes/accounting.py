@@ -17,6 +17,7 @@ from paperforge_ocr.association._helpers import (
     resource_page,
 )
 from paperforge_ocr.association.figures.scoring import (
+    cluster_bbox,
     extract_figure_marker,
     extract_figure_number,
     format_figure_id,
@@ -24,6 +25,115 @@ from paperforge_ocr.association.figures.scoring import (
 )
 from paperforge_ocr.association.pairing.solver import plan_cross_page_completeness_matches
 from paperforge_ocr.association.pairing.types import ClaimProposal, PassReport, ResourceRef
+
+
+def _entry_asset_ids(entry: dict[str, Any]) -> list[str]:
+    ids = [str(bid) for bid in (entry.get("media_block_ids") or []) if bid is not None]
+    if not ids:
+        ids = [str(bid) for bid in (entry.get("candidate_asset_ids") or []) if bid is not None]
+    if not ids:
+        ids = [
+            str(a.get("block_id"))
+            for a in (entry.get("candidate_assets") or [])
+            if isinstance(a, dict) and a.get("block_id") is not None
+        ]
+    if not ids:
+        for grp in entry.get("candidate_groups") or []:
+            if isinstance(grp, dict):
+                ids.extend(str(bid) for bid in (grp.get("asset_block_ids") or []) if bid is not None)
+                for asset in grp.get("assets") or []:
+                    if isinstance(asset, dict) and asset.get("block_id") is not None:
+                        ids.append(str(asset.get("block_id")))
+    return ids
+
+
+def _collect_unlabeled_figures(state: Any) -> list[dict[str, Any]]:
+    """Project cohesive unclaimed visual clusters with no formal caption.
+
+    A candidate group qualifies when it has >= 2 assets, none are claimed by a
+    match (or the ledger), and it is not already represented in
+    ``unresolved``/``holds``. ``unresolved_clusters`` is left untouched.
+    """
+    claimed: set[tuple[int | None, str]] = set()
+    for match in getattr(state, "matches", []) or []:
+        if not isinstance(match, dict):
+            continue
+        match_page_raw = match.get("page", match.get("legend_page"))
+        try:
+            match_page = int(match_page_raw) if match_page_raw is not None else None
+        except (TypeError, ValueError):
+            match_page = None
+        for asset in match.get("matched_assets") or []:
+            if isinstance(asset, dict) and asset.get("block_id") is not None:
+                claimed.add((resource_page(asset) or match_page, str(asset.get("block_id"))))
+        for bid in match.get("asset_block_ids") or []:
+            if bid is not None:
+                claimed.add((match_page, str(bid)))
+
+    unresolved_sets: list[tuple[int | None, frozenset[str]]] = []
+    for entry in [*(getattr(state, "unresolved", []) or []), *(getattr(state, "holds", []) or [])]:
+        if isinstance(entry, dict):
+            ids = _entry_asset_ids(entry)
+            if ids:
+                unresolved_sets.append((resource_page(entry), frozenset(ids)))
+
+    ledger = getattr(state, "ledger", None)
+    results: list[dict[str, Any]] = []
+    seen: set[tuple[int | None, frozenset[str]]] = set()
+
+    def _emit(cluster_id: str, page: int | None, asset_ids: list[str], bbox: list[float]) -> None:
+        key = (page, frozenset(asset_ids))
+        if key in seen or len(asset_ids) < 2:
+            return
+        seen.add(key)
+        results.append(
+            {
+                "cluster_id": cluster_id,
+                "page": page,
+                "asset_block_ids": list(asset_ids),
+                "crop_bbox": list(bbox),
+                "asset_count": len(asset_ids),
+                "reason": "no_formal_caption",
+            }
+        )
+
+    def _is_unresolved(page: int | None, asset_ids: list[str]) -> bool:
+        id_set = frozenset(asset_ids)
+        return any(upage == page and id_set <= uset for upage, uset in unresolved_sets)
+
+    candidate_groups = getattr(getattr(state, "candidate_index", None), "candidate_groups", []) or []
+    for group in candidate_groups:
+        if not isinstance(group, dict):
+            continue
+        assets = [a for a in (group.get("media_blocks") or []) if isinstance(a, dict)]
+        asset_ids = [str(a.get("block_id")) for a in assets if a.get("block_id") is not None]
+        if len(asset_ids) < 2:
+            asset_ids = [str(bid) for bid in (group.get("asset_block_ids") or []) if bid is not None]
+        if len(asset_ids) < 2:
+            continue
+        page = resource_page(group)
+        if page is None and assets:
+            page = resource_page(assets[0])
+        if _is_unresolved(page, asset_ids):
+            continue
+        skip = False
+        for asset, bid in zip(assets, asset_ids, strict=False):
+            apage = resource_page(asset) or page
+            if (apage, bid) in claimed or (page, bid) in claimed:
+                skip = True
+                break
+            if ledger is not None and apage is not None and ledger.owner_of_asset(page=apage, block_id=bid) is not None:
+                skip = True
+                break
+        if skip:
+            continue
+        bboxes = [a.get("bbox") for a in assets if a.get("bbox") and len(a.get("bbox") or []) >= 4]
+        if not bboxes:
+            continue
+        cluster_id = str(group.get("group_id") or f"unlabeled_{page}_{asset_ids[0]}")
+        _emit(cluster_id, page, asset_ids, cluster_bbox(bboxes))
+
+    return results
 
 
 class CrossPageCompletenessPass:
@@ -315,12 +425,16 @@ class FinalAccountingPass:
 
         total = len(numbered_legends)
         accounted_for = matched_count + unmatched_count
+        unlabeled_figures = _collect_unlabeled_figures(state)
         state.completeness = {
             "total_numbered_legends": total,
             "accounted_for": accounted_for,
             "gap_count": gap_count,
             "details": details,
+            "unlabeled_figures": unlabeled_figures,
         }
+        if hasattr(state, "__dict__"):
+            state.unlabeled_figures = unlabeled_figures
 
         for match in state.matches:
             legend_id = str(match.get("legend_block_id", ""))

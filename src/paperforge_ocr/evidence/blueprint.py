@@ -33,6 +33,41 @@ from paperforge_ocr.pdf.backend import (
     strip_font_subset_prefix,
 )
 
+__all__ = [
+    "RE_BACKMATTER_ANCHOR",
+    "RE_BODY_VERB_AFTER_FIG",
+    "RE_BODY_VERB_AFTER_TBL",
+    "RE_COVER_P1_MARKER",
+    "RE_FIG_CAP",
+    "RE_FRONTMATTER_META",
+    "RE_H1_NUM",
+    "RE_H2_NUM",
+    "RE_H3_NUM",
+    "RE_POST_REF_SECTION_HEAD",
+    "RE_REF_HEAD",
+    "RE_TBL_CAP",
+    "RE_TOP_LEVEL_ANCHOR",
+    "ROMAN_NUMERAL_TOKEN",
+    "ROLE_CLASSES",
+    "BlueprintAnalysis",
+    "build_document_blueprint",
+    "count_h_rules_in_box",
+    "decode_macro_zones",
+    "detect_cover_page_one",
+    "detect_split_paragraph_continuations",
+    "extract_pdf_native_hints",
+    "extract_pdf_style",
+    "has_separator_between",
+    "infer_authoritative_heading_level",
+    "is_layout_chrome_block",
+    "norm_box",
+    "overlaps_table_band",
+    "parse_pdf_native_hints_raw",
+    "roman_to_int",
+    "xy_cut_plus_order",
+]
+
+
 ROLE_CLASSES = ("body", "heading", "figure_caption", "table_caption", "reference", "other")
 _CLASS_TO_IDX = {c: i for i, c in enumerate(ROLE_CLASSES)}
 
@@ -55,54 +90,6 @@ _ROLE_TO_COARSE_CLASS = {
     "reference_item": "reference",
 }
 
-ROMAN_NUMERAL_TOKEN = r"(?-i:I{1,3}|IV|VI{0,3}|IX|X{1,3})"
-
-
-def roman_to_int(roman: str) -> int | None:
-    """Convert an uppercase Roman numeral string (I..XXX+) to int, or None if invalid."""
-    roman_values = {"I": 1, "V": 5, "X": 10, "L": 50, "C": 100, "D": 500, "M": 1000}
-    s = (roman or "").strip().upper()
-    if not s or not re.fullmatch(r"[IVXLCDM]+", s):
-        return None
-    total = 0
-    prev = 0
-    for ch in reversed(s):
-        val = roman_values.get(ch, 0)
-        total = total - val if val < prev else total + val
-        prev = val
-    return total if total > 0 else None
-
-
-RE_FIG_CAP = re.compile(
-    rf"^\s*(?:supplementary\s+|extended\s+data\s+)?fig(?:ure|\.)?\s*"
-    rf"(?:[sS]?\d+|{ROMAN_NUMERAL_TOKEN}(?=\s*[:.\|—–-]|\s+[A-Z0-9]|\s*$))",
-    re.I,
-)
-RE_TBL_CAP = re.compile(
-    rf"^\s*(?:supplementary\s+)?(?:table|tbl\.?|表|附表|续表)\s*"
-    rf"(?:[sS]?\d+|{ROMAN_NUMERAL_TOKEN}(?=\s*[:.\|—–-]|\s+[A-Z0-9]|\s*$))",
-    re.I,
-)
-RE_BODY_VERB_AFTER_FIG = re.compile(
-    rf"^\s*(?:fig(?:ure|\.)?|table|tbl\.?)\s*(?:[sS]?\d+|{ROMAN_NUMERAL_TOKEN})(?:\s*\([a-zA-Z0-9,\s\-–]+\)|[a-zA-Z](?:\s*[,–—-]\s*[a-zA-Z])*)?\s+"
-    r"(?:shows?|demonstrates?|illustrates?|presents?|summarizes?|depicts?|reveals?|compares?|indicates?|displays?|lists?|is\s+shown|was\s+used|can\s+be)\b",
-    re.I,
-)
-RE_H3_NUM = re.compile(r"^\s*\d+\.\d+\.\d+\.?\s+\S")
-RE_H2_NUM = re.compile(r"^\s*(?:\d+\.\d+\.?\s+\S|[A-Z]\.\s+[A-Z])")
-RE_H1_NUM = re.compile(
-    r"^\s*(?:\d+\.?\s+[A-Za-z\u4e00-\u9fff]|[IVX]{1,4}\.\s+[A-Z]|"
-    r"第[一二三四五六七八九十\d]+[章节篇]|[一二三四五六七八九十]+[、.])"
-)
-RE_TOP_LEVEL_ANCHOR = re.compile(
-    r"^\s*(?:introduction|background|materials?\s+and\s+methods?|patients?\s+and\s+methods?|"
-    r"methods?|experimental(?:\s+section)?|results?(?:\s+and\s+discussion)?|discussion|"
-    r"conclusions?|summary|acknowledg(?:e)?ments?|references|bibliography|"
-    r"author\s+contributions?|competing\s+interests?|conflict\s+of\s+interest|"
-    r"data\s+availability(?:\s+statement)?|funding|ethics(?:\s+statement)?|"
-    r"目录|缩略语|引言|前言|材料与方法|资料与方法|结果|讨论|结论|参考文献)\s*$",
-    re.I,
-)
 _RE_BOLD_FONT_NAME = re.compile(
     r"(?:bold|black|heavy|demi|semi|medi|simhei|heiti|\.b$|-b$|bd$)", re.I
 )
@@ -112,20 +99,9 @@ _RE_FORMULA_CONNECTOR = re.compile(
     r"^\s*(?:and|or|where|with|for|when|if|then|thus|hence|here|such\s+that|subject\s+to|in\s+which|[,;:=])\s*[,;:]?\s*$",
     re.I,
 )
-_RE_IN_TEXT_FIG_MENTION = re.compile(
-    r"\b(?:fig(?:ure|\.|s\.)?\s*[sS]?(\d{1,2})(?:\s*[a-zA-Z])?|图\s*(\d{1,2}))\b",
-    re.I,
-)
-_RE_IN_TEXT_TBL_MENTION = re.compile(
-    r"\b(?:tables?|tbl\.?)\s*[sS]?(\d{1,2})\b|表\s*(\d{1,2})",
-    re.I,
-)
 _RE_STAT_OR_VALUE_EXPR = re.compile(
     r"(?:\b[npzr]\s*[=<>≤≥]\s*[#\d]|[±%°]|(?:\b(?:sd|se|ci|iqr|hr|or|rr)\b))",
     re.I,
-)
-_RE_LEADING_SEC_NUM = re.compile(
-    r"^\s*(?:\d+(?:\.\d+){0,3}\.?|[IVX]{1,4}\.|[A-Z]\.|第[一二三四五六七八九十\d]+[章节篇]|[一二三四五六七八九十]+[、.])\s+"
 )
 
 _MACRO_ZONES = ("FRONTMATTER", "ABSTRACT", "BODY", "REFERENCES")
@@ -148,21 +124,6 @@ _MACRO_TRANSITION_LOGP = {
     ("REFERENCES", "REFERENCES"): 0.0,
 }
 
-_RE_COVER_P1_MARKER = re.compile(
-    r"(?:pre-?proof|just\s+accepted|accepted\s+manuscript|unedited\s+manuscript|"
-    r"manuscript\s+has\s+been\s+accepted|this\s+is\s+a\s+pdf\s+file\s+of\s+an?\s+(?:unedited\s+)?manuscript)",
-    re.I,
-)
-_RE_REF_HEADING_EXACT = re.compile(
-    r"^\s*(?:\d+(?:\.\d+)*\.?\s+)?(?:references?(?:\s+and\s+(?:notes?|further\s+reading))?|"
-    r"bibliography|cited\s+references?|works?\s+cited|literature\s+cited|reference\s+list|参考文献)\s*:?\s*$",
-    re.I,
-)
-_RE_POST_REF_SECTION_HEAD = re.compile(
-    r"^\s*(?:appendix(?:\s+[a-z0-9]+)?|supplementary(?:\s+(?:material|data|information))?|"
-    r"supporting\s+information|declarations?)\s*:?\s*$",
-    re.I,
-)
 _LAYOUT_CHROME_ROLES = frozenset(
     {
         "page_header",
@@ -465,6 +426,73 @@ def extract_pdf_style(
         "has_style": (font_size is not None and font_size > 0.0) or rel_override is not None,
     }
 
+_PHYS_EXCLUDED_RAW_LABELS = frozenset(
+    {
+        "table", "image", "figure", "chart", "formula", "display_formula",
+        "header", "footer", "header_image", "footer_image", "number",
+        "reference", "reference_content",
+    }
+)
+
+
+def _physical_span_observations(
+    raw_spans: Any,
+    block_char_len: int,
+) -> list[tuple[float, float, str, bool, bool, bool]]:
+    """Per-span ``(size, char_weight, family, bold, italic, colored)`` observations.
+
+    Weight is the span's character count; spans without text share the block
+    length evenly. Returns ``[]`` when no raw PDF spans are present, which
+    routes the caller to the seed-role fallback estimate.
+    """
+    if isinstance(raw_spans, Mapping):
+        spans: list[Any] = [raw_spans]
+    elif isinstance(raw_spans, (list, tuple)):
+        spans = list(raw_spans)
+    else:
+        spans = []
+    parsed: list[tuple[float, str, bool, bool, bool]] = []
+    text_lens: list[int] = []
+    for s in spans:
+        if isinstance(s, PdfCharSpan):
+            size = float(s.size or 0.0)
+            fam = s.font or ""
+            txt = s.text or ""
+            bold, italic, colored = bool(s.is_bold), bool(s.is_italic), int(s.color or 0) != 0
+        elif isinstance(s, Mapping):
+            size = 0.0
+            for k in ("size", "font_size", "fontSize"):
+                if s.get(k) is not None:
+                    try:
+                        size = float(s[k])
+                    except (TypeError, ValueError):
+                        size = 0.0
+                    break
+            fam = str(s.get("font") or s.get("font_family") or "")
+            txt = str(s.get("text") or "")
+            bold = bool(s.get("bold") or s.get("is_bold"))
+            italic = bool(s.get("italic") or s.get("is_italic"))
+            colored = s.get("color") not in (None, 0)
+        else:
+            continue
+        if size <= 0.0:
+            continue
+        fam_norm = strip_font_subset_prefix(fam).strip().lower()
+        if fam_norm:
+            if _RE_BOLD_FONT_NAME.search(fam_norm):
+                bold = True
+            if _RE_ITALIC_FONT_NAME.search(fam_norm):
+                italic = True
+        parsed.append((size, fam_norm, bold, italic, colored))
+        text_lens.append(len(txt))
+    if not parsed:
+        return []
+    default_w = block_char_len / len(parsed) if not any(text_lens) else 1.0
+    return [
+        (size, float(tl) if tl > 0 else float(default_w), fam, bold, italic, colored)
+        for (size, fam, bold, italic, colored), tl in zip(parsed, text_lens, strict=True)
+    ]
+
 
 @dataclass(frozen=True, slots=True)
 class BlueprintAnalysis:
@@ -480,6 +508,7 @@ class BlueprintAnalysis:
     body_is_bold: bool = False
     body_is_italic: bool = False
     body_is_colored: bool = False
+    body_style_source: str = "seed_fallback"
     has_caption_style: bool = False
     caption_font_size: float | None = None
     caption_font_family: str = ""
@@ -1005,10 +1034,20 @@ def build_document_blueprint(
             if near_formula:
                 formula_conn.add((pg, _b_id(b)))
 
-    # 3. Document Typography Graph
+    # 3. Document Typography Graph — L2 physical-first body style.
+    # Primary estimate: character-length-weighted PDF span statistics over
+    # interior prose blocks, completely independent of seed_role (breaking
+    # the seed_roles -> blueprint circularity). The seed-role median below
+    # is retained ONLY as a fallback when no span metadata exists at all.
     body_sizes: list[float] = []
     body_fams: Counter[str] = Counter()
     body_bold_cnt = body_italic_cnt = body_color_cnt = body_total = 0
+    phys_bin_weight: dict[float, float] = {}
+    phys_bin_sizes: dict[float, list[tuple[float, float]]] = defaultdict(list)
+    phys_bin_fams: dict[float, Counter[str]] = defaultdict(Counter)
+    phys_bin_bold: dict[float, float] = defaultdict(float)
+    phys_bin_italic: dict[float, float] = defaultdict(float)
+    phys_bin_colored: dict[float, float] = defaultdict(float)
     cap_sizes: list[float] = []
     cap_fams: Counter[str] = Counter()
     ref_start_page: int | None = None
@@ -1028,9 +1067,30 @@ def build_document_blueprint(
         role = _b_role(b)
         txt = _b_text(b).strip()
         pg = _b_page(b)
+        bid = _b_id(b)
         if role == "reference_heading" or (role == "reference_item" and pg >= max(2, total_pages // 2)):
             if ref_start_page is None or pg < ref_start_page:
                 ref_start_page = pg
+        if (
+            len(txt) >= 60
+            and (pg, bid) not in chrome_keys
+            and (pg, bid) not in watermark_keys
+            and _b_raw_label(b).lower() not in _PHYS_EXCLUDED_RAW_LABELS
+        ):
+            _, py0, _, py1 = norm_box(b, *page_dims[pg])
+            if 0.08 <= py0 and py1 <= 0.92:
+                raw_spans = spans_by_page_block.get((pg, bid)) if spans_by_page_block else None
+                if raw_spans is None:
+                    raw_spans = _b_get(b, "span_metadata")
+                for sz, wgt, fam, bld, itl, col in _physical_span_observations(raw_spans, len(txt)):
+                    bucket = round(sz * 2.0) / 2.0
+                    phys_bin_weight[bucket] = phys_bin_weight.get(bucket, 0.0) + wgt
+                    phys_bin_sizes[bucket].append((sz, wgt))
+                    if fam:
+                        phys_bin_fams[bucket][fam] += wgt  # type: ignore[assignment]
+                    phys_bin_bold[bucket] += wgt * int(bld)
+                    phys_bin_italic[bucket] += wgt * int(itl)
+                    phys_bin_colored[bucket] += wgt * int(col)
         if not st["has_style"]:
             continue
         if role == "body_paragraph" and len(txt) >= 60:
@@ -1054,11 +1114,30 @@ def build_document_blueprint(
                 cap_fams[st["font_family"]] += 1
 
     body_sizes.sort()
-    body_fs = body_sizes[len(body_sizes) // 2] if body_sizes else None
-    body_fam = body_fams.most_common(1)[0][0] if body_fams else ""
-    body_is_bold = body_total > 0 and (body_bold_cnt / body_total) >= 0.6
-    body_is_italic = body_total > 0 and (body_italic_cnt / body_total) >= 0.6
-    body_is_colored = body_total > 0 and (body_color_cnt / body_total) >= 0.6
+    if phys_bin_weight:
+        # Character-weighted mode (0.5pt bins), weighted median inside it.
+        dom_bucket = max(phys_bin_weight.items(), key=lambda kv: kv[1])[0]
+        dom_total = phys_bin_weight[dom_bucket]
+        body_fs: float | None = None
+        cum = 0.0
+        for sz, wgt in sorted(phys_bin_sizes[dom_bucket]):
+            cum += wgt
+            body_fs = sz
+            if cum >= dom_total / 2.0:
+                break
+        fam_weights = phys_bin_fams.get(dom_bucket)
+        body_fam = max(fam_weights.items(), key=lambda kv: kv[1])[0] if fam_weights else ""
+        body_is_bold = dom_total > 0 and (phys_bin_bold[dom_bucket] / dom_total) >= 0.6
+        body_is_italic = dom_total > 0 and (phys_bin_italic[dom_bucket] / dom_total) >= 0.6
+        body_is_colored = dom_total > 0 and (phys_bin_colored[dom_bucket] / dom_total) >= 0.6
+        body_style_source = "pdf_physical_spans"
+    else:
+        body_fs = body_sizes[len(body_sizes) // 2] if body_sizes else None
+        body_fam = body_fams.most_common(1)[0][0] if body_fams else ""
+        body_is_bold = body_total > 0 and (body_bold_cnt / body_total) >= 0.6
+        body_is_italic = body_total > 0 and (body_italic_cnt / body_total) >= 0.6
+        body_is_colored = body_total > 0 and (body_color_cnt / body_total) >= 0.6
+        body_style_source = "seed_fallback"
 
     cap_sizes.sort()
     cap_fs = cap_sizes[len(cap_sizes) // 2] if cap_sizes else None
@@ -1300,6 +1379,7 @@ def build_document_blueprint(
         body_is_bold=body_is_bold,
         body_is_italic=body_is_italic,
         body_is_colored=body_is_colored,
+        body_style_source=body_style_source,
         has_caption_style=cap_fs is not None and cap_fs > 0,
         caption_font_size=cap_fs,
         caption_font_family=cap_fam,
@@ -1565,3 +1645,35 @@ def xy_cut_plus_order(
             ordered.append(spanning[b_idx][5])
     ordered.extend(bot_chrome)
     return ordered
+
+# Deferred SSOT import: semantics/__init__ -> normalize -> this module, so a
+# top-level import here would circularly fail on a partially-initialized
+# blueprint. By EOF every symbol normalize needs is defined. Runtime callers
+# only read these globals after module load completes.
+from paperforge_ocr.semantics.structural_cues import (  # noqa: E402
+    RE_BACKMATTER_ANCHOR,
+    RE_BODY_VERB_AFTER_FIG,
+    RE_BODY_VERB_AFTER_TBL,
+    RE_COVER_P1_MARKER,
+    RE_FIG_CAP,
+    RE_FRONTMATTER_META,
+    RE_H1_NUM,
+    RE_H2_NUM,
+    RE_H3_NUM,
+    RE_IN_TEXT_FIG_MENTION,
+    RE_IN_TEXT_TBL_MENTION,
+    RE_LEADING_SEC_NUM,
+    RE_POST_REF_SECTION_HEAD,
+    RE_REF_HEAD,
+    RE_TBL_CAP,
+    RE_TOP_LEVEL_ANCHOR,
+    ROMAN_NUMERAL_TOKEN,
+    roman_to_int,
+)
+
+_RE_COVER_P1_MARKER = RE_COVER_P1_MARKER
+_RE_REF_HEADING_EXACT = RE_REF_HEAD
+_RE_POST_REF_SECTION_HEAD = RE_POST_REF_SECTION_HEAD
+_RE_IN_TEXT_FIG_MENTION = RE_IN_TEXT_FIG_MENTION
+_RE_IN_TEXT_TBL_MENTION = RE_IN_TEXT_TBL_MENTION
+_RE_LEADING_SEC_NUM = RE_LEADING_SEC_NUM

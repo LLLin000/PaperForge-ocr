@@ -50,6 +50,7 @@ from export_arbiter_bundle import (  # noqa: E402
 
 from paperforge_ocr.arbiter.hybrid import (  # noqa: E402
     META_CALLOUT_CLASSES,
+    extract_callout_vector_visual_features,
     extract_meta_callout_features,
 )
 from paperforge_ocr.evidence.blueprint import build_document_blueprint  # noqa: E402
@@ -165,7 +166,9 @@ def collect_training_examples(
     extra_gold_jsonl: Path | None = None,
     extra_adjudications_json: Path | None = None,
     seed: int = 42,
-) -> tuple[Any, list[str], Any, list[str], dict[str, int]]:
+    include_vector_features: bool = False,
+    include_sequence_ids: bool = False,
+) -> tuple[Any, ...]:
     import sqlite3
 
     import numpy as np
@@ -209,8 +212,10 @@ def collect_training_examples(
     for rec in _read_jsonl(gold_jsonl):
         k, pg = str(rec.get("key") or ""), int(rec.get("page") or 0)
         if k in dev_keys and pg > 0:
+            j = db_journals.get(k, corpus_journals.get(k, UNKNOWN_JOURNAL))
+            if j in sealed_journals:
+                continue
             gold_by_kp[(k, pg)] = ("gold_dev", rec)
-
     if extra_gold_jsonl is not None and extra_gold_jsonl.is_file():
         extra_recs = _read_jsonl(extra_gold_jsonl)
         if extra_adjudications_json is not None and extra_adjudications_json.is_file():
@@ -223,9 +228,8 @@ def collect_training_examples(
                 continue
             assert k not in sealed_keys, f"Isolation violation: extra key {k} in sealed_holdout"
             j = db_journals.get(k, corpus_journals.get(k, UNKNOWN_JOURNAL))
-            assert j not in sealed_journals, (
-                f"Isolation violation: extra key {k} journal {j!r} overlaps sealed_holdout"
-            )
+            if j in sealed_journals:
+                continue
             gold_by_kp[(k, pg)] = ("mined_gold", rec)
 
     pdf_map = build_pdf_map(db_path) if db_path and db_path.is_file() else {}
@@ -236,7 +240,45 @@ def collect_training_examples(
     ys: list[int] = []
     groups: list[str] = []
     used_paper_journals: dict[str, str] = {}
+    seq_ids: list[str] = []
+    container_ids: list[str] = []
     src_counts: Counter[str] = Counter()
+
+    def _seq_container(key_s: str, blk_s: dict[str, Any]) -> tuple[str, str]:
+        pg_s = int(blk_s.get("page") or 1)
+        seq_s = f"{key_s}:{pg_s}"
+        cbb_s = blk_s.get("_container_bbox")
+        cont_s = f"{seq_s}:{tuple(round(float(v), 1) for v in cbb_s[:4])}" if isinstance(cbb_s, (list, tuple)) and len(cbb_s) >= 4 else seq_s
+        return seq_s, cont_s
+
+    def _layouts_for(pdf_path_s: Path | None, pages_s: list[int]) -> dict[int, Any]:
+        if not include_vector_features or pdf_path_s is None or not pdf_path_s.is_file():
+            return {}
+        out_s: dict[int, Any] = {}
+        handle_s = None
+        try:
+            handle_s = backend.open(pdf_path_s)
+            for pg_s in sorted(set(pages_s)):
+                if pg_s >= 1:
+                    out_s[pg_s] = handle_s.extract_page_vectors(pg_s - 1)
+        except Exception:
+            return {}
+        finally:
+            if handle_s is not None:
+                try:
+                    handle_s.close()
+                except Exception:
+                    pass
+        return out_s
+
+    def _maybe_append_vector(X_rows: Any, doc_blocks: list[dict[str, Any]], doc_bp: Any, idxs: list[int], pdf_path_s: Path | None) -> Any:
+        if not include_vector_features:
+            return X_rows
+        layouts_s = _layouts_for(pdf_path_s, [int(doc_blocks[i].get("page") or 1) for i in idxs])
+        vec_s = extract_callout_vector_visual_features(doc_blocks, doc_bp, idxs, vlayouts_by_page=layouts_s)
+        import numpy as _np_rows
+
+        return _np_rows.hstack([X_rows, vec_s])
 
     # 1. Dual-VLM Consensus pages from DEV + journal-disjoint Mined Gold (fresh runtime spans + Blueprint)
     gold_by_key: dict[str, dict[int, tuple[str, dict[str, Any]]]] = defaultdict(dict)
@@ -296,7 +338,13 @@ def collect_training_examples(
 
         if not keep_idx:
             continue
+        if include_sequence_ids:
+            _order = sorted(range(len(keep_idx)), key=lambda k_: keep_idx[k_])
+            keep_idx = [keep_idx[k_] for k_ in _order]
+            keep_y = [keep_y[k_] for k_ in _order]
+            keep_src = [keep_src[k_] for k_ in _order]
         X_doc, txts_doc, _ = extract_meta_callout_features(seeded, bp, keep_idx)
+        X_doc = _maybe_append_vector(X_doc, seeded, bp, keep_idx, pdf_p)
         _journal = db_journals.get(key, corpus_journals.get(key, UNKNOWN_JOURNAL))
         used_paper_journals[key] = _journal
         for rk, y_val in enumerate(keep_y):
@@ -304,6 +352,9 @@ def collect_training_examples(
             texts.append(txts_doc[rk])
             ys.append(y_val)
             groups.append(_journal_group(key, _journal))
+            _seq_s, _cont_s = _seq_container(key, seeded[keep_idx[rk]])
+            seq_ids.append(_seq_s)
+            container_ids.append(_cont_s)
             src_counts[f"{keep_src[rk]}:{META_CALLOUT_CLASSES[y_val]}"] += 1
 
     # 2. E1 Train Split ONLY (disjoint from all 72 visual benchmark papers)
@@ -363,13 +414,22 @@ def collect_training_examples(
                     keep_y.append(_CLS_TO_ID["heading"])
             if not keep_idx:
                 continue
+            if include_sequence_ids:
+                _order_e1 = sorted(range(len(keep_idx)), key=lambda k_: keep_idx[k_])
+                keep_idx = [keep_idx[k_] for k_ in _order_e1]
+                keep_y = [keep_y[k_] for k_ in _order_e1]
             X_doc, txts_doc, _ = extract_meta_callout_features(rows, doc_bp, keep_idx)
+            _e1_pdf = resolve_pdf_path(key, ocr_root, vault_dir=None, db_map=pdf_map) if include_vector_features else None
+            X_doc = _maybe_append_vector(X_doc, rows, doc_bp, keep_idx, _e1_pdf)
             used_paper_journals[key] = e1_journal
             for rk, y_val in enumerate(keep_y):
                 X_list.append(X_doc[rk])
                 texts.append(txts_doc[rk])
                 ys.append(y_val)
                 groups.append(_journal_group(key, e1_journal))
+                _seq_e1, _cont_e1 = _seq_container(key, rows[keep_idx[rk]])
+                seq_ids.append(_seq_e1)
+                container_ids.append(_cont_e1)
                 src_counts[f"e1_train:{META_CALLOUT_CLASSES[y_val]}"] += 1
 
     _train_records: list[dict[str, Any]] = []
@@ -380,13 +440,16 @@ def collect_training_examples(
         _train_records.append(_rec)
     assert_zero_leakage(_train_records, sealed_records)
 
-    return (
+    base_result: tuple[Any, ...] = (
         np.asarray(X_list, dtype=np.float32),
         texts,
         np.asarray(ys, dtype=np.int64),
         groups,
         dict(src_counts),
     )
+    if include_sequence_ids:
+        return (*base_result, seq_ids, container_ids)
+    return base_result
 
 
 def _oversample_balanced_indices(y: Any, seed: int = 42) -> list[int]:
@@ -410,6 +473,135 @@ def _oversample_balanced_indices(y: Any, seed: int = 42) -> list[int]:
     rng.shuffle(out)
     return out
 
+def _aligned_predict_proba(clf: Any, X_part: Any, n_classes: int) -> Any:
+    import numpy as np
+
+    proba = np.asarray(clf.predict_proba(X_part), dtype=np.float64)
+    out = np.zeros((len(X_part), n_classes), dtype=np.float64)
+    for j, cls in enumerate(getattr(clf, "classes_", range(proba.shape[1]))):
+        out[:, int(cls)] = proba[:, j]
+    return out
+
+
+def build_neighborhood_stack_features(
+    probs: Any,
+    seq_ids: Any,
+    container_ids: Any = None,
+) -> Any:
+    """Build ``[own, prev, next, container_mean]`` probs per row.
+
+    Rows must be in reading order within each ``seq_ids`` group. Prev/next
+    fall back to the row's own probs at sequence edges. Container mean is
+    the mean probs of rows sharing a ``container_ids`` group (default: the
+    sequence group itself).
+    """
+    import numpy as np
+
+    p = np.asarray(probs, dtype=np.float64)
+    if p.ndim == 1:
+        p = p.reshape(-1, 1)
+    n_rows, n_cls = p.shape
+    seq_list = [str(s) for s in list(seq_ids)]
+    cont_list = [str(c) for c in list(container_ids)] if container_ids is not None else list(seq_list)
+    cont_sum: dict[str, Any] = {}
+    cont_cnt: dict[str, int] = {}
+    for i_c in range(n_rows):
+        key_c = cont_list[i_c]
+        cont_sum[key_c] = p[i_c].copy() if key_c not in cont_sum else cont_sum[key_c] + p[i_c]
+        cont_cnt[key_c] = cont_cnt.get(key_c, 0) + 1
+    feats = np.zeros((n_rows, 4 * n_cls), dtype=np.float32)
+    for i_r in range(n_rows):
+        prev_i = i_r - 1 if i_r > 0 and seq_list[i_r - 1] == seq_list[i_r] else i_r
+        next_i = i_r + 1 if i_r + 1 < n_rows and seq_list[i_r + 1] == seq_list[i_r] else i_r
+        cont_mean = cont_sum[cont_list[i_r]] / max(1, cont_cnt[cont_list[i_r]])
+        feats[i_r] = np.concatenate([p[i_r], p[prev_i], p[next_i], cont_mean]).astype(np.float32)
+    return feats
+
+
+def train_neighborhood_stacker(
+    probs_train: Any,
+    y_train: Any,
+    seq_ids_train: Any,
+    container_ids_train: Any = None,
+) -> Any:
+    """Train a deterministic logistic stacker; ``None`` when <2 classes present."""
+    import numpy as np
+    from sklearn.linear_model import LogisticRegression
+
+    y_arr = np.asarray(y_train)
+    if len(set(y_arr.tolist())) < 2:
+        return None
+    feats = build_neighborhood_stack_features(probs_train, seq_ids_train, container_ids_train)
+    clf = LogisticRegression(max_iter=1000, C=1.0, solver="lbfgs", random_state=42)
+    clf.fit(feats, y_arr)
+    return clf
+
+
+def apply_neighborhood_stacker(
+    clf: Any,
+    probs: Any,
+    seq_ids: Any,
+    container_ids: Any = None,
+    *,
+    n_classes: int | None = None,
+) -> Any:
+    import numpy as np
+
+    p = np.asarray(probs, dtype=np.float64)
+    if p.ndim == 1:
+        p = p.reshape(-1, 1)
+    n_cls = int(n_classes) if n_classes is not None else int(p.shape[1])
+    if clf is None:
+        return p
+    feats = build_neighborhood_stack_features(p, seq_ids, container_ids)
+    return _aligned_predict_proba(clf, feats, n_cls)
+
+
+def run_infold_neighborhood_stacking_cv(
+    probs: Any,
+    y: Any,
+    groups: Any,
+    seq_ids: Any,
+    container_ids: Any = None,
+    *,
+    n_splits: int = 5,
+) -> Any:
+    """Fold-honest OOF: per GroupKFold fold, train the stacker on train rows only.
+
+    Returns OOF predicted class ids. A group's own labels can never influence
+    its own OOF prediction because that group is excluded from its fold's
+    stacker training set.
+    """
+    import numpy as np
+    from sklearn.model_selection import GroupKFold
+
+    p = np.asarray(probs, dtype=np.float64)
+    y_arr = np.asarray(y)
+    group_list = list(groups)
+    seq_list = list(seq_ids)
+    cont_list = list(container_ids) if container_ids is not None else None
+    n_splits_eff = min(int(n_splits), len(set(group_list)))
+    if n_splits_eff < 2:
+        raise ValueError("run_infold_neighborhood_stacking_cv needs >=2 distinct groups")
+    n_cls = int(p.shape[1]) if p.ndim == 2 else 1
+    oof_probs = np.zeros_like(p)
+    gkf = GroupKFold(n_splits=n_splits_eff)
+    for tr_idx, va_idx in gkf.split(p, y_arr, group_list):
+        clf = train_neighborhood_stacker(
+            p[tr_idx],
+            y_arr[tr_idx],
+            [seq_list[i] for i in tr_idx],
+            [cont_list[i] for i in tr_idx] if cont_list is not None else None,
+        )
+        oof_probs[va_idx] = apply_neighborhood_stacker(
+            clf,
+            p[va_idx],
+            [seq_list[i] for i in va_idx],
+            [cont_list[i] for i in va_idx] if cont_list is not None else None,
+            n_classes=n_cls,
+        )
+    return np.argmax(oof_probs, axis=1)
+
 
 def main(argv: list[str] | None = None) -> int:
     import numpy as np
@@ -431,9 +623,24 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--e1-split-json", type=Path, default=defaults["data_dir"] / "phase_e1_split.json")
     parser.add_argument("--write-bundle", action="store_true", help="Pack trained seam1_meta_callout into models_dir npz+manifest.")
     parser.add_argument("--out-json", type=Path, default=defaults["output_dir"] / "seam1_meta_callout_cv.json")
+    parser.add_argument(
+        "--include-vector-features",
+        action="store_true",
+        help="Append 28-dim L2 vector-enclosure/visual callout features (research mode; incompatible with --write-bundle until inference wiring ships).",
+    )
+    parser.add_argument(
+        "--use-neighborhood-stacking",
+        action="store_true",
+        help="Train a 2nd-stage [own,prev,next,container] stacker strictly inside each GroupKFold fold (inner-CV OOF probs) for fold-honest OOF.",
+    )
     args = parser.parse_args(argv)
+    if args.include_vector_features and args.write_bundle:
+        parser.error(
+            "--include-vector-features widens the struct dim beyond the shipped 65-dim v5 contract; "
+            "refusing --write-bundle until inference-side wiring ships."
+        )
 
-    X_struct, texts, y, groups, src_counts = collect_training_examples(
+    _collected = collect_training_examples(
         ocr_root=args.vault_ocr_dir,
         db_path=args.db_path,
         zotero_storage_dir=args.zotero_storage_dir,
@@ -442,7 +649,15 @@ def main(argv: list[str] | None = None) -> int:
         e1_split_json=args.e1_split_json,
         extra_gold_jsonl=args.extra_gold_jsonl,
         extra_adjudications_json=args.extra_adjudications_json,
+        include_vector_features=args.include_vector_features,
+        include_sequence_ids=args.use_neighborhood_stacking,
     )
+    if args.use_neighborhood_stacking:
+        X_struct, texts, y, groups, src_counts, seq_ids_all, container_ids_all = _collected
+    else:
+        X_struct, texts, y, groups, src_counts = _collected
+        seq_ids_all = None
+        container_ids_all = None
     _corpus = json.loads(args.corpus_json.read_text(encoding="utf-8"))
     _sealed_records_main = [
         {"key": str(p.get("key") or ""), "journal": p.get("journal")}
@@ -456,22 +671,51 @@ def main(argv: list[str] | None = None) -> int:
     print("Collected training samples:", src_counts)
     print("Total shape:", X_struct.shape, "unique journal groups:", len(set(groups)))
 
+    n_classes_mc = len(META_CALLOUT_CLASSES)
+
+    def _base_proba(tr_global: Any, pred_global: Any, fold_seed: int) -> Any:
+        tr_bal_b = _oversample_balanced_indices(y[tr_global], seed=fold_seed)
+        tr_rows_b = [int(tr_global[k]) for k in tr_bal_b]
+        tfidf_b = TfidfVectorizer(max_features=1200, ngram_range=(1, 2), sublinear_tf=True, min_df=2)
+        svd_b = TruncatedSVD(n_components=24, random_state=42)
+        L_tr_b = svd_b.fit_transform(tfidf_b.fit_transform([texts[i] for i in tr_rows_b])).astype(np.float32)
+        L_pr_b = svd_b.transform(tfidf_b.transform([texts[i] for i in pred_global])).astype(np.float32)
+        X_tr_b = np.hstack([X_struct[tr_rows_b], L_tr_b])
+        X_pr_b = np.hstack([X_struct[pred_global], L_pr_b])
+        sc_b = StandardScaler().fit(X_tr_b)
+        mlp_b = MLPClassifier(hidden_layer_sizes=(64, 32), alpha=0.08, max_iter=200, early_stopping=True, random_state=42)
+        mlp_b.fit(sc_b.transform(X_tr_b), y[tr_rows_b])
+        return _aligned_predict_proba(mlp_b, sc_b.transform(X_pr_b), n_classes_mc)
+
     gkf = GroupKFold(n_splits=5)
     oof_preds = np.zeros(len(y), dtype=np.int64)
     for fold, (tr_idx, va_idx) in enumerate(gkf.split(X_struct, y, groups), 1):
-        tr_bal = _oversample_balanced_indices(y[tr_idx], seed=42 + fold)
-        tr_rows = [int(tr_idx[k]) for k in tr_bal]
-        tfidf = TfidfVectorizer(max_features=1200, ngram_range=(1, 2), sublinear_tf=True, min_df=2)
-        svd = TruncatedSVD(n_components=24, random_state=42)
-        L_tr = svd.fit_transform(tfidf.fit_transform([texts[i] for i in tr_rows])).astype(np.float32)
-        L_va = svd.transform(tfidf.transform([texts[i] for i in va_idx])).astype(np.float32)
-
-        X_tr = np.hstack([X_struct[tr_rows], L_tr])
-        X_va = np.hstack([X_struct[va_idx], L_va])
-        sc = StandardScaler().fit(X_tr)
-        mlp = MLPClassifier(hidden_layer_sizes=(64, 32), alpha=0.08, max_iter=200, early_stopping=True, random_state=42)
-        mlp.fit(sc.transform(X_tr), y[tr_rows])
-        oof_preds[va_idx] = mlp.predict(sc.transform(X_va))
+        if args.use_neighborhood_stacking and seq_ids_all is not None:
+            va_probs_stack = _base_proba(tr_idx, va_idx, 42 + fold)
+            tr_groups_stack = [groups[int(i)] for i in tr_idx]
+            inner_probs_stack = np.full((len(tr_idx), n_classes_mc), np.nan, dtype=np.float64)
+            if len(set(tr_groups_stack)) >= 3:
+                inner_gkf = GroupKFold(n_splits=3)
+                for itr_pos, iva_pos in inner_gkf.split(tr_idx, y[tr_idx], tr_groups_stack):
+                    inner_probs_stack[iva_pos] = _base_proba(tr_idx[itr_pos], tr_idx[iva_pos], 42 + fold)
+            if not np.isfinite(inner_probs_stack).all():
+                inner_probs_stack = _base_proba(tr_idx, tr_idx, 42 + fold)
+            stacker_fold = train_neighborhood_stacker(
+                inner_probs_stack,
+                y[tr_idx],
+                [seq_ids_all[int(i)] for i in tr_idx],
+                [container_ids_all[int(i)] for i in tr_idx] if container_ids_all is not None else None,
+            )
+            va_stack_probs = apply_neighborhood_stacker(
+                stacker_fold,
+                va_probs_stack,
+                [seq_ids_all[int(i)] for i in va_idx],
+                [container_ids_all[int(i)] for i in va_idx] if container_ids_all is not None else None,
+                n_classes=n_classes_mc,
+            )
+            oof_preds[va_idx] = np.argmax(va_stack_probs, axis=1)
+        else:
+            oof_preds[va_idx] = np.argmax(_base_proba(tr_idx, va_idx, 42 + fold), axis=1)
 
     present = sorted(set(y.tolist()))
     report = classification_report(
@@ -501,6 +745,8 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     if args.write_bundle:
+        if args.use_neighborhood_stacking:
+            print("Note: neighborhood stacker affects OOF evaluation only; exported bundle remains the base MLP (inference keeps heuristic smoothing).")
         bal = _oversample_balanced_indices(y, seed=42)
         tfidf_f = TfidfVectorizer(max_features=1200, ngram_range=(1, 2), sublinear_tf=True, min_df=2)
         svd_f = TruncatedSVD(n_components=24, random_state=42)

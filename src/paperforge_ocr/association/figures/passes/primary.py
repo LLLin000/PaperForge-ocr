@@ -65,6 +65,166 @@ def _group_is_seam4_non_figure(
     return all(float(a.get("_seam4_p_real", 1.0)) < 0.20 for a in mbs)
 
 
+def _closest_asset_to_legend(
+    legend: dict[str, Any], assets: list[dict[str, Any]]
+) -> dict[str, Any] | None:
+    """Return the panel spatially closest/best-aligned to ``legend`` (bbox gap distance)."""
+    lb = legend.get("bbox") or legend.get("block_bbox") or [0, 0, 0, 0]
+    if len(lb) < 4:
+        return None
+    best: dict[str, Any] | None = None
+    best_key: tuple[float, float] | None = None
+    for asset in assets:
+        ab = asset.get("bbox") or [0, 0, 0, 0]
+        if len(ab) < 4:
+            continue
+        dx = max(0.0, float(ab[0]) - float(lb[2]), float(lb[0]) - float(ab[2]))
+        dy = max(0.0, float(ab[1]) - float(lb[3]), float(lb[1]) - float(ab[3]))
+        x_overlap = max(0.0, min(float(ab[2]), float(lb[2])) - max(float(ab[0]), float(lb[0])))
+        key = (dx + dy, -x_overlap)
+        if best_key is None or key < best_key:
+            best_key = key
+            best = asset
+    return best
+
+
+def _caption_guided_split_proposals(
+    state: Any, proposals: list[ClaimProposal]
+) -> tuple[list[ClaimProposal], set[int]]:
+    """Split an over-merged multi-asset group competed for by 2+ numbered legends.
+
+    When ``partition_assets_by_caption_bands`` (restricted to the group's own
+    assets) assigns >= 1 distinct asset to each competing formal legend, replace
+    the whole-group proposals with per-legend band pieces BEFORE bipartite
+    commitment, so the losing caption is not dropped. Returns the new proposal
+    list plus ``id()``s of the split pieces (for post-B&B re-admission).
+    """
+    split_ids: set[int] = set()
+    if len(proposals) < 2:
+        return proposals, split_ids
+    candidate_index = getattr(state, "candidate_index", None)
+    candidate_groups = getattr(candidate_index, "candidate_groups", []) or []
+    group_by_key = {
+        (resource_page(g), str(g.get("group_id", ""))): g
+        for g in candidate_groups
+        if g.get("group_id")
+    }
+    legend_by_key = {
+        (resource_page(leg), str(leg.get("block_id", ""))): leg
+        for leg in (getattr(candidate_index, "deduped_legends", []) or [])
+    }
+    ledger = getattr(state, "ledger", None)
+    page_width = float(getattr(getattr(state, "corpus", None), "page_width", 1200.0) or 1200.0)
+    by_group: dict[tuple[Any, str], list[ClaimProposal]] = {}
+    for prop in proposals:
+        if prop.claim_type != "match" or len(prop.legends) != 1 or prop.figure_no is None:
+            continue
+        if len(prop.groups) != 1 or not prop.groups[0].group_id or len(prop.assets) < 2:
+            continue
+        by_group.setdefault((prop.legends[0].page, str(prop.groups[0].group_id)), []).append(prop)
+
+    remove_ids: set[int] = set()
+    additions: list[ClaimProposal] = []
+    for (page, gid), group_props in by_group.items():
+        if page is None:
+            continue
+        per_legend: dict[str, ClaimProposal] = {}
+        for prop in group_props:
+            lid = str(prop.legends[0].block_id)
+            if lid not in per_legend or prop.confidence > per_legend[lid].confidence:
+                per_legend[lid] = prop
+        if len(per_legend) < 2:
+            continue
+        captions: list[dict[str, Any]] = []
+        for lid in per_legend:
+            caption = legend_by_key.get((page, lid))
+            if caption is None or extract_figure_number(str(caption.get("text", ""))) is None:
+                captions = []
+                break
+            captions.append(caption)
+        if len(captions) != len(per_legend):
+            continue
+        group = group_by_key.get((page, gid))
+        group_asset_ids = frozenset(
+            str(bid) for bid in ((group or {}).get("asset_block_ids") or []) if bid is not None
+        )
+        if len(group_asset_ids) < 2:
+            best_prop = max(group_props, key=lambda p: p.confidence)
+            group_asset_ids = frozenset(str(a.block_id) for a in best_prop.assets if a.block_id is not None)
+        if len(group_asset_ids) < 2:
+            continue
+        if ledger is not None and any(
+            ledger.owner_of_asset(page=int(page), block_id=bid) is not None for bid in group_asset_ids
+        ):
+            continue
+        group_assets = [
+            a
+            for a in (getattr(state.corpus, "raw_assets", []) or [])
+            if resource_page(a) == page and str(a.get("block_id", "")) in group_asset_ids
+        ]
+        if len(group_assets) < 2 and group is not None:
+            group_assets = [
+                a
+                for a in (group.get("media_blocks") or [])
+                if str(a.get("block_id", "")) in group_asset_ids
+            ]
+        if len(group_assets) < 2:
+            continue
+        page_height = estimate_page_height(
+            [b for b in (getattr(state.corpus, "blocks", []) or []) if resource_page(b) == page]
+        )
+        bands = partition_assets_by_caption_bands(
+            sorted(captions, key=lambda cap: (cap.get("bbox") or [0, 0, 0, 0])[1]),
+            group_assets,
+            page_height,
+            page_width=page_width,
+        )
+        partitioned: dict[str, list[str]] = {}
+        seen: set[str] = set()
+        clean = True
+        for lid in per_legend:
+            ids = [
+                str(a.get("block_id"))
+                for a in bands.get(lid, [])
+                if a.get("block_id") is not None and str(a.get("block_id")) in group_asset_ids
+            ]
+            if not ids or seen.intersection(ids):
+                clean = False
+                break
+            seen.update(ids)
+            partitioned[lid] = ids
+        if not clean:
+            continue
+        for lid, prop in per_legend.items():
+            diagnostics = dict(prop.diagnostics or {})
+            diagnostics["evidence"] = list(diagnostics.get("evidence") or []) + [
+                "caption_guided_group_split",
+                "shared_group_caption_band_ownership",
+            ]
+            piece = ClaimProposal(
+                pass_name=prop.pass_name,
+                figure_no=prop.figure_no,
+                claim_type=prop.claim_type,
+                legends=prop.legends,
+                assets=[
+                    ResourceRef(kind="asset", page=page, block_id=bid) for bid in partitioned[lid]
+                ],
+                groups=prop.groups,
+                confidence=prop.confidence,
+                evidence_rank=prop.evidence_rank,
+                reason="same_page_caption_guided_split",
+                diagnostics=diagnostics,
+            )
+            additions.append(piece)
+            split_ids.add(id(piece))
+        remove_ids.update(
+            id(p) for p in group_props if str(p.legends[0].block_id) in per_legend
+        )
+    if not additions:
+        return proposals, split_ids
+    return [p for p in proposals if id(p) not in remove_ids] + additions, split_ids
+
+
 class PrimarySamePagePass:
     """Match formal legends to same-page semantic candidate groups."""
 
@@ -111,7 +271,7 @@ class PrimarySamePagePass:
             is_complex_page = len(page_groups) >= 2 or numbered_count_by_page.get(page, 0) >= 2
             cand_evals: list[tuple[dict[str, Any], dict[str, Any], bool, float]] = []
             batch_items: list[tuple[dict[str, Any], list[dict[str, Any]]]] = []
-            batch_indices: list[int] = []
+            batch_meta: list[tuple[int, bool]] = []
 
             for group in page_groups:
                 if legend_fig_no is None and _group_is_seam4_non_figure(
@@ -146,10 +306,17 @@ class PrimarySamePagePass:
                 eval_idx = len(cand_evals)
                 cand_evals.append((group, score, v3_matched, v3_conf))
                 if arb_active and is_complex_page and (v3_matched or v3_conf >= 0.25):
-                    batch_indices.append(eval_idx)
-                    batch_items.append((legend, group.get("media_blocks", [])))
+                    media_blocks = group.get("media_blocks", [])
+                    batch_items.append((legend, media_blocks))
+                    batch_meta.append((eval_idx, False))
+                    if len(media_blocks) >= 3:
+                        closest_panel = _closest_asset_to_legend(legend, media_blocks)
+                        if closest_panel is not None:
+                            batch_items.append((legend, [closest_panel]))
+                            batch_meta.append((eval_idx, True))
 
             p_vis_by_idx: dict[int, float] = {}
+            p_panel_by_idx: dict[int, float] = {}
             if batch_items:
                 batch_fn = resolve_arbiter_method(
                     arbiter, "score_caption_match_batch", "score_caption_match_groups_batch"
@@ -157,24 +324,28 @@ class PrimarySamePagePass:
                 if batch_fn is not None:
                     res_list = batch_fn(page, batch_items, page_blocks_map.get(page, []))
                     if res_list:
-                        for eval_idx, pv in zip(batch_indices, res_list, strict=False):
+                        for (eval_idx, is_panel), pv in zip(batch_meta, res_list, strict=False):
                             if pv is not None:
-                                p_vis_by_idx[eval_idx] = float(pv)
+                                (p_panel_by_idx if is_panel else p_vis_by_idx)[eval_idx] = float(pv)
                 else:
                     single_fn = resolve_arbiter_method(arbiter, "score_caption_match_group")
                     if single_fn is not None:
-                        for eval_idx, (lg, mbs) in zip(batch_indices, batch_items, strict=True):
+                        for (eval_idx, is_panel), (lg, mbs) in zip(batch_meta, batch_items, strict=True):
                             pv = single_fn(page, lg, mbs, page_blocks_map.get(page, []))
                             if pv is not None:
-                                p_vis_by_idx[eval_idx] = float(pv)
+                                (p_panel_by_idx if is_panel else p_vis_by_idx)[eval_idx] = float(pv)
 
             for eval_idx, (group, score, v3_matched, v3_conf) in enumerate(cand_evals):
                 final_matched = v3_matched
                 final_conf = v3_conf
                 extra_evidence: list[str] = []
 
-                if eval_idx in p_vis_by_idx:
-                    p_vis = p_vis_by_idx[eval_idx]
+                if eval_idx in p_vis_by_idx or eval_idx in p_panel_by_idx:
+                    p_vis = p_vis_by_idx.get(eval_idx, 0.0)
+                    p_panel = p_panel_by_idx.get(eval_idx)
+                    if p_panel is not None and p_panel > p_vis:
+                        p_vis = p_panel
+                        extra_evidence.append("arbiter_caption_match_closest_panel")
                     fused = round(0.40 * v3_conf + 0.60 * p_vis, 4)
                     if v3_matched and p_vis < 0.15 and len(page_groups) >= 2:
                         record_arbiter_event(
@@ -247,6 +418,8 @@ class PrimarySamePagePass:
                     )
                 )
 
+        proposals, split_ids = _caption_guided_split_proposals(state, proposals)
+
         if arb_hybrid and len(proposals) >= 2:
             by_pg: dict[int, list[ClaimProposal]] = {}
             for prop in proposals:
@@ -308,6 +481,22 @@ class PrimarySamePagePass:
                         ev.append("bipartite_monotonic_assignment")
                     p.diagnostics["evidence"] = ev
                     optimized.append(p)
+            if split_ids:
+                covered_legends = {
+                    (p.legends[0].page, str(p.legends[0].block_id)) for p in optimized
+                }
+                covered_assets = {
+                    (a.page, str(a.block_id)) for p in optimized for a in p.assets
+                }
+                for prop in proposals:
+                    if id(prop) not in split_ids:
+                        continue
+                    legend_key = (prop.legends[0].page, str(prop.legends[0].block_id))
+                    asset_keys = {(a.page, str(a.block_id)) for a in prop.assets}
+                    if legend_key not in covered_legends and asset_keys.isdisjoint(covered_assets):
+                        optimized.append(prop)
+                        covered_legends.add(legend_key)
+                        covered_assets.update(asset_keys)
             return optimized
         return proposals
 

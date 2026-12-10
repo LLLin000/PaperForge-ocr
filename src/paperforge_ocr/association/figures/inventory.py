@@ -882,6 +882,7 @@ def build_figure_inventory(
             and state.ledger.owner_of_asset(page=ap, block_id=str(a.get("block_id", ""))) is None
         ],
         "unresolved_clusters": list(state.unresolved),
+        "unlabeled_figures": list((state.completeness or {}).get("unlabeled_figures", []) or []),
         "held_figures": [*candidate_index.held_legends, *state.holds],
         "rejected_legends": list(candidate_index.rejected_legends),
         "page_ledger": {},
@@ -1966,7 +1967,10 @@ def tag_figure_contained_text(
                             block["_object_association_reason"] = "contained"
                         break
                     if role == "figure_inner_text":
-                        block["_figure_contained"] = True
+                        # Unowned fallback/container proximity must never masquerade as
+                        # owned matched-figure containment (zero_unowned_inner_text_leak).
+                        block.pop("_figure_contained", None)
+                        block["_fallback_figure_proximity"] = True
                         break
 
 
