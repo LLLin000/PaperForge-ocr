@@ -1,6 +1,6 @@
 {
   "manifest_schema_version": 1,
-  "engine_version": "0.1.4",
+  "engine_version": "0.1.5",
   "stage_versions": {
     "raw_ingest": 1,
     "semantics": 3,

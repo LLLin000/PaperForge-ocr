@@ -19,7 +19,7 @@ from paperforge_ocr.versioning import (
     load_engine_manifest,
 )
 
-__version__ = "0.1.4"
+__version__ = "0.1.5"
 
 __all__ = [
     "BundleResult",

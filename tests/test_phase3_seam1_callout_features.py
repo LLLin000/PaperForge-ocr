@@ -129,8 +129,8 @@ def test_pass1c_heading_rescue_standout_only(monkeypatch: pytest.MonkeyPatch) ->
 
 
 def test_infold_neighborhood_stacking_deterministic_and_leakage_free() -> None:
+    pytest.importorskip("sklearn")
     import train_meta_callout_head as trainer
-
     rng = np.random.RandomState(7)
     n_groups, n_cls = 6, 3
     probs_list: list[np.ndarray] = []
@@ -168,6 +168,7 @@ def test_infold_neighborhood_stacking_deterministic_and_leakage_free() -> None:
     assert np.array_equal(preds_a[mask_g0], preds_flipped[mask_g0])
 
 def test_mc_neighborhood_stacker_numpy_parity_with_sklearn() -> None:
+    pytest.importorskip("sklearn")
     import train_meta_callout_head as trainer
     from sklearn.linear_model import LogisticRegression
     from sklearn.pipeline import make_pipeline
