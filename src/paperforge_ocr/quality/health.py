@@ -439,7 +439,7 @@ def build_ocr_health(
     )
 
     manifest = load_engine_manifest()
-    report["ocr_engine_version"] = str(manifest.get("engine_version") or "0.1.3")
+    report["ocr_engine_version"] = str(manifest.get("engine_version") or "0.1.4")
     report["stage_versions"] = get_stage_versions()
     report["signal_flags"] = compute_paper_signal_flags(
         report,

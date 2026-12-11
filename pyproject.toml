@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "paperforge-ocr"
-version = "0.1.3"
+version = "0.1.4"
 description = "Standalone academic document parsing, layout, ML arbitration, and object association engine"
 readme = "README.md"
 license = "Apache-2.0"
