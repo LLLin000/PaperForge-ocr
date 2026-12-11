@@ -565,3 +565,34 @@ def test_p1_3_hybrid_figure_asset_blocks_respects_figure_dims_over_ref_block() -
     assert out[0]["page_width"] == 1.0
     assert out[0]["page_height"] == 1.0
     assert out[0]["bbox"] == [0.2, 0.3, 0.8, 0.7]
+
+
+def test_cross_page_legend_block_ids_do_not_collide_with_asset_page_heading() -> None:
+    from paperforge_ocr.export.markdown import render_fulltext_markdown
+
+    blocks = [
+        {"page": 4, "block_id": "2", "role": "figure_asset", "raw_label": "figure", "text": "", "bbox": [100, 100, 900, 500], "_object_consumed": True, "_object_owner_id": "figure_001"},
+        {"page": 4, "block_id": "5", "role": "subsection_heading", "seed_role": "subsection_heading", "raw_label": "paragraph_title", "text": "Visualization", "bbox": [100, 550, 500, 600], "render_default": True},
+        {"page": 5, "block_id": "3", "role": "figure_caption", "raw_label": "figure_title", "text": "Figure 1. Cross-page overview.", "bbox": [100, 100, 900, 160]},
+        {"page": 5, "block_id": "5", "role": "figure_caption", "raw_label": "figure_title", "text": "(B) Continuation of caption on page 5.", "bbox": [100, 170, 900, 220]},
+    ]
+    fig_inv = {
+        "matched_figures": [
+            {
+                "figure_id": "figure_001",
+                "figure_number": 1,
+                "page": 4,
+                "legend_page": 5,
+                "legend_block_id": "3",
+                "legend_block_ids": ["3", "5"],
+                "caption_text": "Figure 1. Cross-page overview. (B) Continuation of caption on page 5.",
+                "matched_assets": [{"page": 4, "block_id": "2", "bbox": [100, 100, 900, 500]}],
+                "consumed_block_ids": ["3", "5", "2"],
+            }
+        ]
+    }
+    out = render_fulltext_markdown(structured_blocks=blocks, figure_inventory=fig_inv, table_inventory={"tables": []}, page_count=5, return_events=True)
+    emitted = {(int(e["page"]), str(e["block_id"])) for e in out.emitted_block_events}
+    assert (4, "5") in emitted, "Page 4 subsection_heading bid=5 must not be dropped by page 5 legend bid=5"
+    assert "## Visualization" in out.markdown
+    assert "(B) Continuation of caption on page 5." in out.markdown

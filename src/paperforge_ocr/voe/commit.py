@@ -619,7 +619,7 @@ def serialize_graph_to_legacy_inventories(
                     _live_text(lookup, page, nid) for nid in note_ids
                 ],
                 "consumed_block_ids": list(
-                    dict.fromkeys([*caption_block_ids, *asset_ids, *note_ids])
+                    dict.fromkeys([*(caption_block_ids if legend_page == first_asset_page else ()), *asset_ids, *note_ids])
                 ),
                 "is_continuation": bool(ref.is_continuation) if ref else False,
                 "render_bbox": render_bbox,
@@ -698,7 +698,7 @@ def serialize_graph_to_legacy_inventories(
                 ],
                 "associated_text_block_ids": list(child_ids),
                 "consumed_block_ids": list(
-                    dict.fromkeys([*caption_block_ids, *asset_ids, *child_ids])
+                    dict.fromkeys([*(caption_block_ids if legend_page == page else ()), *asset_ids, *child_ids])
                 ),
                 "render_bbox": render_bbox,
                 "confidence": obj.confidence,

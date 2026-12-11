@@ -500,8 +500,16 @@ def _build_consumed_lookup(
             continue
         lpg = fig.get("legend_page") or fig.get("page")
         lbid = fig.get("legend_block_id")
-        if lbid is not None and lbid != "":
-            key = _page_block_key(lpg, lbid)
+        known_legend_ids: set[str] = set()
+        for _lb in (
+            *([lbid] if lbid is not None and lbid != "" else ()),
+            *(fig.get("legend_block_ids") or ()),
+            *(fig.get("caption_block_ids") or ()),
+        ):
+            if _lb is None or _lb == "":
+                continue
+            known_legend_ids.add(str(_lb))
+            key = _page_block_key(lpg, _lb)
             if key:
                 consumed_keys.add(key)
         matched_asset_ids: set[str] = set()
@@ -525,15 +533,22 @@ def _build_consumed_lookup(
             if cid is None or cid == "":
                 continue
             cid_str = str(cid)
-            if cid_str in matched_asset_ids or (lbid is not None and cid_str == str(lbid)):
+            if cid_str in matched_asset_ids or cid_str in known_legend_ids:
                 continue
             _add_on_candidate_pages(cid_str, fig_pages)
 
     for tbl in table_inventory.get("tables") or ():
         tpg = tbl.get("page")
         cap_bid = tbl.get("caption_block_id")
-        if cap_bid is not None and cap_bid != "":
-            key = _page_block_key(tpg, cap_bid)
+        known_caption_ids: set[str] = set()
+        for _cb in (
+            *([cap_bid] if cap_bid is not None and cap_bid != "" else ()),
+            *(tbl.get("caption_block_ids") or ()),
+        ):
+            if _cb is None or _cb == "":
+                continue
+            known_caption_ids.add(str(_cb))
+            key = _page_block_key(tpg, _cb)
             if key:
                 consumed_keys.add(key)
         asset_bid = tbl.get("asset_block_id")
@@ -566,7 +581,7 @@ def _build_consumed_lookup(
             if cid is None or cid == "":
                 continue
             cid_str = str(cid)
-            if cid_str in known_asset_ids or (cap_bid is not None and cid_str == str(cap_bid)):
+            if cid_str in known_asset_ids or cid_str in known_caption_ids:
                 continue
             _add_on_candidate_pages(cid_str, tbl_pages)
 
