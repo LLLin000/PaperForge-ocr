@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sys
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -158,6 +159,17 @@ def _sample_middle_json() -> dict[str, Any]:
     }
 
 
+def test_mineru_cancelled_before_local_execution(tmp_path: Path) -> None:
+    from paperforge_ocr.providers.base import ProviderCancelled
+
+    event = threading.Event()
+    event.set()
+    pdf = tmp_path / "doc.pdf"
+    pdf.write_bytes(b"pdf")
+    with pytest.raises(ProviderCancelled):
+        MinerUProvider().parse_document(pdf, cancel_event=event)
+
+
 def test_mineru_provider_registered_and_label_mapping() -> None:
     providers = set(list_providers())
     assert "mineru" in providers
@@ -261,11 +273,23 @@ def test_mineru_python_sdk_and_cli_zip_paths(tmp_path: Path, monkeypatch: pytest
     def fake_run(command: list[str], **kwargs: Any) -> Any:
         if command[-1] == "--version":
             return types.SimpleNamespace(stdout="MinerU 2.0", stderr="", returncode=0)
+        return types.SimpleNamespace(stdout="", stderr="", returncode=0)
+    monkeypatch.setattr("paperforge_ocr.providers.mineru.subprocess.run", fake_run)
+
+    class FakeProcess:
+        returncode = 0
+        stderr = ""
+
+        def communicate(self, **_kwargs: Any) -> tuple[str, str]:
+            return "", ""
+
+    def fake_popen(command: list[str], **_kwargs: Any) -> FakeProcess:
         out_dir = Path(command[command.index("-o") + 1])
         with zipfile.ZipFile(out_dir / "result.zip", "w") as archive:
             archive.writestr("middle.json", json.dumps(_sample_middle_json()))
-        return types.SimpleNamespace(stdout="", stderr="", returncode=0)
-    monkeypatch.setattr("paperforge_ocr.providers.mineru.subprocess.run", fake_run)
+        return FakeProcess()
+
+    monkeypatch.setattr("paperforge_ocr.providers.mineru.subprocess.Popen", fake_popen)
     provider = MinerUProvider(use_python_sdk=False)
     assert provider.parse_document(pdf).pages[0].blocks
 

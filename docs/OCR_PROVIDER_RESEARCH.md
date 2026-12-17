@@ -4,7 +4,7 @@
 
 > 结论先行：**PaperForge-ocr 目前真正做过真实端到端验证的是 PaddleOCR 托管 API（`layoutParsingResults` / `prunedResult`）**：默认关闭 `useDocOrientationClassify` / `useDocUnwarping` / `useChartRecognition` 后，5 页数字原生论文上传—轮询—下载—归一化全程成功（约 2.1 s）；不关闭这三项时同一 PDF 连续两次在服务端 `failed`（`OCR服务请求失败，状态码 500`）。MinerU 3.x legacy `content_list.json` / `middle.json` 适配器仅有合成测试；MinerU 4.x `docvortex.middle` 归一化与云端 v4 provider 已实现并有合成测试，但本机无 MinerU 安装、无 `MINERU_API_KEY`，**尚未做真实 MinerU 产物回归**。MinerU Agent 轻量 API 只有 Markdown，**不满足 L1 IR 要求，不能直接用**。
 >
-> 实现状态（2026-12-17）：PaddleOCR 环境变量/重试/大小与页数处理/进度事件已接入；MinerU 4.x `docvortex.middle`（要求 block 含 bbox，否则明确报错）与 Python SDK/CLI fallback 已接入；MinerU 云端精准 API v4 provider（`mineru-api`，上传/轮询/下载 zip）已接入；CLI `parse` 支持 `--provider-config` 与 `--progress`。
+> 实现状态（2026-12-17）：PaddleOCR 环境变量/重试/`Retry-After`/`pageRanges`/逐页进度/空结果检查已接入；MinerU 4.x `docvortex.middle`（要求 block 含 bbox，否则明确报错）与官方 `mineru.parser.parse(path, tier=..., ocr_mode=..., page_range=...)` 已对齐，保留 legacy CLI fallback；MinerU 云端 provider（`mineru-api`）默认走官方 4.x Tasks v1（`/v1/tasks`，创建→同源上传→轮询→下载 zip→取消，404/405 自动回退旧 v4 `/file-urls/batch`），支持 `Retry-After`、流式上传/下载、同源鉴权隔离、`data_id` 关联和 ZIP 校验；CLI `parse` 支持 `--provider-config`、`--progress` 和 `cancel_event` 取消。PaddleOCR 官方 API 无公开取消端点，取消时仅停止本地轮询。真实 API 联调测试 `tests/test_mineru_live.py` 与本地 fixture 已加入（默认 skip，需 `MINERU_API_KEY` + `PAPERFORGE_LIVE_MINERU=1`）。
 
 ---
 
@@ -104,7 +104,7 @@ Provider 的唯一契约是 `OCRProvider.parse_document() -> RawDocument`（`src
 | PaddleOCR 自托管 `paddlex --serve` | 可用任意 pipeline，含 VL-1.8 | 有 `/layout-parsing` / `/ocr`；需单独适配同步 HTTP（无异步 job） | 尚未适配 |
 | MinerU 3.x 本地 content_list/middle | pipeline/vlm | 结构上能（适配器已实现） | 仅合成测试，无真实 fixture |
 | MinerU 4.x 本地 `mineru-kit`/Python SDK | tiers flash/basic/standard/advanced（VLM） | **需支持 `docvortex.middle` 与 bbox**；`mineru parse` 默认前 10 页且输出不是 MiddleJson | 归一化与 Python SDK/CLI fallback 已实现；待真实安装验证 |
-| MinerU 云端精准 API（v4） | pipeline / vlm / MinerU-HTML | zip 下载后复用 normalizer | `mineru-api` provider 已实现（合成测试）；待真实 API key/zip 验证 |
+| MinerU 云端 API（Tasks v1 / 旧 v4） | Tasks: tier + ocr_mode；旧 v4: pipeline / vlm / MinerU-HTML | zip 下载后复用 normalizer | Tasks v1 已实现并自动回退 v4；合成测试 + opt-in live test（无 key 时 skip）；待真实 key/zip 验证 |
 | MinerU Agent 轻量 API | 固定轻量 pipeline | **不能**：仅 Markdown | 不接入 |
 
 ## 5. 适配清单（P0 1–4 与 P1 6 已实现；真实 MinerU fixtures、7–8 仍待补）

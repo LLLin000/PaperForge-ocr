@@ -6,6 +6,7 @@ import contextlib
 import copy
 import json
 import shutil
+import threading
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -486,17 +487,24 @@ def parse_document(
     provider_config: Mapping[str, Any] | None = None,
     options: EngineOptions | None = None,
     progress: Callable[[str, dict[str, object]], None] | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> BundleResult:
     """Acquire immutable L1 RawDocument from provider, persist raw/, and run ``derive_document()``.
 
     When provided, ``progress`` receives provider events as ``(event, payload)``.
     """
+    if cancel_event is not None and cancel_event.is_set():
+        from paperforge_ocr.providers.base import ProviderCancelled
+
+        raise ProviderCancelled("OCR cancelled")
     bundle = DocumentBundle(bundle_dir)
     resolved_doc_id = doc_id or Path(bundle_dir).name
     provider_obj = resolve_provider(provider, **dict(provider_config or {}))
     provider_kwargs = {"doc_id": resolved_doc_id}
     if progress is not None:
         provider_kwargs["progress"] = progress
+    if cancel_event is not None:
+        provider_kwargs["cancel_event"] = cancel_event
     raw_doc = provider_obj.parse_document(source, **provider_kwargs)
 
     source_meta: dict[str, Any] = {"provider": provider_obj.capabilities.provider_name}

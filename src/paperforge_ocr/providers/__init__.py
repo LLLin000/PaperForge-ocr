@@ -3,6 +3,7 @@
 from paperforge_ocr.providers.base import (
     ExecutionMode,
     OCRProvider,
+    ProviderCancelled,
     ProviderCapabilities,
     ProviderStatus,
     compute_raw_hash,
@@ -40,6 +41,7 @@ __all__ = [
     "PaddleOCRProviderError",
     "PaddleOCRTransport",
     "PreParsedProvider",
+    "ProviderCancelled",
     "ProviderCapabilities",
     "ProviderStatus",
     "compute_raw_hash",

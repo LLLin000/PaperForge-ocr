@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import threading
 from pathlib import Path
 
 import pytest
@@ -82,6 +83,32 @@ def test_retry_after_and_status_codes() -> None:
     assert transport.get_job_status("id")[0].name == "DONE"
     assert delays == [7.0]
     assert transport._headers() == {"Authorization": "Bearer t"}
+
+
+def test_cancel_during_poll_stops_without_another_status_request(tmp_path: Path) -> None:
+    from paperforge_ocr.providers.base import ProviderCancelled, ProviderStatus
+
+    pdf = tmp_path / "doc.pdf"
+    pdf.write_bytes(b"pdf")
+    cancelled = threading.Event()
+
+    class Transport:
+        calls = 0
+
+        def submit(self, *_: object, **__: object) -> str:
+            return "job"
+
+        def get_job_status(self, *_: object) -> tuple[object, dict[str, object]]:
+            self.calls += 1
+            cancelled.set()
+            return ProviderStatus.RUNNING, {}
+
+    transport = Transport()
+    provider = PaddleOCRProvider(token="secret", poll_interval_s=10)
+    provider._transport = transport
+    with pytest.raises(ProviderCancelled):
+        provider.parse_document(pdf, cancel_event=cancelled)
+    assert transport.calls == 1
 
 
 def test_page_ranges_and_progress_updates(tmp_path: Path) -> None:

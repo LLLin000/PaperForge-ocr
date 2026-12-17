@@ -22,6 +22,10 @@ class ExecutionMode(StrEnum):
     PREPARSED_IMPORT = "preparsed_import"
 
 
+class ProviderCancelled(RuntimeError):
+    """Raised when a provider operation is cancelled."""
+
+
 class ProviderStatus(StrEnum):
     """Normalized provider job state."""
 

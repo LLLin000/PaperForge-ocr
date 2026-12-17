@@ -18,6 +18,7 @@ from paperforge_ocr.ir.layers import RawBlock, RawDocument, RawPage
 from paperforge_ocr.providers.base import (
     ExecutionMode,
     OCRProvider,
+    ProviderCancelled,
     ProviderCapabilities,
     ProviderStatus,
     compute_raw_hash,
@@ -414,7 +415,7 @@ class PaddleOCRTransport:
 
 
 class PaddleOCRProvider:
-    """PaddleOCR provider implementing OCRProvider protocol."""
+    """PaddleOCR provider; cancellation stops local polling, not the remote job."""
 
     def __init__(
         self,
@@ -501,6 +502,9 @@ class PaddleOCRProvider:
         progress: Callable[[str, dict[str, object]], None] | None = None,
         **kwargs: Any,
     ) -> RawDocument:
+        cancel_event = kwargs.get("cancel_event")
+        if cancel_event is not None and cancel_event.is_set():
+            raise ProviderCancelled("PaddleOCR operation cancelled")
         if isinstance(source, (Mapping, list, tuple)):
             resolved_id = doc_id or "in_memory"
             return self.normalize_to_raw_observation(source, doc_id=resolved_id)
@@ -529,8 +533,9 @@ class PaddleOCRProvider:
             if progress:
                 progress("ocr_progress", {"provider": "paddleocr", "state": "submitted"})
             page_ranges = kwargs.get("page_ranges", self._page_ranges)
+            if cancel_event is not None and cancel_event.is_set():
+                raise ProviderCancelled("PaddleOCR operation cancelled")
             job_id = self._transport.submit(
-
                 path, batch_id=kwargs.get("batch_id"), page_ranges=page_ranges
             )
             deadline = time.monotonic() + (
@@ -540,7 +545,11 @@ class PaddleOCRProvider:
             previous_status = None
             previous_pages = None
             while True:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise ProviderCancelled("PaddleOCR operation cancelled")
                 status, job_payload = self._transport.get_job_status(job_id)
+                if cancel_event is not None and cancel_event.is_set():
+                    raise ProviderCancelled("PaddleOCR operation cancelled")
                 state = status.name.lower()
                 extracted = job_payload.get("extracted_pages", job_payload.get("extract_progress"))
                 extracted_pages = total_pages = None
@@ -587,7 +596,15 @@ class PaddleOCRProvider:
                     raise PaddleOCRProviderError(f"Remote PaddleOCR job {job_id} failed: {message}")
                 if time.monotonic() >= deadline:
                     raise PaddleOCRProviderError(f"Timed out waiting for job {job_id}")
-                time.sleep(poll_interval)
+                # The official API has no documented remote-cancel endpoint; stop polling locally.
+                if cancel_event is None:
+                    time.sleep(poll_interval)
+                else:
+                    remaining = poll_interval
+                    while remaining > 0:
+                        if cancel_event.wait(min(0.2, remaining)):
+                            raise ProviderCancelled("PaddleOCR operation cancelled")
+                        remaining -= min(0.2, remaining)
 
         raise PaddleOCRProviderError(f"Unsupported PaddleOCR input source: {source!r}")
 

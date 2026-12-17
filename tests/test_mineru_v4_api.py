@@ -57,6 +57,11 @@ class _Session:
 
     def request(self, method: str, url: str, **kwargs: Any) -> _Response:
         self.calls.append((method, url, kwargs))
+        if method == "POST" and url.endswith("/v1/tasks"):
+            response = _Response()
+            response.status_code = 404
+            response.text = "not found"
+            return response
         if method == "POST":
             self.payload = kwargs.get("json")
             return _Response({"code": 0, "data": {"batch_id": "b1", "file_urls": ["https://upload"]}})
@@ -83,7 +88,8 @@ def test_cloud_api_upload_poll_and_progress(tmp_path: Path, monkeypatch: pytest.
     put = next(call for call in session.calls if call[0] == "PUT")
     assert "Authorization" not in put[2]["headers"]
     assert hasattr(put[2]["data"], "read")
-    upload_data_id = session.calls[0][2]["json"]["files"][0]["data_id"]
+    legacy_create = next(call for call in session.calls if call[1].endswith("/file-urls/batch"))
+    upload_data_id = legacy_create[2]["json"]["files"][0]["data_id"]
     assert len(upload_data_id) <= 30
 
 
@@ -117,6 +123,11 @@ def test_cloud_api_failed_job_reports_provider_message(tmp_path: Path, monkeypat
 
     class FailedSession(_Session):
         def request(self, method: str, url: str, **kwargs: Any) -> _Response:
+            if method == "POST" and url.endswith("/v1/tasks"):
+                response = _Response()
+                response.status_code = 404
+                response.text = "not found"
+                return response
             if method == "POST":
                 return _Response({"code": 0, "data": {"batch_id": "b1", "file_urls": ["https://upload"]}})
             if url == "https://upload":
@@ -138,3 +149,142 @@ def test_cloud_api_requires_token_and_enforces_size(tmp_path: Path, monkeypatch:
         MinerUApiProvider(token="", session=_Session([])).parse_document(pdf)
     with pytest.raises(MinerUApiProviderError, match="upload limit"):
         MinerUApiProvider(token="x", max_upload_mb=0, session=_Session([])).parse_document(pdf)
+def test_tasks_api_upload_poll_and_fixture_normalization(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(sys.modules, "pypdfium2", None)
+    fixture = Path(__file__).parent / "fixtures" / "mineru_tasks_middle.json"
+    pdf = tmp_path / "tasks.pdf"
+    pdf.write_bytes(b"%PDF-tasks")
+    middle = json.loads(fixture.read_text(encoding="utf-8"))
+
+    def result_zip() -> bytes:
+        out = io.BytesIO()
+        with zipfile.ZipFile(out, "w") as archive:
+            archive.writestr("tasks_middle.json", json.dumps(middle))
+        return out.getvalue()
+
+    class TasksSession:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, str, dict[str, Any]]] = []
+            self.polls = iter(["pending", "running", "completed"])
+
+        def request(self, method: str, url: str, **kwargs: Any) -> _Response:
+            self.calls.append((method, url, kwargs))
+            if method == "POST" and url.endswith("/v1/tasks"):
+                return _Response({"task_id": "task-1", "status": "waiting-file", "files": [{
+                    "file_id": "f1", "file_name": "tasks.pdf", "bytes": 10, "status": "waiting-file",
+                    "upload": {"url": "https://mineru.net/upload", "headers": {"X-Upload": "yes"}},
+                }]})
+            if method == "PUT":
+                return _Response()
+            if method == "GET" and url.endswith("/v1/tasks/task-1"):
+                status = next(self.polls)
+                row: dict[str, Any] = {"file_id": "f1", "status": status}
+                if status == "completed":
+                    row["result_url"] = "https://mineru.net/result.zip"
+                return _Response({"task_id": "task-1", "status": status, "files": [row]})
+            if url.endswith("result.zip"):
+                return _Response(content=result_zip())
+            raise AssertionError((method, url))
+
+    session = TasksSession()
+    events: list[tuple[str, dict[str, object]]] = []
+    provider = MinerUApiProvider(
+        token="secret", session=session, poll_interval_s=0, retry_backoff_s=0,
+        tier="advanced", ocr_mode="ocr",
+    )
+    doc = provider.parse_document(
+        pdf, page_range="1-2", progress=lambda name, event: events.append((name, event)),
+    )
+    assert doc.pages[0].blocks[0].text == "MinerU Tasks API fixture"
+    assert doc.metadata["task_id"] == "task-1"
+    create = session.calls[0][2]["json"]
+    assert create["files"][0]["file_name"] == pdf.name
+    assert create["files"][0]["bytes"] == pdf.stat().st_size
+    assert len(create["files"][0]["sha256sum"]) == 64
+    assert create["files"][0]["page_range"] == "1-2"
+    assert create["tier"] == "advanced" and create["ocr_mode"] == "ocr"
+    upload = next(call for call in session.calls if call[0] == "PUT")[2]
+    assert upload["headers"]["Authorization"] == "Bearer secret"
+    assert upload["headers"]["Content-Length"] == str(pdf.stat().st_size)
+    assert [event[1]["state"] for event in events] == ["pending", "running", "completed"]
+
+
+def test_tasks_api_does_not_leak_auth_to_external_upload(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(sys.modules, "pypdfium2", None)
+    pdf = tmp_path / "external.pdf"
+    pdf.write_bytes(b"%PDF")
+
+    class ExternalUpload(_Session):
+        def request(self, method: str, url: str, **kwargs: Any) -> _Response:
+            if method == "POST" and url.endswith("/v1/tasks"):
+                return _Response({"task_id": "t", "status": "pending", "files": [{
+                    "file_name": pdf.name, "status": "waiting-file",
+                    "upload": {"url": "https://storage.example/upload", "headers": {}},
+                }]})
+            if method == "PUT":
+                assert "Authorization" not in kwargs["headers"]
+                return _Response()
+            return _Response({"task_id": "t", "status": "failed", "files": [{"status": "failed"}]})
+
+    with pytest.raises(MinerUApiProviderError, match="failed"):
+        MinerUApiProvider(token="secret", session=ExternalUpload([]), poll_interval_s=0).parse_document(pdf)
+
+
+def test_tasks_api_cancel_event_cancels_remote_task(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import threading
+
+    monkeypatch.setitem(sys.modules, "pypdfium2", None)
+    pdf = tmp_path / "cancel.pdf"
+    pdf.write_bytes(b"%PDF")
+    event = threading.Event()
+
+    class CancelSession:
+        calls: list[tuple[str, str]] = []
+
+        def request(self, method: str, url: str, **kwargs: Any) -> _Response:
+            self.calls.append((method, url))
+            if method == "POST" and url.endswith("/v1/tasks"):
+                return _Response({"task_id": "cancel-me", "status": "pending", "files": [{"status": "pending"}]})
+            if method == "GET":
+                event.set()
+                return _Response({"task_id": "cancel-me", "status": "running", "files": [{"status": "running"}]})
+            if method == "POST" and url.endswith("/cancel"):
+                return _Response({"status": "canceled"})
+            raise AssertionError((method, url))
+
+    session = CancelSession()
+    with pytest.raises(MinerUApiProviderError, match="canceled"):
+        MinerUApiProvider(token="secret", session=session, poll_interval_s=1).parse_document(
+            pdf, cancel_event=event,
+        )
+    assert ("POST", "https://mineru.net/api/v1/tasks/cancel-me/cancel") in session.calls
+
+
+def test_tasks_api_auto_falls_back_only_when_endpoint_is_missing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(sys.modules, "pypdfium2", None)
+    pdf = tmp_path / "x.pdf"
+    pdf.write_bytes(b"%PDF")
+    session = _Session(["pending", "done"])
+    doc = MinerUApiProvider(token="x", session=session, poll_interval_s=0).parse_document(pdf)
+    assert doc.pages[0].blocks[0].text == "cloud"
+    assert session.calls[0][1] == "https://mineru.net/api/v1/tasks"
+    assert any(url.endswith("/file-urls/batch") for _, url, _ in session.calls)
+def test_tasks_api_does_not_fallback_on_server_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(sys.modules, "pypdfium2", None)
+    pdf = tmp_path / "server-error.pdf"
+    pdf.write_bytes(b"%PDF")
+
+    class ServerErrorSession:
+        calls = 0
+
+        def request(self, method: str, url: str, **kwargs: Any) -> _Response:
+            self.calls += 1
+            response = _Response()
+            response.status_code = 503
+            response.text = "temporarily unavailable"
+            return response
+
+    session = ServerErrorSession()
+    with pytest.raises(MinerUApiProviderError, match="HTTP 503"):
+        MinerUApiProvider(token="secret", session=session, retry_backoff_s=0).parse_document(pdf)
+    assert session.calls == 4

@@ -17,6 +17,7 @@ from paperforge_ocr.ir.layers import RawBlock, RawDocument, RawPage
 from paperforge_ocr.providers.base import (
     ExecutionMode,
     OCRProvider,
+    ProviderCancelled,
     ProviderCapabilities,
     compute_raw_hash,
 )
@@ -578,8 +579,10 @@ class MinerUProvider:
 
     def _run_local_mineru(
         self, pdf_path: Path, *, doc_id: str, ocr_mode: str = "auto",
-        page_range: str | None = None,
+        page_range: str | None = None, cancel_event: Any = None,
     ) -> RawDocument:
+        if cancel_event is not None and cancel_event.is_set():
+            raise ProviderCancelled("MinerU operation cancelled")
         if self._use_python_sdk:
             try:
                 from mineru.parser import parse
@@ -587,6 +590,8 @@ class MinerUProvider:
                 parse = None
             if parse is not None:
                 try:
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise ProviderCancelled("MinerU operation cancelled")
                     result = parse(
                         str(pdf_path), tier=self._tier, ocr_mode=ocr_mode,
                         page_range=page_range,
@@ -611,12 +616,26 @@ class MinerUProvider:
             )
         with tempfile.TemporaryDirectory(prefix="pfocr_mineru_") as tmp_dir:
             out_dir = Path(tmp_dir)
-            proc = subprocess.run(
+            proc = subprocess.Popen(
                 [exe, "-p", str(pdf_path), "-o", str(out_dir)],
-                capture_output=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 text=True,
-                check=False,
             )
+            while True:
+                if cancel_event is not None and cancel_event.is_set():
+                    proc.terminate()
+                    try:
+                        proc.communicate(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.communicate()
+                    raise ProviderCancelled("MinerU operation cancelled")
+                try:
+                    _stdout, stderr = proc.communicate(timeout=0.1)
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
             if proc.returncode != 0:
                 raise MinerUProviderError(
                     f"Local MinerU failed ({proc.returncode}): {proc.stderr[:300]}. "
@@ -649,6 +668,9 @@ class MinerUProvider:
         doc_id: str | None = None,
         **kwargs: Any,
     ) -> RawDocument:
+        cancel_event = kwargs.get("cancel_event")
+        if cancel_event is not None and cancel_event.is_set():
+            raise ProviderCancelled("MinerU operation cancelled")
         config = kwargs.get("provider_config") or {}
         self._tier = config.get("tier", self._tier)
         self._mineru_cmd = config.get("mineru_cmd", self._mineru_cmd)
@@ -681,7 +703,7 @@ class MinerUProvider:
         if suffix == ".pdf":
             return self._run_local_mineru(
                 path, doc_id=resolved_id, ocr_mode=kwargs.get("ocr_mode", "auto"),
-                page_range=kwargs.get("page_range"),
+                page_range=kwargs.get("page_range"), cancel_event=cancel_event,
             )
 
         raise MinerUProviderError(f"Unsupported MinerU input source: {source!r}")
