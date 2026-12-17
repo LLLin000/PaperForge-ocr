@@ -583,12 +583,9 @@ class MinerUProvider:
         """Do not inherit translation/OCR credentials into the MinerU child process."""
         env = dict(os.environ)
         for key in list(env):
-            upper = key.upper()
-            if (
-                upper.startswith(("PADDLEOCR_", "PAPERFORGE_TRANS_"))
-                or upper in {"OPENAI_API_KEY", "MINERU_API_KEY"}
-                or upper.endswith(("_API_KEY", "_TOKEN", "_SECRET", "_PASSWORD"))
-            ):
+            # Scrub credentials generically so no host or provider token leaks
+            # into the local MinerU child process.
+            if key.upper().endswith(("_API_KEY", "_KEY", "_TOKEN", "_SECRET", "_PASSWORD")):
                 env.pop(key, None)
         return env
 
