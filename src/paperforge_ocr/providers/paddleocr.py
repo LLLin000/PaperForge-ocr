@@ -306,8 +306,16 @@ class PaddleOCRTransport:
         self._sleep = sleep
         self._session: Any = None
 
+    def _retry_delay(self, response: Any, attempt: int) -> float:
+        headers = getattr(response, "headers", {}) or {}
+        try:
+            return max(0.0, float(headers.get("Retry-After")))
+        except (TypeError, ValueError):
+            return self._retry_backoff_s * (2**attempt)
+
     def _request(self, method: str, url: str, **kwargs: Any) -> Any:
         for attempt in range(self._max_retries + 1):
+            delay = self._retry_backoff_s * (2**attempt)
             try:
                 for file_obj in (kwargs.get("files") or {}).values():
                     if hasattr(file_obj, "seek"):
@@ -324,9 +332,12 @@ class PaddleOCRTransport:
                 if not network_error or attempt == self._max_retries:
                     raise PaddleOCRProviderError(f"HTTP request failed: {exc}") from exc
             else:
-                if resp.status_code not in (429, 500, 502, 503, 504) or attempt == self._max_retries:
+                if resp.status_code not in (408, 429) and resp.status_code < 500:
                     return resp
-            self._sleep(self._retry_backoff_s * (2**attempt))
+                if attempt == self._max_retries:
+                    return resp
+                delay = self._retry_delay(resp, attempt)
+            self._sleep(delay)
         raise AssertionError("unreachable")
 
     def _get_session(self) -> Any:
@@ -340,15 +351,23 @@ class PaddleOCRTransport:
         return self._session
 
     def _headers(self) -> dict[str, str]:
-        return {"Authorization": f"bearer {self._token}"}
+        return {"Authorization": f"Bearer {self._token}"}
 
-    def submit(self, pdf_path: str | Path, batch_id: str | None = None) -> str:
+    def submit(
+        self, pdf_path: str | Path, batch_id: str | None = None,
+        page_ranges: str | Sequence[int] | None = None,
+    ) -> str:
         with open(pdf_path, "rb") as fh:
             data: dict[str, str] = {"model": self._model}
             if self._optional_payload:
                 data["optionalPayload"] = json.dumps(self._optional_payload)
             if batch_id:
                 data["batchId"] = batch_id
+            if page_ranges is not None:
+                data["pageRanges"] = (
+                    page_ranges if isinstance(page_ranges, str)
+                    else json.dumps(list(page_ranges), separators=(",", ":"))
+                )
             resp = self._request(
                 "post",
                 self._job_url,
@@ -408,6 +427,9 @@ class PaddleOCRProvider:
         max_retries: int = 3,
         retry_backoff_s: float = 1.0,
         max_upload_mb: float = 50,
+        poll_interval_s: float = 3.0,
+        max_wait_s: float = 600.0,
+        page_ranges: str | Sequence[int] | None = None,
     ) -> None:
         token = token or os.getenv("PADDLEOCR_ACCESS_TOKEN") or os.getenv("PADDLEOCR_API_TOKEN")
         configured_url = job_url or os.getenv("PADDLEOCR_JOB_URL")
@@ -421,6 +443,9 @@ class PaddleOCRProvider:
         model = model or os.getenv("PADDLEOCR_MODEL") or "PaddleOCR-VL-1.6"
         self._model = model
         self._max_upload_bytes = int(max_upload_mb * 1024 * 1024)
+        self._poll_interval_s = poll_interval_s
+        self._max_wait_s = max_wait_s
+        self._page_ranges = page_ranges
         self._transport = (
             PaddleOCRTransport(
                 token=token,
@@ -471,8 +496,8 @@ class PaddleOCRProvider:
         source: str | Path | Mapping[str, Any] | Sequence[Mapping[str, Any]],
         *,
         doc_id: str | None = None,
-        poll_interval_s: float = 3.0,
-        max_wait_s: float = 600.0,
+        poll_interval_s: float | None = None,
+        max_wait_s: float | None = None,
         progress: Callable[[str, dict[str, object]], None] | None = None,
         **kwargs: Any,
     ) -> RawDocument:
@@ -503,24 +528,37 @@ class PaddleOCRProvider:
                 raise PaddleOCRProviderError(f"PDF exceeds upload limit of {max_bytes / 1024 / 1024:g} MiB")
             if progress:
                 progress("ocr_progress", {"provider": "paddleocr", "state": "submitted"})
-            job_id = self._transport.submit(path, batch_id=kwargs.get("batch_id"))
-            deadline = time.monotonic() + max_wait_s
+            page_ranges = kwargs.get("page_ranges", self._page_ranges)
+            job_id = self._transport.submit(
+
+                path, batch_id=kwargs.get("batch_id"), page_ranges=page_ranges
+            )
+            deadline = time.monotonic() + (
+                self._max_wait_s if max_wait_s is None else max_wait_s
+            )
+            poll_interval = self._poll_interval_s if poll_interval_s is None else poll_interval_s
             previous_status = None
+            previous_pages = None
             while True:
                 status, job_payload = self._transport.get_job_status(job_id)
                 state = status.name.lower()
-                if status != previous_status and progress:
+                extracted = job_payload.get("extracted_pages", job_payload.get("extract_progress"))
+                extracted_pages = total_pages = None
+                if isinstance(extracted, Mapping):
+                    extracted_pages = extracted.get("extracted_pages", extracted.get("extractedPages", extracted.get("current")))
+                    total_pages = extracted.get("total_pages", extracted.get("totalPages", extracted.get("total")))
+                elif extracted is not None:
+                    extracted_pages = extracted
+                total_pages = job_payload.get("total_pages", total_pages)
+                page_progress = (extracted_pages, total_pages)
+                if progress and (status != previous_status or page_progress != previous_pages):
                     event: dict[str, object] = {"provider": "paddleocr", "state": state, "job_id": job_id}
-                    extracted = job_payload.get("extracted_pages", job_payload.get("extract_progress"))
-                    if isinstance(extracted, Mapping):
-                        event["extracted_pages"] = extracted.get("extracted_pages", extracted.get("extractedPages", extracted.get("current")))
-                        event["total_pages"] = extracted.get("total_pages", extracted.get("totalPages", extracted.get("total")))
-                    elif extracted is not None:
-                        event["extracted_pages"] = extracted
-                    if job_payload.get("total_pages") is not None:
-                        event["total_pages"] = job_payload["total_pages"]
+                    if extracted_pages is not None:
+                        event["extracted_pages"] = extracted_pages
+                    if total_pages is not None:
+                        event["total_pages"] = total_pages
                     progress("ocr_progress", event)
-                previous_status = status
+                previous_status, previous_pages = status, page_progress
                 if status == ProviderStatus.DONE:
                     url = extract_paddleocr_result_url(job_payload)
                     if not url:
@@ -528,6 +566,8 @@ class PaddleOCRProvider:
                     if progress:
                         progress("ocr_progress", {"provider": "paddleocr", "state": "fetching", "job_id": job_id})
                     result = self._transport.fetch_result(url)
+                    if not result:
+                        raise PaddleOCRProviderError("PaddleOCR result contains no pages")
                     document = self.normalize_to_raw_observation(result, doc_id=resolved_id)
                     try:
                         import pypdfium2
@@ -535,7 +575,7 @@ class PaddleOCRProvider:
                         page_count = len(pdf)
                     except Exception:
                         page_count = 0
-                    if page_count > 100:
+                    if page_count > 100 and not page_ranges:
                         metadata = dict(document.metadata)
                         metadata["warnings"] = [*metadata.get("warnings", []), f"PDF contains {page_count} pages; PaddleOCR supports up to 100 pages"]
                         document = replace(document, metadata=metadata)
@@ -547,7 +587,7 @@ class PaddleOCRProvider:
                     raise PaddleOCRProviderError(f"Remote PaddleOCR job {job_id} failed: {message}")
                 if time.monotonic() >= deadline:
                     raise PaddleOCRProviderError(f"Timed out waiting for job {job_id}")
-                time.sleep(poll_interval_s)
+                time.sleep(poll_interval)
 
         raise PaddleOCRProviderError(f"Unsupported PaddleOCR input source: {source!r}")
 

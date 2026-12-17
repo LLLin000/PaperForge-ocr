@@ -563,40 +563,46 @@ class MinerUProvider:
                 return matches[0]
         return None
 
-    def _run_local_mineru(self, pdf_path: Path, *, doc_id: str) -> RawDocument:
+    @staticmethod
+    def _serialize_sdk_value(value: Any) -> Any:
+        if isinstance(value, Mapping):
+            return value
+        if hasattr(value, "to_dict"):
+            return value.to_dict()
+        if hasattr(value, "model_dump"):
+            return value.model_dump()
+        if hasattr(value, "__dataclass_fields__"):
+            from dataclasses import asdict
+            return asdict(value)
+        return value
+
+    def _run_local_mineru(
+        self, pdf_path: Path, *, doc_id: str, ocr_mode: str = "auto",
+        page_range: str | None = None,
+    ) -> RawDocument:
         if self._use_python_sdk:
             try:
                 from mineru.parser import parse
-            except ImportError:
+            except (ImportError, AttributeError):
                 parse = None
             if parse is not None:
                 try:
-                    kwargs_sdk: dict[str, Any] = {
-                        "output_dir": tempfile.mkdtemp(prefix="pfocr_mineru_sdk_"),
-                        "tier": self._tier,
-                    }
-                    try:
-                        result = parse(str(pdf_path), **kwargs_sdk)
-                    except TypeError:
-                        # Older MinerU SDKs use backend= instead of tier=.
-                        result = parse(str(pdf_path), output_dir=kwargs_sdk["output_dir"], backend="pipeline")
+                    result = parse(
+                        str(pdf_path), tier=self._tier, ocr_mode=ocr_mode,
+                        page_range=page_range,
+                    )
+                except (TypeError, ImportError, AttributeError):
+                    result = None
+                if result is not None:
                     middle = getattr(result, "middle_json", None)
                     if middle is None and isinstance(result, Mapping):
                         middle = result.get("middle_json")
                     if middle is not None:
-                        try:
-                            from mineru.render import RenderFormat, render
-                            rendered = render(middle, RenderFormat.CONTENT_LIST)
-                            if rendered:
-                                return self.normalize_to_raw_observation(rendered, doc_id=doc_id)
-                        except (ImportError, AttributeError, TypeError, ValueError):
-                            pass
+                        middle = self._serialize_sdk_value(middle)
                         try:
                             return self.normalize_to_raw_observation(middle, doc_id=doc_id)
                         except MinerUProviderError:
                             pass
-                except Exception as exc:
-                    raise MinerUProviderError(f"Python MinerU SDK failed: {exc}") from exc
         exe = shutil.which(self._mineru_cmd) or shutil.which("magic-pdf")
         if exe is None:
             raise MinerUProviderError(
@@ -673,7 +679,10 @@ class MinerUProvider:
             payload = json.loads(path.read_text(encoding="utf-8"))
             return self.normalize_to_raw_observation(payload, doc_id=resolved_id)
         if suffix == ".pdf":
-            return self._run_local_mineru(path, doc_id=resolved_id)
+            return self._run_local_mineru(
+                path, doc_id=resolved_id, ocr_mode=kwargs.get("ocr_mode", "auto"),
+                page_range=kwargs.get("page_range"),
+            )
 
         raise MinerUProviderError(f"Unsupported MinerU input source: {source!r}")
 

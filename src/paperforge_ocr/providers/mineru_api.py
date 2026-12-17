@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import email.utils
 import json
 import os
+import random
 import time
+import urllib.error
 import zipfile
 from collections.abc import Callable, Mapping, Sequence
 from io import BytesIO
 from pathlib import Path, PurePosixPath
 from typing import Any
+from uuid import uuid4
 
 from paperforge_ocr.ir.geometry import CoordinateSpace
 from paperforge_ocr.ir.layers import RawDocument
@@ -23,7 +27,7 @@ class MinerUApiProviderError(MinerUProviderError):
 
 class MinerUApiProvider:
     def __init__(
-        self, *, token: str | None = None, base_url: str = "https://mineru.net/api/v4",
+        self, *, token: str | None = None, base_url: str | None = None,
         model_version: str = "vlm", language: str = "ch", is_ocr: bool = False,
         enable_formula: bool = True, enable_table: bool = True, timeout: float = 120,
         job_timeout_s: float = 600, poll_interval_s: float = 3.0, max_retries: int = 3,
@@ -33,7 +37,10 @@ class MinerUApiProvider:
         if model_version not in {"pipeline", "vlm", "MinerU-HTML"}:
             raise ValueError(f"Unsupported MinerU API model_version: {model_version}")
         self.token = token or os.getenv("MINERU_API_KEY")
-        self.base_url = base_url.rstrip("/")
+        self.base_url = (
+            base_url or os.getenv("MINERU_API_URL") or os.getenv("MINERU_API_BASE_URL")
+            or "https://mineru.net/api/v4"
+        ).rstrip("/")
         self.model_version = model_version
         self.language = language
         self.is_ocr = is_ocr
@@ -74,21 +81,40 @@ class MinerUApiProvider:
             headers["Authorization"] = f"Bearer {self.token}"
         for attempt in range(self.max_retries + 1):
             try:
+                body = kwargs.get("data")
+                if hasattr(body, "seek"):
+                    body.seek(0)
                 response = self._http().request(method, url, headers=headers, timeout=self.timeout, **kwargs)
                 status = int(getattr(response, "status_code", 200))
-                if status == 429 or status >= 500:
-                    if attempt < self.max_retries:
-                        time.sleep(self.retry_backoff_s * (2 ** attempt))
-                        continue
+                if (status in {408, 409, 425, 429} or status >= 500) and attempt < self.max_retries:
+                    retry_after = (getattr(response, "headers", {}) or {}).get("Retry-After")
+                    try:
+                        delay = max(0.0, float(retry_after))
+                    except (TypeError, ValueError):
+                        try:
+                            retry_at = email.utils.parsedate_to_datetime(retry_after)
+                            delay = max(0.0, retry_at.timestamp() - time.time())
+                        except (TypeError, ValueError, OverflowError):
+                            delay = self.retry_backoff_s * (2 ** attempt)
+                    time.sleep(delay + random.uniform(0, min(delay * 0.1, 1.0)))
+                    continue
                 if status >= 400:
                     raise MinerUApiProviderError(f"MinerU API HTTP {status}: {getattr(response, 'text', '')[:500]}")
                 return response
             except MinerUApiProviderError:
                 raise
             except Exception as exc:
-                if attempt >= self.max_retries:
+                try:
+                    import requests
+                    retryable = isinstance(exc, requests.RequestException)
+                except ImportError:
+                    retryable = False
+                retryable = retryable or isinstance(
+                    exc, (TimeoutError, OSError, urllib.error.URLError)
+                )
+                if not retryable or attempt >= self.max_retries:
                     raise MinerUApiProviderError(f"MinerU API request failed: {exc}") from exc
-                time.sleep(self.retry_backoff_s * (2 ** attempt))
+                time.sleep(self.retry_backoff_s * (2 ** attempt) + random.uniform(0, min(self.retry_backoff_s * 0.1, 1.0)))
         raise MinerUApiProviderError("MinerU API request exhausted retries")
 
     @staticmethod
@@ -109,6 +135,8 @@ class MinerUApiProvider:
     def _normalize_zip(self, content: bytes, *, doc_id: str) -> RawDocument:
         try:
             with zipfile.ZipFile(BytesIO(content)) as archive:
+                if archive.testzip() is not None:
+                    raise MinerUApiProviderError("MinerU result ZIP failed integrity validation")
                 for info in archive.infolist():
                     path = PurePosixPath(info.filename)
                     if path.is_absolute() or ".." in path.parts:
@@ -156,7 +184,8 @@ class MinerUApiProvider:
         if total_pages is not None and total_pages > 200:
             raise MinerUApiProviderError(f"PDF has {total_pages} pages; MinerU API limit is 200 pages")
 
-        payload = {"files": [{"name": path.name}], "model_version": self.model_version,
+        data_id = uuid4().hex[:30]
+        payload = {"files": [{"name": path.name, "data_id": data_id}], "model_version": self.model_version,
                    "language": self.language, "is_ocr": self.is_ocr,
                    "enable_formula": self.enable_formula, "enable_table": self.enable_table}
         result = self._json(self._request("POST", f"{self.base_url}/file-urls/batch", json=payload))
@@ -165,12 +194,19 @@ class MinerUApiProvider:
         urls = data.get("file_urls") or []
         if not batch_id or not urls:
             raise MinerUApiProviderError("MinerU API upload preflight did not return batch_id and file_urls")
-        self._request("PUT", urls[0], authenticated=False, data=path.read_bytes(), headers={"Content-Type": "application/pdf"})
+        with path.open("rb") as pdf_file:
+            self._request(
+                "PUT", urls[0], authenticated=False, data=pdf_file,
+                headers={"Content-Type": "application/pdf"},
+            )
         deadline = time.monotonic() + self.job_timeout_s
         while time.monotonic() < deadline:
             result = self._json(self._request("GET", f"{self.base_url}/extract-results/batch/{batch_id}"))
             rows = (result.get("data") or {}).get("extract_result") or []
-            row = next((r for r in rows if r.get("data_id") == data.get("data_id") or r.get("file_name") == path.name), rows[0] if rows else {})
+            row = next(
+                (r for r in rows if r.get("data_id") == data_id),
+                next((r for r in rows if r.get("file_name") == path.name), {}),
+            )
             state = str(row.get("state") or "pending").lower()
             if progress:
                 event: dict[str, object] = {"provider": "mineru-api", "state": state, "batch_id": str(batch_id)}
@@ -186,6 +222,8 @@ class MinerUApiProvider:
                     raise MinerUApiProviderError("MinerU API completed without full_zip_url")
                 zip_response = self._request("GET", zip_url, authenticated=False)
                 doc = self._normalize_zip(zip_response.content, doc_id=doc_id or path.stem)
+                if not doc.pages or not any(page.blocks for page in doc.pages):
+                    raise MinerUApiProviderError("MinerU result ZIP normalized to an empty document")
                 return RawDocument(
                     doc_id=doc.doc_id, provider_name="mineru-api", provider_version=self.model_version,
                     schema_version=doc.schema_version, raw_hash=doc.raw_hash, pages=doc.pages,

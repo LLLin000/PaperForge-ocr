@@ -41,6 +41,7 @@ def _result_zip() -> bytes:
 class _Response:
     def __init__(self, data: Any = None, content: bytes = b"") -> None:
         self._data = data
+        self.headers: dict[str, str] = {}
         self.content = content
         self.status_code = 200
         self.text = ""
@@ -57,6 +58,7 @@ class _Session:
     def request(self, method: str, url: str, **kwargs: Any) -> _Response:
         self.calls.append((method, url, kwargs))
         if method == "POST":
+            self.payload = kwargs.get("json")
             return _Response({"code": 0, "data": {"batch_id": "b1", "file_urls": ["https://upload"]}})
         if url == "https://upload":
             return _Response()
@@ -80,6 +82,32 @@ def test_cloud_api_upload_poll_and_progress(tmp_path: Path, monkeypatch: pytest.
     assert [event[1]["state"] for event in events] == ["running", "done"]
     put = next(call for call in session.calls if call[0] == "PUT")
     assert "Authorization" not in put[2]["headers"]
+    assert hasattr(put[2]["data"], "read")
+    upload_data_id = session.calls[0][2]["json"]["files"][0]["data_id"]
+    assert len(upload_data_id) <= 30
+
+
+def test_cloud_api_base_url_env_and_retry_after(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("MINERU_API_URL", "https://custom.example/api/v4")
+    provider = MinerUApiProvider(token="x", session=_Session([]))
+    assert provider.base_url == "https://custom.example/api/v4"
+
+    response = _Response()
+    response.status_code = 429
+    response.headers["Retry-After"] = "5"
+
+    class RetrySession:
+        calls = 0
+
+        def request(self, *_args: Any, **_kwargs: Any) -> _Response:
+            self.calls += 1
+            return response if self.calls == 1 else _Response({"code": 0})
+
+    sleeps: list[float] = []
+    monkeypatch.setattr("paperforge_ocr.providers.mineru_api.time.sleep", sleeps.append)
+    provider = MinerUApiProvider(token="x", session=RetrySession(), retry_backoff_s=1)
+    provider._request("GET", "https://host")
+    assert 5.0 <= sleeps[0] <= 5.5
 
 
 def test_cloud_api_failed_job_reports_provider_message(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

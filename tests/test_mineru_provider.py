@@ -198,6 +198,42 @@ def test_mineru_normalizes_content_list_and_middle_json_deterministically(tmp_pa
     assert "footer" in mid_labels
 
 
+def test_mineru_sdk_official_signature_and_typed_result(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import types
+    from dataclasses import dataclass
+
+    payload = {
+        "schema": "docvortex.middle",
+        "pages": [{"page_idx": 0, "blocks": [{"type": "text", "text": "typed", "bbox": [1, 2, 4, 6]}]}],
+    }
+
+    @dataclass
+    class Middle:
+        value: dict[str, Any]
+
+        def to_dict(self) -> dict[str, Any]:
+            return self.value
+
+    class ParseResult:
+        middle_json = Middle(payload)
+
+    calls: list[tuple[str, dict[str, object]]] = []
+
+    def parse(path: str, *, tier: str, ocr_mode: str, page_range: str | None) -> ParseResult:
+        calls.append((path, {"tier": tier, "ocr_mode": ocr_mode, "page_range": page_range}))
+        return ParseResult()
+
+    parser = types.ModuleType("mineru.parser")
+    parser.parse = parse
+    monkeypatch.setitem(sys.modules, "mineru", types.ModuleType("mineru"))
+    monkeypatch.setitem(sys.modules, "mineru.parser", parser)
+    pdf = tmp_path / "sdk.pdf"
+    pdf.write_bytes(b"%PDF")
+    doc = MinerUProvider(tier="vlm").parse_document(pdf, ocr_mode="auto", page_range="1-2")
+    assert doc.pages[0].blocks[0].text == "typed"
+    assert calls[0][1] == {"tier": "vlm", "ocr_mode": "auto", "page_range": "1-2"}
+
+
 def test_mineru_python_sdk_and_cli_zip_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import types
     import zipfile
