@@ -6,7 +6,7 @@ import contextlib
 import copy
 import json
 import shutil
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -485,12 +485,19 @@ def parse_document(
     provider: str = "preparsed",
     provider_config: Mapping[str, Any] | None = None,
     options: EngineOptions | None = None,
+    progress: Callable[[str, dict[str, object]], None] | None = None,
 ) -> BundleResult:
-    """Acquire immutable L1 RawDocument from provider, persist raw/, and run ``derive_document()``."""
+    """Acquire immutable L1 RawDocument from provider, persist raw/, and run ``derive_document()``.
+
+    When provided, ``progress`` receives provider events as ``(event, payload)``.
+    """
     bundle = DocumentBundle(bundle_dir)
     resolved_doc_id = doc_id or Path(bundle_dir).name
     provider_obj = resolve_provider(provider, **dict(provider_config or {}))
-    raw_doc = provider_obj.parse_document(source, doc_id=resolved_doc_id)
+    provider_kwargs = {"doc_id": resolved_doc_id}
+    if progress is not None:
+        provider_kwargs["progress"] = progress
+    raw_doc = provider_obj.parse_document(source, **provider_kwargs)
 
     source_meta: dict[str, Any] = {"provider": provider_obj.capabilities.provider_name}
     if isinstance(source, (str, Path)):

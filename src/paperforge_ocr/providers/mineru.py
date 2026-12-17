@@ -6,6 +6,7 @@ import json
 import shutil
 import subprocess
 import tempfile
+import zipfile
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -46,6 +47,7 @@ MINERU_LABEL_MAP: dict[str, str] = {
     "discarded": "header",
     "list": "text",
     "index": "reference_content",
+    "chart": "image",
 }
 
 
@@ -126,6 +128,93 @@ def _safe_bbox(coords: Any) -> list[float]:
             y0, y1 = y1, y0
         return [x0, y0, x1, y1]
     return [0.0, 0.0, 0.0, 0.0]
+
+
+def _is_docvortex_middle(payload: Any) -> bool:
+    if not isinstance(payload, Mapping):
+        return False
+    schema = str(payload.get("schema") or payload.get("schema_id") or "")
+    return "docvortex.middle" in schema
+
+
+def _middle_block_text(block: Mapping[str, Any]) -> str:
+    for key in ("text", "html"):
+        if block.get(key):
+            return str(block[key])
+    content = block.get("content")
+    if isinstance(content, Sequence) and not isinstance(content, (str, bytes)):
+        parts = [
+            str(item.get("text") or item.get("content") or item.get("html") or "")
+            for item in content if isinstance(item, Mapping)
+        ]
+        text = "\n".join(part for part in parts if part)
+        if text:
+            return text
+    return _extract_lines_text(block)
+
+
+def _normalize_docvortex_middle(
+    payload: Mapping[str, Any],
+    *,
+    doc_id: str,
+    provider_version: str,
+) -> RawDocument:
+    pages: list[RawPage] = []
+    layout_pages = (
+        payload.get("extensions", {}).get("docvortex_layout", {}).get("pages", [])
+        if isinstance(payload.get("extensions"), Mapping) else []
+    )
+    metadata = payload.get("metadata") if isinstance(payload.get("metadata"), Mapping) else {}
+    producer = metadata.get("producer") if isinstance(metadata.get("producer"), Mapping) else {}
+    version = str(producer.get("version") or provider_version)
+    source_pages = payload.get("pages") or []
+    for idx, page_info in enumerate(source_pages):
+        if not isinstance(page_info, Mapping):
+            continue
+        pg_idx = int(page_info.get("page_idx", idx) or 0)
+        pg = pg_idx + 1
+        layout = layout_pages[pg_idx] if isinstance(layout_pages, Sequence) and pg_idx < len(layout_pages) and isinstance(layout_pages[pg_idx], Mapping) else {}
+        size = layout.get("page_size") or page_info.get("page_size") or metadata.get("page_size")
+        if isinstance(size, Sequence) and len(size) >= 2:
+            pw, ph = float(size[0]), float(size[1])
+        else:
+            pw = float(layout.get("width_pt") or page_info.get("width_pt") or 595.0)
+            ph = float(layout.get("height_pt") or page_info.get("height_pt") or 842.0)
+        blocks = page_info.get("blocks") or []
+        if not any(isinstance(b, Mapping) and any(b.get(k) is not None for k in ("bbox", "box", "position")) for b in blocks):
+            raise MinerUProviderError(
+                f"MinerU 4.x docvortex.middle page {pg} has no block bbox; without bbox, L1 geometry cannot be constructed"
+            )
+        ir_blocks: list[RawBlock] = []
+        for order_idx, blk in enumerate(blocks):
+            if not isinstance(blk, Mapping):
+                continue
+            mtype = str(blk.get("type") or blk.get("block_type") or "text").strip().lower()
+            subtype = str(blk.get("subtype") or blk.get("role") or "").strip().lower()
+            if mtype == "caption" and subtype:
+                mtype = {"figure": "image_caption", "image": "image_caption", "table": "table_caption"}.get(
+                    subtype, subtype if subtype.endswith("_caption") else f"{subtype}_caption"
+                )
+            label = map_mineru_label(mtype, text_level=blk.get("text_level"), page=pg, order_on_page=order_idx)
+            coords = _safe_bbox(blk.get("bbox") or blk.get("box") or blk.get("position"))
+            raw_box = BBox.from_xyxy(coords, CoordinateSpace.PROVIDER)
+            text = _middle_block_text(blk)
+            extra: dict[str, Any] = {"mineru_type": mtype}
+            if blk.get("type") and str(blk.get("type")).lower() not in MINERU_LABEL_MAP:
+                extra["mineru_type"] = str(blk.get("type"))
+            if subtype:
+                extra["mineru_subtype"] = subtype
+            ir_blocks.append(RawBlock(
+                block_id=f"p{pg}_b{order_idx}", page=pg, text=text, raw_label=label,
+                raw_order=order_idx, bbox=raw_box.normalize(pw, ph, clamp=True),
+                raw_bbox=raw_box, extra=extra,
+            ))
+        pages.append(RawPage(page=pg, width=pw, height=ph, blocks=tuple(ir_blocks), rotation=0))
+    return RawDocument(
+        doc_id=doc_id, provider_name="mineru", provider_version=version,
+        schema_version="2.0.0", raw_hash=compute_raw_hash(pages), pages=tuple(pages),
+        metadata={"source_format": "mineru_docvortex_middle"},
+    )
 
 
 def _is_middle_json(payload: Any) -> bool:
@@ -404,6 +493,8 @@ def normalize_mineru_payload(
     """Normalize a MinerU ``content_list.json`` or ``middle.json`` payload into L1 RawDocument."""
     if isinstance(raw_payload, RawDocument):
         return raw_payload
+    if _is_docvortex_middle(raw_payload):
+        return _normalize_docvortex_middle(raw_payload, doc_id=doc_id, provider_version=provider_version)
     if _is_middle_json(raw_payload):
         return _normalize_middle_json(raw_payload, doc_id=doc_id, provider_version=provider_version)
     if _is_content_list_json(raw_payload):
@@ -427,12 +518,16 @@ class MinerUProvider:
         provider_version: str = "2.0",
         execution_mode: ExecutionMode = ExecutionMode.PREPARSED_IMPORT,
         mineru_cmd: str = "mineru",
+        tier: str = "standard",
+        use_python_sdk: bool = True,
     ) -> None:
         self._version = provider_version
         self._mineru_cmd = mineru_cmd
+        self._tier = tier
+        self._use_python_sdk = use_python_sdk
         self._capabilities = ProviderCapabilities(
             provider_name="mineru",
-            provider_version=provider_version,
+            provider_version=f"{provider_version} ({tier})",
             execution_mode=execution_mode,
             coordinate_space=CoordinateSpace.PROVIDER,
             supports_tables=True,
@@ -462,13 +557,46 @@ class MinerUProvider:
         )
 
     def _find_mineru_json_in_dir(self, directory: Path) -> Path | None:
-        for pattern in ("*_content_list.json", "content_list.json", "*_middle.json", "middle.json"):
+        for pattern in ("*_content_list.json", "content_list.json", "*_middle.json", "middle.json", "middle_json.json", "*.json"):
             matches = sorted(directory.rglob(pattern))
             if matches:
                 return matches[0]
         return None
 
     def _run_local_mineru(self, pdf_path: Path, *, doc_id: str) -> RawDocument:
+        if self._use_python_sdk:
+            try:
+                from mineru.parser import parse
+            except ImportError:
+                parse = None
+            if parse is not None:
+                try:
+                    kwargs_sdk: dict[str, Any] = {
+                        "output_dir": tempfile.mkdtemp(prefix="pfocr_mineru_sdk_"),
+                        "tier": self._tier,
+                    }
+                    try:
+                        result = parse(str(pdf_path), **kwargs_sdk)
+                    except TypeError:
+                        # Older MinerU SDKs use backend= instead of tier=.
+                        result = parse(str(pdf_path), output_dir=kwargs_sdk["output_dir"], backend="pipeline")
+                    middle = getattr(result, "middle_json", None)
+                    if middle is None and isinstance(result, Mapping):
+                        middle = result.get("middle_json")
+                    if middle is not None:
+                        try:
+                            from mineru.render import RenderFormat, render
+                            rendered = render(middle, RenderFormat.CONTENT_LIST)
+                            if rendered:
+                                return self.normalize_to_raw_observation(rendered, doc_id=doc_id)
+                        except (ImportError, AttributeError, TypeError, ValueError):
+                            pass
+                        try:
+                            return self.normalize_to_raw_observation(middle, doc_id=doc_id)
+                        except MinerUProviderError:
+                            pass
+                except Exception as exc:
+                    raise MinerUProviderError(f"Python MinerU SDK failed: {exc}") from exc
         exe = shutil.which(self._mineru_cmd) or shutil.which("magic-pdf")
         if exe is None:
             raise MinerUProviderError(
@@ -485,8 +613,21 @@ class MinerUProvider:
             )
             if proc.returncode != 0:
                 raise MinerUProviderError(
-                    f"Local MinerU failed ({proc.returncode}): {proc.stderr[:300]}"
+                    f"Local MinerU failed ({proc.returncode}): {proc.stderr[:300]}. "
+                    "Install/upgrade MinerU and verify its local model dependencies."
                 )
+            for archive in out_dir.rglob("*.zip"):
+                try:
+                    with zipfile.ZipFile(archive) as zf:
+                        for member in zf.namelist():
+                            if Path(member).is_absolute() or ".." in Path(member).parts:
+                                continue
+                            if member.endswith(".json"):
+                                target = out_dir / "zip_extract" / member
+                                target.parent.mkdir(parents=True, exist_ok=True)
+                                target.write_bytes(zf.read(member))
+                except (OSError, zipfile.BadZipFile):
+                    continue
             json_path = self._find_mineru_json_in_dir(out_dir)
             if json_path is None:
                 raise MinerUProviderError(
@@ -502,6 +643,10 @@ class MinerUProvider:
         doc_id: str | None = None,
         **kwargs: Any,
     ) -> RawDocument:
+        config = kwargs.get("provider_config") or {}
+        self._tier = config.get("tier", self._tier)
+        self._mineru_cmd = config.get("mineru_cmd", self._mineru_cmd)
+        self._use_python_sdk = config.get("use_python_sdk", self._use_python_sdk)
         if isinstance(source, RawDocument):
             return source
         if isinstance(source, (Mapping, list, tuple)):
@@ -513,7 +658,7 @@ class MinerUProvider:
             found = self._find_mineru_json_in_dir(path)
             if found is None:
                 raise MinerUProviderError(
-                    f"No MinerU content_list.json or middle.json found in directory {path}"
+                    f"No MinerU content_list.json, middle.json, or docvortex.middle JSON found in directory {path}"
                 )
             payload = json.loads(found.read_text(encoding="utf-8"))
             return self.normalize_to_raw_observation(payload, doc_id=resolved_id)

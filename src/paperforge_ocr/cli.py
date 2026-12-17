@@ -22,6 +22,16 @@ from paperforge_ocr.storage import DocumentBundle
 
 def _print_json(data: Any) -> None:
     print(json.dumps(data, ensure_ascii=False, indent=2, sort_keys=True))
+def _provider_config(value: str) -> dict[str, Any]:
+    try:
+        config = json.loads(value)
+    except json.JSONDecodeError as exc:
+        raise argparse.ArgumentTypeError(f"invalid JSON: {exc}") from exc
+    if not isinstance(config, dict):
+        raise argparse.ArgumentTypeError("provider config must be a JSON object")
+    return config
+
+
 
 
 def _check_models_bundle() -> dict[str, Any]:
@@ -155,13 +165,20 @@ def _options_from_args(args: argparse.Namespace) -> EngineOptions:
 
 
 def _cmd_parse(args: argparse.Namespace) -> int:
+    progress = None
+    if args.progress:
+        def progress(event: str, payload: dict[str, object]) -> None:
+            print(json.dumps({"event": event, **payload}, ensure_ascii=False))
+
     res = parse_document(
         args.source,
         args.bundle,
         doc_id=args.doc_id,
         pdf_path=args.pdf,
         provider=args.provider,
+        provider_config=args.provider_config,
         options=_options_from_args(args),
+        progress=progress,
     )
     summary = _result_summary(res)
     if args.json:
@@ -284,6 +301,17 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_parse.add_argument("--doc-id", default=None, help="Override document identifier.")
     p_parse.add_argument("--provider", default="preparsed", help="OCR provider name (default: preparsed).")
+    p_parse.add_argument(
+        "--provider-config",
+        type=_provider_config,
+        default=None,
+        help="Provider configuration as a JSON object.",
+    )
+    p_parse.add_argument(
+        "--progress",
+        action="store_true",
+        help="Print provider progress events as JSONL before the summary.",
+    )
     _add_engine_flags(p_parse)
     p_parse.set_defaults(func=_cmd_parse)
 

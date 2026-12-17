@@ -15,6 +15,7 @@ from paperforge_ocr.providers.mineru import (
     MinerUProviderError,
     normalize_mineru_payload,
 )
+from paperforge_ocr.providers.mineru_api import MinerUApiProvider, MinerUApiProviderError
 from paperforge_ocr.providers.paddleocr import (
     PaddleOCRProvider,
     PaddleOCRProviderError,
@@ -25,12 +26,15 @@ from paperforge_ocr.providers.preparsed import PreParsedProvider
 
 register_provider("paddleocr", PaddleOCRProvider, aliases=("paddle",))
 register_provider("mineru", MinerUProvider, aliases=("magic-pdf",))
+register_provider("mineru-api", MinerUApiProvider, aliases=("mineru-cloud",))
 register_provider("preparsed", PreParsedProvider, aliases=("raw", "jsonl"))
 
 __all__ = [
     "ExecutionMode",
     "MinerUProvider",
     "MinerUProviderError",
+    "MinerUApiProvider",
+    "MinerUApiProviderError",
     "OCRProvider",
     "PaddleOCRProvider",
     "PaddleOCRProviderError",

@@ -30,7 +30,9 @@ REAL_PAYLOAD_KEYS = (
 )
 
 
-def test_provider_registry_and_capabilities() -> None:
+def test_provider_registry_and_capabilities(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("PADDLEOCR_ACCESS_TOKEN", raising=False)
+    monkeypatch.delenv("PADDLEOCR_API_TOKEN", raising=False)
     registered = set(list_providers())
     assert {"paddleocr", "preparsed"} <= registered
 

@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import json
+import os
+import time
 import urllib.error
 import urllib.request
 import uuid
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -33,9 +36,9 @@ def normalize_provider_state(state: str) -> ProviderStatus:
         return ProviderStatus.QUEUED
     if s == "running":
         return ProviderStatus.RUNNING
-    if s == "done":
+    if s in ("done", "complete", "completed", "success", "succeeded"):
         return ProviderStatus.DONE
-    if s in ("error", "failed"):
+    if s in ("error", "failed", "failure"):
         return ProviderStatus.FAILED
     return ProviderStatus.UNKNOWN
 
@@ -43,11 +46,20 @@ def normalize_provider_state(state: str) -> ProviderStatus:
 def extract_paddleocr_result_url(job_payload: Mapping[str, Any]) -> str | None:
     if not isinstance(job_payload, Mapping):
         return None
-    result_url = job_payload.get("resultUrl")
-    if not isinstance(result_url, Mapping):
-        return None
-    json_url = result_url.get("jsonUrl")
-    return str(json_url) if json_url else None
+    data = job_payload.get("data")
+    candidates = [job_payload]
+    if isinstance(data, Mapping):
+        candidates.insert(0, data)
+    for candidate in candidates:
+        result_url = candidate.get("resultUrl")
+        value = (
+            result_url.get("jsonUrl")
+            if isinstance(result_url, Mapping)
+            else result_url
+        ) or candidate.get("resultJsonUrl")
+        if value:
+            return str(value)
+    return None
 
 
 def iter_paddleocr_page_results(raw_payload: Any) -> Iterator[dict[str, Any]]:
@@ -234,8 +246,8 @@ class _UrllibSession:
         except urllib.error.HTTPError as exc:
             body = exc.read() if exc.fp is not None else str(exc).encode("utf-8", errors="replace")
             return _UrllibResponse(int(exc.code), body)
-        except urllib.error.URLError as exc:
-            raise PaddleOCRProviderError(f"HTTP request failed: {exc.reason}") from exc
+        except urllib.error.URLError:
+            raise
 
     def post(
         self,
@@ -273,13 +285,49 @@ class PaddleOCRTransport:
         model: str = "PaddleOCR-VL-1.6",
         optional_payload: dict[str, Any] | None = None,
         timeout: int = 120,
+        max_retries: int = 3,
+        retry_backoff_s: float = 1.0,
+        sleep: Callable[[float], None] = time.sleep,
     ) -> None:
         self._token = token
         self._job_url = job_url.rstrip("/")
         self._model = model
-        self._optional_payload = optional_payload or {}
+        # Digital-native papers must keep source PDF coordinates; orientation/unwarping/chart
+        # re-cropping causes provider-side job failures and offset boxes. Callers can override.
+        self._optional_payload = {
+            "useDocOrientationClassify": False,
+            "useDocUnwarping": False,
+            "useChartRecognition": False,
+            **dict(optional_payload or {}),
+        }
         self._timeout = timeout
+        self._max_retries = max_retries
+        self._retry_backoff_s = retry_backoff_s
+        self._sleep = sleep
         self._session: Any = None
+
+    def _request(self, method: str, url: str, **kwargs: Any) -> Any:
+        for attempt in range(self._max_retries + 1):
+            try:
+                for file_obj in (kwargs.get("files") or {}).values():
+                    if hasattr(file_obj, "seek"):
+                        file_obj.seek(0)
+                resp = getattr(self._get_session(), method)(url, **kwargs)
+            except Exception as exc:
+                try:
+                    import requests
+                    network_error = isinstance(exc, requests.RequestException)
+                except ImportError:
+                    network_error = False
+                if isinstance(exc, (urllib.error.URLError, urllib.error.HTTPError)):
+                    network_error = True
+                if not network_error or attempt == self._max_retries:
+                    raise PaddleOCRProviderError(f"HTTP request failed: {exc}") from exc
+            else:
+                if resp.status_code not in (429, 500, 502, 503, 504) or attempt == self._max_retries:
+                    return resp
+            self._sleep(self._retry_backoff_s * (2**attempt))
+        raise AssertionError("unreachable")
 
     def _get_session(self) -> Any:
         if self._session is None:
@@ -295,14 +343,14 @@ class PaddleOCRTransport:
         return {"Authorization": f"bearer {self._token}"}
 
     def submit(self, pdf_path: str | Path, batch_id: str | None = None) -> str:
-        session = self._get_session()
         with open(pdf_path, "rb") as fh:
             data: dict[str, str] = {"model": self._model}
             if self._optional_payload:
                 data["optionalPayload"] = json.dumps(self._optional_payload)
             if batch_id:
                 data["batchId"] = batch_id
-            resp = session.post(
+            resp = self._request(
+                "post",
                 self._job_url,
                 headers=self._headers(),
                 data=data,
@@ -315,24 +363,35 @@ class PaddleOCRTransport:
             )
         try:
             return str(resp.json()["data"]["jobId"])
-        except (ValueError, KeyError) as exc:
+        except (ValueError, KeyError, TypeError) as exc:
             raise PaddleOCRProviderError(f"upload response missing jobId: {resp.text[:200]}") from exc
 
     def get_job_status(self, job_id: str) -> tuple[ProviderStatus, dict[str, Any]]:
-        resp = self._get_session().get(
-            f"{self._job_url}/{job_id}", headers=self._headers(), timeout=self._timeout
+        resp = self._request(
+            "get",
+            f"{self._job_url}/{job_id}",
+            headers=self._headers(),
+            timeout=self._timeout,
         )
         if resp.status_code != 200:
             raise PaddleOCRProviderError(
                 f"job status failed ({resp.status_code}): {resp.text[:200]}"
             )
-        payload = resp.json().get("data", {})
-        return normalize_provider_state(str(payload.get("state", ""))), payload
+        try:
+            body = resp.json()
+        except (ValueError, TypeError) as exc:
+            raise PaddleOCRProviderError(f"Invalid job status JSON: {resp.text[:200]}") from exc
+        payload = body.get("data", body) if isinstance(body, Mapping) else {}
+        return normalize_provider_state(str(payload.get("state", ""))), dict(payload)
 
     def fetch_result(self, result_url: str) -> list[dict[str, Any]]:
-        resp = self._get_session().get(result_url, timeout=self._timeout)
-        resp.raise_for_status()
-        return [json.loads(line) for line in resp.text.splitlines() if line.strip()]
+        resp = self._request("get", result_url, timeout=self._timeout)
+        if resp.status_code >= 400:
+            raise PaddleOCRProviderError(f"Result fetch failed ({resp.status_code}): {resp.text[:200]}")
+        try:
+            return [json.loads(line) for line in resp.text.splitlines() if line.strip()]
+        except ValueError as exc:
+            raise PaddleOCRProviderError(f"Invalid result JSON: {resp.text[:200]}") from exc
 
 
 class PaddleOCRProvider:
@@ -342,19 +401,35 @@ class PaddleOCRProvider:
         self,
         *,
         token: str | None = None,
-        job_url: str = DEFAULT_JOB_URL,
-        model: str = "PaddleOCR-VL-1.6",
+        job_url: str | None = None,
+        model: str | None = None,
         optional_payload: dict[str, Any] | None = None,
         timeout: int = 120,
+        max_retries: int = 3,
+        retry_backoff_s: float = 1.0,
+        max_upload_mb: float = 50,
     ) -> None:
+        token = token or os.getenv("PADDLEOCR_ACCESS_TOKEN") or os.getenv("PADDLEOCR_API_TOKEN")
+        configured_url = job_url or os.getenv("PADDLEOCR_JOB_URL")
+        if not configured_url:
+            base_url = os.getenv("PADDLEOCR_BASE_URL")
+            configured_url = (
+                base_url.rstrip("/")
+                if base_url and base_url.rstrip("/").endswith("/api/v2/ocr/jobs")
+                else f"{base_url.rstrip('/')}/api/v2/ocr/jobs" if base_url else DEFAULT_JOB_URL
+            )
+        model = model or os.getenv("PADDLEOCR_MODEL") or "PaddleOCR-VL-1.6"
         self._model = model
+        self._max_upload_bytes = int(max_upload_mb * 1024 * 1024)
         self._transport = (
             PaddleOCRTransport(
                 token=token,
-                job_url=job_url,
+                job_url=configured_url,
                 model=model,
                 optional_payload=optional_payload,
                 timeout=timeout,
+                max_retries=max_retries,
+                retry_backoff_s=retry_backoff_s,
             )
             if token
             else None
@@ -397,7 +472,8 @@ class PaddleOCRProvider:
         *,
         doc_id: str | None = None,
         poll_interval_s: float = 3.0,
-        max_wait_s: float = 300.0,
+        max_wait_s: float = 600.0,
+        progress: Callable[[str, dict[str, object]], None] | None = None,
         **kwargs: Any,
     ) -> RawDocument:
         if isinstance(source, (Mapping, list, tuple)):
@@ -420,24 +496,55 @@ class PaddleOCRProvider:
 
         if suffix == ".pdf":
             if self._transport is None:
-                raise PaddleOCRProviderError(
-                    "PaddleOCRProvider requires an API token to submit a PDF remotely; "
-                    "pass a pre-parsed ocr_payload.json or configure token="
-                )
-            import time
-
+                raise PaddleOCRProviderError("PaddleOCR API token is required to submit a PDF remotely")
+            limit = kwargs.get("max_upload_mb")
+            max_bytes = int(float(limit) * 1024 * 1024) if limit is not None else self._max_upload_bytes
+            if path.stat().st_size > max_bytes:
+                raise PaddleOCRProviderError(f"PDF exceeds upload limit of {max_bytes / 1024 / 1024:g} MiB")
+            if progress:
+                progress("ocr_progress", {"provider": "paddleocr", "state": "submitted"})
             job_id = self._transport.submit(path, batch_id=kwargs.get("batch_id"))
             deadline = time.monotonic() + max_wait_s
+            previous_status = None
             while True:
                 status, job_payload = self._transport.get_job_status(job_id)
+                state = status.name.lower()
+                if status != previous_status and progress:
+                    event: dict[str, object] = {"provider": "paddleocr", "state": state, "job_id": job_id}
+                    extracted = job_payload.get("extracted_pages", job_payload.get("extract_progress"))
+                    if isinstance(extracted, Mapping):
+                        event["extracted_pages"] = extracted.get("extracted_pages", extracted.get("extractedPages", extracted.get("current")))
+                        event["total_pages"] = extracted.get("total_pages", extracted.get("totalPages", extracted.get("total")))
+                    elif extracted is not None:
+                        event["extracted_pages"] = extracted
+                    if job_payload.get("total_pages") is not None:
+                        event["total_pages"] = job_payload["total_pages"]
+                    progress("ocr_progress", event)
+                previous_status = status
                 if status == ProviderStatus.DONE:
                     url = extract_paddleocr_result_url(job_payload)
                     if not url:
-                        raise PaddleOCRProviderError("Job finished without resultUrl.jsonUrl")
+                        raise PaddleOCRProviderError("Job finished without a result URL")
+                    if progress:
+                        progress("ocr_progress", {"provider": "paddleocr", "state": "fetching", "job_id": job_id})
                     result = self._transport.fetch_result(url)
-                    return self.normalize_to_raw_observation(result, doc_id=resolved_id)
+                    document = self.normalize_to_raw_observation(result, doc_id=resolved_id)
+                    try:
+                        import pypdfium2
+                        pdf = pypdfium2.PdfDocument(str(path))
+                        page_count = len(pdf)
+                    except Exception:
+                        page_count = 0
+                    if page_count > 100:
+                        metadata = dict(document.metadata)
+                        metadata["warnings"] = [*metadata.get("warnings", []), f"PDF contains {page_count} pages; PaddleOCR supports up to 100 pages"]
+                        document = replace(document, metadata=metadata)
+                    if progress:
+                        progress("ocr_progress", {"provider": "paddleocr", "state": "done", "job_id": job_id})
+                    return document
                 if status == ProviderStatus.FAILED:
-                    raise PaddleOCRProviderError(f"Remote PaddleOCR job {job_id} failed")
+                    message = next((str(job_payload[key]) for key in ("errMsg", "errorMsg", "message", "msg") if job_payload.get(key)), "job failed")
+                    raise PaddleOCRProviderError(f"Remote PaddleOCR job {job_id} failed: {message}")
                 if time.monotonic() >= deadline:
                     raise PaddleOCRProviderError(f"Timed out waiting for job {job_id}")
                 time.sleep(poll_interval_s)

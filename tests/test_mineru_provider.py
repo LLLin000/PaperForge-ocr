@@ -198,6 +198,42 @@ def test_mineru_normalizes_content_list_and_middle_json_deterministically(tmp_pa
     assert "footer" in mid_labels
 
 
+def test_mineru_python_sdk_and_cli_zip_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import types
+    import zipfile
+
+    payload = {
+        "schema": "docvortex.middle",
+        "pages": [{"page_idx": 0, "blocks": [{"type": "text", "text": "sdk", "bbox": [1, 2, 4, 6]}]}],
+    }
+    mineru = types.ModuleType("mineru")
+    parser = types.ModuleType("mineru.parser")
+    parser.parse = lambda *args, **kwargs: {"middle_json": payload}
+    render_module = types.ModuleType("mineru.render")
+    render_module.RenderFormat = types.SimpleNamespace(CONTENT_LIST="content_list")
+    render_module.render = lambda *args: None
+    monkeypatch.setitem(sys.modules, "mineru", mineru)
+    monkeypatch.setitem(sys.modules, "mineru.parser", parser)
+    monkeypatch.setitem(sys.modules, "mineru.render", render_module)
+
+    pdf = tmp_path / "sdk.pdf"
+    pdf.write_bytes(b"%PDF")
+    provider = MinerUProvider()
+    assert provider.parse_document(pdf).pages[0].blocks[0].text == "sdk"
+
+    monkeypatch.setattr("paperforge_ocr.providers.mineru.shutil.which", lambda _: "mineru")
+    def fake_run(command: list[str], **kwargs: Any) -> Any:
+        if command[-1] == "--version":
+            return types.SimpleNamespace(stdout="MinerU 2.0", stderr="", returncode=0)
+        out_dir = Path(command[command.index("-o") + 1])
+        with zipfile.ZipFile(out_dir / "result.zip", "w") as archive:
+            archive.writestr("middle.json", json.dumps(_sample_middle_json()))
+        return types.SimpleNamespace(stdout="", stderr="", returncode=0)
+    monkeypatch.setattr("paperforge_ocr.providers.mineru.subprocess.run", fake_run)
+    provider = MinerUProvider(use_python_sdk=False)
+    assert provider.parse_document(pdf).pages[0].blocks
+
+
 def test_mineru_full_pipeline_e2e_with_pymupdf_blocked(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
