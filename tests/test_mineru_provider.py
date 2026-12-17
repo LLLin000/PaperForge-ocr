@@ -322,3 +322,22 @@ def test_mineru_full_pipeline_e2e_with_pymupdf_blocked(
 
     res2 = derive_document(bundle_dir, options=opts)
     assert res2.result_hash == res1.result_hash
+
+
+def test_local_mineru_env_scrubs_credentials(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("PADDLEOCR_ACCESS_TOKEN", "paddle-secret")
+    monkeypatch.setenv("PAPERFORGE_TRANS_API_KEY", "trans-secret")
+    monkeypatch.setenv("MINERU_API_KEY", "mineru-secret")
+    monkeypatch.setenv("OPENAI_API_KEY", "openai-secret")
+    monkeypatch.setenv("CUSTOM_TOKEN", "custom-secret")
+    monkeypatch.setenv("PATH", "keep-path")
+    env = MinerUProvider._local_mineru_env()
+    assert env["PATH"] == "keep-path"
+    for leaked in (
+        "PADDLEOCR_ACCESS_TOKEN",
+        "PAPERFORGE_TRANS_API_KEY",
+        "MINERU_API_KEY",
+        "OPENAI_API_KEY",
+        "CUSTOM_TOKEN",
+    ):
+        assert leaked not in env

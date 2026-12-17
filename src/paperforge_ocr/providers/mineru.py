@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 import tempfile
@@ -577,6 +578,20 @@ class MinerUProvider:
             return asdict(value)
         return value
 
+    @staticmethod
+    def _local_mineru_env() -> dict[str, str]:
+        """Do not inherit translation/OCR credentials into the MinerU child process."""
+        env = dict(os.environ)
+        for key in list(env):
+            upper = key.upper()
+            if (
+                upper.startswith(("PADDLEOCR_", "PAPERFORGE_TRANS_"))
+                or upper in {"OPENAI_API_KEY", "MINERU_API_KEY"}
+                or upper.endswith(("_API_KEY", "_TOKEN", "_SECRET", "_PASSWORD"))
+            ):
+                env.pop(key, None)
+        return env
+
     def _run_local_mineru(
         self, pdf_path: Path, *, doc_id: str, ocr_mode: str = "auto",
         page_range: str | None = None, cancel_event: Any = None,
@@ -611,8 +626,9 @@ class MinerUProvider:
         exe = shutil.which(self._mineru_cmd) or shutil.which("magic-pdf")
         if exe is None:
             raise MinerUProviderError(
-                f"Local MinerU executable ({self._mineru_cmd!r} / 'magic-pdf') not found on PATH; "
-                "pass a pre-parsed content_list.json or middle.json instead."
+                f"Local MinerU executable ({self._mineru_cmd!r} / 'magic-pdf') not found on PATH. "
+                "Install MinerU (`pip install 'mineru[core]'`) or choose PaddleOCR / MinerU 云端 API; "
+                "alternatively pre-parse the PDF and pass content_list.json/middle.json."
             )
         with tempfile.TemporaryDirectory(prefix="pfocr_mineru_") as tmp_dir:
             out_dir = Path(tmp_dir)
@@ -621,6 +637,7 @@ class MinerUProvider:
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
+                env=self._local_mineru_env(),
             )
             while True:
                 if cancel_event is not None and cancel_event.is_set():
