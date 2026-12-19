@@ -10,6 +10,7 @@
 - **Verify every accuracy claim with reproducible gates**: pair any behavioral change with synthetic regression tests (`tests/`) plus `ruff check src tests benchmarks ml` and `pytest -q`, and run `benchmarks/run_visual_benchmark.py` / `benchmarks/bench_diff.py --fail-on-regression` before accepting model or association changes.
 
 ## Key References
+- `docs/SDK.md` — SDK 0.1.0 external integration contract (PaperForge-sdk). Any externally visible CLI/JSON/JSONL change must update the SDK adapter, protocol docs, and tests.
 - `docs/architecture.md` — 5-layer IR (L1–L5), principles A1–A8, and Apache-2.0 `PdfiumBackend` invariants. Read before changing pipeline boundaries or IR schemas.
 - `docs/REPAIR_PLAYBOOK.md` — ML vs. deterministic guardrail boundaries and the bug→test→benchmark repair loop. Read before fixing real-paper conversion bugs or adjusting Seam 1–4 thresholds.
 - `tests/test_architecture_guards.py` — host isolation, zero-`PyMuPDF`-in-core, secret/path hygiene, and arbiter bundle SHA-256 contracts. Must stay green on every change.
