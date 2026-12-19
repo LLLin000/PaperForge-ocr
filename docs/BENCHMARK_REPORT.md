@@ -1,7 +1,7 @@
 # PaperForge-ocr Two-Track Benchmark Report / 双轨基准评测报告
 
 > **Generated**: `2026-12-05T04:04:42Z` | **Python**: `3.14.0` | **OS**: `Windows 11` (16 CPUs, 33.8 GB RAM) | **v2 PDF Backend**: `PdfiumBackend (fitz/pymupdf explicitly blocked)`
-> **Scope Note**: 本报告为 `2026-12-05` 双轨迁移一致性（Track A）、Raw OCR 增益（Track B）与 `Blind-100` 性能/延迟基线（`docs/benchmark_results.json`）。最新 `v0.1.2+`（v5 Arbiter）视觉结构分类与防吞噬实测见 [`docs/VISUAL_BENCHMARK_REPORT.md`](VISUAL_BENCHMARK_REPORT.md)。
+> **Truth-tier scope (updated 2026-12-20)**: 当前**主准确率基准**是人工 Native-PDF Gold：[`docs/VISUAL_BENCHMARK_REPORT.md`](VISUAL_BENCHMARK_REPORT.md)（100 篇 / 639 页，dev 50 / sealed 50，v1.6 vs v1.8，人工双标 22.5%）。本报告保留为 **Track A 迁移一致性 + Track B Raw OCR Lift + Blind-100 工程/性能**报告；其中 E1（v1-silver）、SoM（独立 VLM 标注）、Blind-100（工程属性）是不同真值口径，**不可与人工 Native-PDF Gold 混用或互相替代**。旧 72 篇 Dual-VLM consensus 报告已归档为历史回归套件：[`docs/archive/legacy-2026-12-10/VISUAL_BENCHMARK_REPORT_dual_vlm_v2.md`](archive/legacy-2026-12-10/VISUAL_BENCHMARK_REPORT_dual_vlm_v2.md)。
 
 本报告通过严格无泄漏（Zero Train Leakage）的双轨实证评测，回答两个核心工程问题：
 - **Track A (Migration Integrity / 迁移一致性与稳定性验证)**：独立抽离后的 `PaperForge-ocr (v2)`（Apache-2.0 `PdfiumBackend`）相比原宿主仓库 `Legacy PaperForge (v1)`（`PyMuPDF`），在未见过期刊与盲测语料上是否做到零退化、更高一致性与更高稳定性？

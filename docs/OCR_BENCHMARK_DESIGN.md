@@ -1,13 +1,12 @@
 # PaperForge-ocr Benchmark v3 Design
 
-Status: research/design draft. The existing `visual_conversion_standard_v2` score is a
-diagnostic subset, not a final benchmark standard.
+Status: **implemented as v4/v5 manual native-PDF benchmark (2026-12-20)**. Current public report: [`docs/VISUAL_BENCHMARK_REPORT.md`](VISUAL_BENCHMARK_REPORT.md). Implemented corpus: **100 papers / 639 pages**, **13,506 manual block labels → 13,065 PDF-native regions**, split **dev 50 papers / 321 pages vs sealed_holdout 50 / 318 pages** (0 known-journal overlap; 7 old `unknown_journal` placeholder papers excluded from overlap check), **22.5% blind double-annotation** (144 pages; audit agreement 99.13% / 96.41% / 97.25%, κ 0.9893 / 0.9555 / 0.9662), and paired **1.6 vs 1.8** evaluation with content CER/WER, formula/table proxies and reference-based reading order. Not yet covered: manual reading-order gold, table HTML/TEDS, formula LaTeX CDM, dedicated all-pages cross-page continuation subset. The old `visual_conversion_standard_v2` score is now archived as a historical Dual-VLM consensus regression suite, not a final benchmark standard.
 
-## 1. Why the current benchmark is not credible enough
+## 1. Why the previous benchmark was not credible enough
 
-Current `visual_conversion_standard_v2`:
+Previous `visual_conversion_standard_v2` (now archived as a historical Dual-VLM consensus regression suite):
 
-- 72 papers / 144 target pages (2 pages per paper), 65 journals.
+- 72 papers / 144 target pages (2 pages per paper), 65 journals (old v2; now archived).
 - Gold produced by dual VLM consensus (Gemini Flash Lite + Qwen3-VL-32B) on top of the
   **1.6 raw OCR block segmentation**, with 85.7% consensus and ~400 disagreement blocks.
 - 1.8 changes block segmentation, so only 53.4% of target-page block IDs match 1.6

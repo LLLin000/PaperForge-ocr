@@ -6,14 +6,13 @@
 
 ## 1. 先诚实回答：当前 Benchmark 能确保“100% 最准结构、零未识别块”吗？
 
-**不能直接这样宣称。** 目前建成的是 **36 篇 / 31 期刊 / 72 页的无偏 `V2-Consensus` 基准（`Gemini-3.5-flash-lite` + `Qwen3-VL-8B-Instruct`）+ 确定性防吞噬门禁（`I1`）**，已经能高信噪比地抓出真 bug，但它仍有 **3 个明确边界**：
-> **基线更新说明**：下文第 1 节表中的 `36 篇 / Qwen3-VL-8B` 数字为首版基线记录；当前标准视觉基准已扩至 **72 篇 / 65 期刊 / 144 页（`Qwen3-VL-32B-Instruct`）**，最新实测见 `docs/VISUAL_BENCHMARK_REPORT.md`。
+**不能直接这样宣称。** 早期基线为 **36 篇 / 31 期刊 / 72 页的 `V2-Consensus` 基准（`Gemini-3.5-flash-lite` + `Qwen3-VL-8B-Instruct`）+ 确定性防吞噬门禁（`I1`）**，用于抓结构 bug。当前**主准确率基准**已升级为 **100 篇 / 639 页人工 Native-PDF Gold（dev 50 / sealed_holdout 50，22.5% 盲标双标，1.6 vs 1.8）**，见 `docs/VISUAL_BENCHMARK_REPORT.md`；旧 72 篇 / 144 页 Dual-VLM consensus 报告已归档为历史回归套件：`docs/archive/legacy-2026-12-10/VISUAL_BENCHMARK_REPORT_dual_vlm_v2.md`。
 
 | 边界 | 实测现状 | 潜在盲区 | 补齐方法 |
 |---|---|---|---|
-| **1. VLM 分歧块尚未人工裁决** | `1,036 / 1,509` 块达成双 VLM 共识；**`473` 块（`31.35%`）存在分歧**（其中 `reference` vs `body_or_formula` 占 `113` 块、`uncertain` 占 `184` 块）；图级 `29` 共识 / `16` 分歧，表级 `12` 共识 / `14` 分歧 | 当前评测只评分 `1,036` 个共识块，分歧页的复杂边缘（多图混排、参考文献边界）尚未计入总分 | 将 VLM-B 升级为更强视觉模型（如 `Qwen3-VL-32B-Instruct`）或对 `disagreement` 块做人工快审，升级为 `H2-Adjudicated` |
-| **2. Raw-box SoM 看不到“OCR 完全漏检的框”** | SoM 是把 `canonical/blocks.raw.jsonl` 的框画到原图上让 VLM 分类；72 页中已发现 **11 个有图无字的 `ocr_raw_error` 空块** | 如果底层 OCR Provider（如 PaddleOCR）**压根没框出某个小标题、页脚或行间公式**，SoM 清单里没有这个 ID，VLM 不会凭空补框 | ① 对数字原生 PDF 接入 `PdfiumBackend` 文本层覆盖率审计（`audit_rendered_text_coverage`），对比“PDF 有字但 Markdown 没字”的段落；② 增加开放式 VLM 漏检巡检（让 VLM 检查“原图上有但没有任何 `#id` 框覆盖的标题/图表”） |
-| **3. 阅读顺序与端到端文字 CER 尚未纳入同一基准** | 当前重点测了**结构分类、防吞噬、图表关联** | 尚未对 72 页逐块标注人工阅读顺序（Pairwise Order / Kendall's τ）和公式/数字转录 CER | 后续在同一个 `visual_benchmark_corpus_v1` 上增量追加阅读顺序与 PDF 文本层对齐评测 |
+| **1. 人工双标仍有未覆盖页** | 当前 100 篇 / 639 页中 **144 页（22.5%）** 完成跨标注者盲标双标，3 轮 audit 一致率 99.13% / 96.41% / 97.25%（κ 0.9893 / 0.9555 / 0.9662） | 剩余 77.5% 页面为单标注 + 裁决，仍有少量标注者口径风险 | 在新增页面/困难页上继续扩大双标抽样，保留 disagreement 逐条裁决 |
+| **2. Native PDF 投影仍有 fallback / 未分配行** | 99,772 条原生行中 99,211 条已分配（99.44%），561 条未分配（0.56%）；13,065 个 region 中 1,494 个为 fallback（11.4%，主要是 chrome 926 与 raster figure-inner-text 429；body 仅 54） | fallback 区域仍带 OCR 框几何；未分配行可能包含隐藏层/碎片 | 对 fallback 单独报告指标；继续审计未分配行；不拿引擎拟合 fallback 几何 |
+| **3. 内容级指标仍有代理性质** | 当前 100 篇 / 639 页基准已测结构分类、防吞噬、图表关联、文本 CER/WER、公式符号与 XY-cut 阅读序参考 | 尚无人工阅读顺序 gold、表格 HTML/TEDS、公式 LaTeX CDM、专门的全页跨页子集 | 在冻结的 native gold 上增量补人工阅读序、表格 HTML、公式 LaTeX 标注 |
 
 ---
 

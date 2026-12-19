@@ -11,7 +11,14 @@ if str(BENCH_DIR) not in sys.path:
     sys.path.insert(0, str(BENCH_DIR))
 
 from gold.dual_check import evaluate_engine_against_gold  # noqa: E402
-from gold.native_eval import evaluate_native_gold, remap_result_to_native  # noqa: E402
+from gold.native_eval import (  # noqa: E402
+    compute_content_metrics,
+    evaluate_native_gold,
+    load_split_manifest,
+    normalize_content_text,
+    remap_result_to_native,
+    split_gold_records,
+)
 
 
 def _native_rec() -> dict[str, Any]:
@@ -165,6 +172,103 @@ def test_many_to_one_asset_collapse_no_old_id_leakage() -> None:
     blob = str(mapped["figures"]) + str(mapped["emitted_block_keys"])
     for old in ("'2'", "'20'", "'777'", "'999'", "'555'", "4242"):
         assert old not in blob
+
+
+def test_normalize_content_text_hyphenation_whitespace() -> None:
+    assert normalize_content_text("exam-\nple  is\r\n\r\nhere") == "example is here"
+    assert normalize_content_text("") == ""
+    assert normalize_content_text("  A  B\nC ") == "A B C"
+    assert normalize_content_text("co\u00adoperate") == "cooperate"
+
+
+def test_content_metrics_cer_wer_missing_and_exact() -> None:
+    cm = compute_content_metrics([_native_rec()], {"docA": _engine_res()})
+    ov = cm["overall"]
+    # Text-bearing regions: title, body, caption, missing heading (fig text empty).
+    assert ov["regions_total"] == 4
+    assert ov["regions_matched"] == 3
+    assert ov["regions_missing"] == 1  # r_missing heading -> CER/WER 1.0, not skipped
+    assert ov["cer_matched_micro"] == 0.0
+    assert ov["wer_matched_micro"] == 0.0
+    assert ov["cer_macro"] == 0.25  # (0+0+0+1)/4
+    assert cm["content_checks"]["heading_total"] == 1
+    assert cm["content_checks"]["heading_text_present"] == 0
+    assert cm["content_checks"]["heading_missing"] == 1
+    assert cm["content_checks"]["body_text_present"] == 1
+
+
+def test_content_metrics_formula_proxy() -> None:
+    rec = _native_rec()
+    rec["regions"][1]["text"] = "E = mc^2 ± 5%"
+    res = _engine_res()
+    res["blocks"][1]["text"] = "E = mc^2 ± 5%"
+    cm = compute_content_metrics([rec], {"docA": res})
+    fp = cm["formula_math_proxy"]
+    assert fp["gold_regions"] >= 1
+    assert fp["symbol_recall"] == 1.0
+    assert fp["symbol_precision"] == 1.0
+    assert fp["symbol_cer_micro"] == 0.0
+
+
+def test_reading_order_xy_cut_concordant_and_reversed() -> None:
+    rec = _native_rec()
+    # Two-column page: left column regions above right column in XY-cut order.
+    rec["regions"] = [
+        {"region_id": "L1", "role": "body_or_formula", "text": "left one",
+         "bbox": [50, 100, 300, 200], "old_block_ids": []},
+        {"region_id": "L2", "role": "body_or_formula", "text": "left two",
+         "bbox": [50, 220, 300, 320], "old_block_ids": []},
+        {"region_id": "R1", "role": "body_or_formula", "text": "right one",
+         "bbox": [350, 100, 600, 200], "old_block_ids": []},
+        {"region_id": "R2", "role": "body_or_formula", "text": "right two",
+         "bbox": [350, 220, 600, 320], "old_block_ids": []},
+    ]
+    rec["block_ids"] = ["L1", "L2", "R1", "R2"]
+    rec["block_labels"] = {
+        rid: {"status": "native", "role": "body_or_formula"} for rid in rec["block_ids"]
+    }
+    blocks = [
+        {"page": 1, "block_id": b, "role": "body_paragraph", "text": t,
+         "bbox": bb, "page_width": 612.0, "page_height": 792.0}
+        for b, t, bb in (
+            ("0", "left one", [50, 100, 300, 200]),
+            ("1", "left two", [50, 220, 300, 320]),
+            ("2", "right one", [350, 100, 600, 200]),
+            ("3", "right two", [350, 220, 600, 320]),
+        )
+    ]
+    good = {"status": "ok", "blocks": blocks, "figures": {"matched_figures": [], "asset_owners": {}},
+            "tables": {"tables": [], "asset_owners": {}},
+            "emitted_block_keys": [[1, "0"], [1, "1"], [1, "2"], [1, "3"]]}
+    cm = compute_content_metrics([rec], {"docA": good})
+    assert cm["reading_order"]["pages_evaluated"] == 1
+    assert cm["reading_order"]["mean_kendall_tau"] == 1.0
+    assert cm["reading_order"]["concordant_rate"] == 1.0
+    bad = dict(good, emitted_block_keys=[[1, "2"], [1, "3"], [1, "0"], [1, "1"]])
+    cm2 = compute_content_metrics([rec], {"docA": bad})
+    assert cm2["reading_order"]["mean_kendall_tau"] is not None
+    assert cm2["reading_order"]["mean_kendall_tau"] < 0.0
+
+
+def test_split_manifest_filtering_and_missing_key(tmp_path) -> None:
+    manifest = tmp_path / "split.json"
+    manifest.write_text(
+        '[{"key": "docA", "journal": "J1", "split": "dev"},'
+        ' {"key": "docB", "journal": "J2", "split": "sealed_holdout"}]',
+        encoding="utf-8",
+    )
+    meta = load_split_manifest(manifest, ["docA", "docB"])
+    assert meta["journal_overlap"] == []
+    assert meta["papers_by_split"] == {"dev": 1, "sealed_holdout": 1}
+    parts = split_gold_records([_native_rec()], meta["key_to_split"])
+    assert set(parts) == {"dev"} and len(parts["dev"]) == 1
+    # Missing gold key must fail loudly.
+    try:
+        load_split_manifest(manifest, ["docA", "docZZZ"])
+    except ValueError as exc:
+        assert "missing" in str(exc)
+    else:  # pragma: no cover
+        raise AssertionError("expected ValueError for missing split key")
 
 
 def test_include_missing_default_preserves_skip() -> None:

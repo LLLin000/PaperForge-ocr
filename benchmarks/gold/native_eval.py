@@ -442,6 +442,356 @@ def remap_result_to_native(
     return mapped_res, stats
 
 
+# ---------------------------------------------------------------------------
+# Content-level metrics (CER/WER, formula/table proxies, reading order)
+# ---------------------------------------------------------------------------
+# Normalization (documented): Unicode NFKC; soft hyphens removed; end-of-line
+# hyphenation ("exam-\nple" -> "example") rejoined; all whitespace runs
+# (incl. newlines) collapsed to single spaces; ends stripped. CER is computed
+# case-sensitively on this normalized string; WER tokens are whitespace-split
+# and lowercased. Missing/unmatched gold regions count as CER=WER=1.0.
+CONTENT_TEXT_ROLES = (
+    "paper_title", "frontmatter_meta", "heading", "figure_caption",
+    "table_caption", "body_or_formula", "reference", "callout_box",
+    "figure_inner_text", "table_asset",
+)
+PROSE_ROLES = (
+    "paper_title", "heading", "body_or_formula", "figure_caption",
+    "table_caption", "figure_inner_text", "callout_box",
+)
+_MATH_CHARS = set("=±×÷≤≥≈∑∫√^_∞αβγδλμσθφ→←⇌℃°%")
+_LATEX_CMD_RE = re.compile(r"\\[a-zA-Z]+")
+
+
+def normalize_content_text(text: Any) -> str:
+    """NFKC + dehyphenate + collapse whitespace (see module comment above)."""
+    import unicodedata
+
+    s = unicodedata.normalize("NFKC", str(text or ""))
+    s = s.replace("\u00ad", "")
+    s = re.sub(r"(\w)-\s*\n\s*", r"\1", s)
+    s = re.sub(r"\s+", " ", s)
+    return s.strip()
+
+
+def _content_tokens(normalized: str) -> list[str]:
+    return [t.lower() for t in normalized.split() if t]
+
+
+def _edit_distance_seq(a: Sequence[Any], b: Sequence[Any]) -> int:
+    """Levenshtein distance with common prefix/suffix trimming.
+
+    Uses rapidfuzz's C Levenshtein for plain strings when available;
+    falls back to a difflib-alignment distance for pathologically long
+    middles (still a valid edit alignment, marginally non-minimal).
+    """
+    try:
+        from rapidfuzz.distance import Levenshtein as _RFLev  # noqa: PLC0415
+
+        return int(_RFLev.distance(list(a), list(b))) if not isinstance(a, str) else int(_RFLev.distance(a, b))
+    except Exception:  # noqa: BLE001 - fall through to pure-Python DP
+        pass
+    a, b = list(a), list(b)
+    pre = 0
+    while pre < len(a) and pre < len(b) and a[pre] == b[pre]:
+        pre += 1
+    suf = 0
+    while suf < len(a) - pre and suf < len(b) - pre and a[len(a) - 1 - suf] == b[len(b) - 1 - suf]:
+        suf += 1
+    a_mid, b_mid = a[pre:len(a) - suf or None][: len(a) - suf] if suf else a[pre:], b[pre:len(b) - suf or None][: len(b) - suf] if suf else b[pre:]
+    if not a_mid:
+        return len(b_mid)
+    if not b_mid:
+        return len(a_mid)
+    if len(a_mid) * len(b_mid) > 4_000_000:
+        import difflib
+
+        dist = 0
+        for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(a=a_mid, b=b_mid, autojunk=False).get_opcodes():
+            if tag in ("replace", "delete"):
+                dist += i2 - i1
+            if tag in ("replace", "insert"):
+                dist += max(0, (j2 - j1) - (i2 - i1)) if tag == "replace" else (j2 - j1)
+        return dist
+    prev = list(range(len(b_mid) + 1))
+    for i, ca in enumerate(a_mid, 1):
+        cur = [i]
+        for j, cb in enumerate(b_mid, 1):
+            cur.append(min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (0 if ca == cb else 1)))
+        prev = cur
+    return prev[-1]
+
+
+def _symbol_seq(normalized: str) -> list[str]:
+    """Ordered math symbols: single MATH_CHARS plus LaTeX commands (proxy)."""
+    # Order in text: scan positions (commands as one unit).
+    positioned: list[tuple[int, str]] = []
+    idx = 0
+    while idx < len(normalized):
+        if normalized[idx] == "\\":
+            m = _LATEX_CMD_RE.match(normalized, idx)
+            if m:
+                positioned.append((idx, m.group(0)))
+                idx = m.end()
+                continue
+        if normalized[idx] in _MATH_CHARS:
+            positioned.append((idx, normalized[idx]))
+        idx += 1
+    return [s for _, s in sorted(positioned)]
+
+
+def _empty_content_agg() -> dict[str, Any]:
+    return {
+        "regions_total": 0, "regions_matched": 0, "regions_missing": 0,
+        "char_ref": 0, "char_edits": 0, "word_ref": 0, "word_edits": 0,
+        "cer_sum": 0.0, "wer_sum": 0.0,
+        "matched_char_ref": 0, "matched_char_edits": 0,
+        "matched_word_ref": 0, "matched_word_edits": 0,
+        "matched_cer_sum": 0.0, "matched_wer_sum": 0.0,
+    }
+
+
+def _finalize_content_agg(agg: Mapping[str, Any]) -> dict[str, Any]:
+    n = int(agg.get("regions_total") or 0)
+    nm = int(agg.get("regions_matched") or 0)
+    out = dict(agg)
+    out["cer_micro"] = round(agg["char_edits"] / agg["char_ref"], 4) if agg.get("char_ref") else None
+    out["wer_micro"] = round(agg["word_edits"] / agg["word_ref"], 4) if agg.get("word_ref") else None
+    out["cer_macro"] = round(agg["cer_sum"] / n, 4) if n else None
+    out["wer_macro"] = round(agg["wer_sum"] / n, 4) if n else None
+    out["cer_matched_micro"] = round(agg["matched_char_edits"] / agg["matched_char_ref"], 4) if agg.get("matched_char_ref") else None
+    out["wer_matched_micro"] = round(agg["matched_word_edits"] / agg["matched_word_ref"], 4) if agg.get("matched_word_ref") else None
+    out["cer_matched_macro"] = round(agg["matched_cer_sum"] / nm, 4) if nm else None
+    out["wer_matched_macro"] = round(agg["matched_wer_sum"] / nm, 4) if nm else None
+    out["text_coverage"] = round(nm / n, 4) if n else None
+    return out
+
+
+def compute_content_metrics(
+    gold_records: Sequence[Mapping[str, Any]],
+    results_by_key: Mapping[str, Mapping[str, Any]],
+) -> dict[str, Any]:
+    """CER/WER + formula/table proxies + XY-cut reading order vs native gold.
+
+    Gold text = native region ``text``; engine text = mapped engine block
+    ``text`` (1:1 role match; missing placeholders count CER=WER=1.0).
+    Formula/table numbers are proxies (no full LaTeX CDM / TEDS exists in
+    this gold). Reading order is reference-based (XY-cut over gold native
+    bboxes), not manual reading-order gold.
+    """
+    from gold.reading_order_eval import _tau_and_counts, _xy_cut_order  # noqa: PLC2701
+
+    gold_by_key: dict[str, list[Mapping[str, Any]]] = defaultdict(list)
+    for rec in gold_records:
+        gold_by_key[str(rec.get("key") or "")].append(rec)
+
+    overall = _empty_content_agg()
+    per_role: dict[str, dict[str, Any]] = {}
+    formula = {"gold_regions": 0, "sym_gold": 0, "sym_pred": 0, "sym_tp": 0, "sym_edits": 0, "sym_ref": 0}
+    checks = {
+        "heading_total": 0, "heading_text_present": 0, "heading_missing": 0,
+        "body_total": 0, "body_text_present": 0, "body_missing": 0,
+        "text_regions_total": 0, "text_regions_engine_nonempty": 0,
+    }
+    ro_taus: list[float] = []
+    ro_conc = ro_disc = ro_pages = 0
+
+    for key, recs in gold_by_key.items():
+        res = results_by_key.get(key)
+        mapped: dict[str, Any] = {}
+        if res and str(res.get("status") or "") == "ok":
+            mapped, _stats = remap_result_to_native(res, list(recs))
+        blocks_by_pr: dict[tuple[int, str], Mapping[str, Any]] = {}
+        for b in mapped.get("blocks") or ():
+            if isinstance(b, Mapping):
+                blocks_by_pr[(int(b.get("page") or 0), str(b.get("block_id") or ""))] = b
+        emitted = mapped.get("emitted_block_keys") or []
+
+        for rec in recs:
+            pg = int(rec.get("page") or 0)
+            regions = _regions_of(rec)
+            # Reading order: XY-cut reference over gold prose bboxes.
+            prose_items: list[tuple[str, tuple[float, float, float, float]]] = []
+            gold_role_by_id: dict[str, str] = {}
+            for region in regions:
+                rid = str(region.get("region_id") or "")
+                role = str(region.get("role") or "")
+                gold_role_by_id[rid] = role
+                if role in PROSE_ROLES:
+                    bb = _bbox(region.get("bbox") or region.get("region_bbox"))
+                    if rid and bb is not None:
+                        prose_items.append((rid, (bb[0], bb[1], bb[2], bb[3])))
+            if len(prose_items) >= 2:
+                ref_order = _xy_cut_order(list(prose_items))
+                emitted_prose: list[str] = []
+                for item in emitted:
+                    if isinstance(item, Sequence) and not isinstance(item, (str, bytes)) and len(item) >= 2:
+                        if int(item[0] or 0) == pg and gold_role_by_id.get(str(item[1])) in PROSE_ROLES:
+                            if str(item[1]) not in emitted_prose:
+                                emitted_prose.append(str(item[1]))
+                tau, conc, disc = _tau_and_counts(emitted_prose, ref_order)
+                if tau is not None:
+                    ro_taus.append(float(tau))
+                    ro_conc += conc
+                    ro_disc += disc
+                    ro_pages += 1
+
+            for region in regions:
+                role = str(region.get("role") or "")
+                if role not in CONTENT_TEXT_ROLES:
+                    continue
+                gold_norm = normalize_content_text(region.get("text"))
+                if not gold_norm:
+                    continue
+                rid = str(region.get("region_id") or "")
+                blk = blocks_by_pr.get((pg, rid))
+                is_missing = blk is None or str(blk.get("role") or "") == MISSING_ROLE
+                eng_norm = "" if is_missing else normalize_content_text(blk.get("text"))
+                gold_tokens = _content_tokens(gold_norm)
+                eng_tokens = _content_tokens(eng_norm)
+                if is_missing or not eng_norm:
+                    if is_missing:
+                        c_edits, w_edits = len(gold_norm), len(gold_tokens)
+                        cer = wer = 1.0
+                    else:
+                        c_edits, w_edits = len(gold_norm), len(gold_tokens)
+                        cer = wer = 1.0
+                else:
+                    c_edits = _edit_distance_seq(gold_norm, eng_norm)
+                    w_edits = _edit_distance_seq(gold_tokens, eng_tokens)
+                    cer = c_edits / max(1, len(gold_norm))
+                    wer = w_edits / max(1, len(gold_tokens))
+                for agg in (overall, per_role.setdefault(role, _empty_content_agg())):
+                    agg["regions_total"] += 1
+                    agg["char_ref"] += len(gold_norm)
+                    agg["char_edits"] += c_edits
+                    agg["word_ref"] += len(gold_tokens)
+                    agg["word_edits"] += w_edits
+                    agg["cer_sum"] += cer
+                    agg["wer_sum"] += wer
+                    if not is_missing:
+                        agg["regions_matched"] += 1
+                        agg["matched_char_ref"] += len(gold_norm)
+                        agg["matched_char_edits"] += c_edits
+                        agg["matched_word_ref"] += len(gold_tokens)
+                        agg["matched_word_edits"] += w_edits
+                        agg["matched_cer_sum"] += cer
+                        agg["matched_wer_sum"] += wer
+                    else:
+                        agg["regions_missing"] += 1
+                checks["text_regions_total"] += 1
+                if eng_norm:
+                    checks["text_regions_engine_nonempty"] += 1
+                if role == "heading":
+                    checks["heading_total"] += 1
+                    checks["heading_text_present"] += 1 if eng_norm else 0
+                    checks["heading_missing"] += 1 if is_missing else 0
+                if role == "body_or_formula":
+                    checks["body_total"] += 1
+                    checks["body_text_present"] += 1 if eng_norm else 0
+                    checks["body_missing"] += 1 if is_missing else 0
+                # Formula proxy subset (gold or engine carries math signals).
+                if _symbol_seq(gold_norm) or _symbol_seq(eng_norm):
+                    g_syms, e_syms = _symbol_seq(gold_norm), _symbol_seq(eng_norm)
+                    formula["gold_regions"] += 1
+                    formula["sym_gold"] += len(g_syms)
+                    formula["sym_pred"] += len(e_syms)
+                    gc, ec = Counter(g_syms), Counter(e_syms)
+                    formula["sym_tp"] += sum(min(gc[s], ec[s]) for s in gc.keys() & ec.keys())
+                    formula["sym_ref"] += len(g_syms)
+                    formula["sym_edits"] += _edit_distance_seq(g_syms, e_syms) if g_syms else len(e_syms)
+
+    total_pairs = ro_conc + ro_disc
+    fp = formula["sym_tp"]
+    f_prec = fp / formula["sym_pred"] if formula["sym_pred"] else None
+    f_rec = fp / formula["sym_gold"] if formula["sym_gold"] else None
+    f_f1 = (2 * f_prec * f_rec / (f_prec + f_rec)) if (f_prec is not None and f_rec is not None and (f_prec + f_rec) > 0) else None
+    table_agg = per_role.get("table_asset") or _empty_content_agg()
+    return {
+        "normalization": "NFKC; soft-hyphen removed; EOL hyphenation rejoined; whitespace collapsed; CER case-sensitive, WER tokens lowercased; missing=CER/WER 1.0",
+        "roles_included": list(CONTENT_TEXT_ROLES),
+        "overall": _finalize_content_agg(overall),
+        "per_role": {r: _finalize_content_agg(a) for r, a in sorted(per_role.items())},
+        "formula_math_proxy": {
+            "note": "PROXY: math-symbol multiset P/R/F1 + symbol CER (not full LaTeX CDM)",
+            "gold_regions": formula["gold_regions"],
+            "symbol_precision": round(f_prec, 4) if f_prec is not None else None,
+            "symbol_recall": round(f_rec, 4) if f_rec is not None else None,
+            "symbol_f1": round(f_f1, 4) if f_f1 is not None else None,
+            "symbol_cer_micro": round(formula["sym_edits"] / formula["sym_ref"], 4) if formula["sym_ref"] else None,
+            "sym_gold": formula["sym_gold"], "sym_pred": formula["sym_pred"], "sym_tp": fp,
+        },
+        "table_text_proxy": {
+            "note": "PROXY: table_asset region text CER/WER (no HTML/TEDS in gold)",
+            **_finalize_content_agg(table_agg),
+        },
+        "reading_order": {
+            "note": "Reference-based: emitted prose order vs XY-cut over GOLD native bboxes (not manual RO gold)",
+            "pages_evaluated": ro_pages,
+            "mean_kendall_tau": round(sum(ro_taus) / len(ro_taus), 4) if ro_taus else None,
+            "concordant_pairs": ro_conc, "discordant_pairs": ro_disc,
+            "concordant_rate": round(ro_conc / total_pairs, 4) if total_pairs else None,
+            "prose_roles": list(PROSE_ROLES),
+        },
+        "content_checks": checks,
+    }
+
+
+_SPLIT_ALIASES = {"dev": "dev", "sealed_holdout": "sealed_holdout", "holdout": "sealed_holdout", "sealed": "sealed_holdout", "test": "sealed_holdout"}
+
+
+def load_split_manifest(path: Path, gold_keys: Sequence[str]) -> dict[str, Any]:
+    """Load split manifest; fail if any gold key is missing. Returns mapping+meta."""
+    raw = json.loads(Path(path).read_text(encoding="utf-8"))
+    entries: Any = raw.get("papers") if isinstance(raw, Mapping) else raw
+    if isinstance(entries, Mapping):
+        entries = [{"key": k, **(v if isinstance(v, Mapping) else {})} for k, v in entries.items()]
+    key_to_split: dict[str, str] = {}
+    key_to_journal: dict[str, str] = {}
+    for e in entries or ():
+        if not isinstance(e, Mapping):
+            continue
+        k = str(e.get("key") or e.get("paper_key") or e.get("id") or "")
+        sp = _SPLIT_ALIASES.get(str(e.get("split") or "").strip().lower())
+        if not k or sp is None:
+            continue
+        key_to_split[k] = sp
+        key_to_journal[k] = str(e.get("journal") or "")
+    missing = sorted(set(str(k) for k in gold_keys) - set(key_to_split))
+    if missing:
+        raise ValueError(
+            f"split manifest {path} missing {len(missing)} gold keys (e.g. {missing[:5]}); refusing to evaluate"
+        )
+    by_split_keys: dict[str, list[str]] = defaultdict(list)
+    for k, sp in key_to_split.items():
+        by_split_keys[sp].append(k)
+    # Placeholder journal identities (empty / unknown_journal) carry no usable
+    # journal identity and are excluded from the overlap metric.
+    _placeholder_journals = {"", "unknown_journal", "unknown"}
+    journals = {sp: sorted({key_to_journal[k] for k in ks if key_to_journal.get(k) not in _placeholder_journals}) for sp, ks in by_split_keys.items()}
+    overlap = sorted(set(journals.get("dev", [])) & set(journals.get("sealed_holdout", [])))
+    return {
+        "key_to_split": key_to_split,
+        "key_to_journal": key_to_journal,
+        "by_split": dict(by_split_keys),
+        "journals_by_split": journals,
+        "journal_overlap": overlap,
+        "papers_by_split": {sp: len(ks) for sp, ks in by_split_keys.items()},
+    }
+
+
+def split_gold_records(
+    gold_records: Sequence[Mapping[str, Any]],
+    key_to_split: Mapping[str, str],
+) -> dict[str, list[dict[str, Any]]]:
+    out: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for rec in gold_records:
+        sp = key_to_split.get(str(rec.get("key") or ""))
+        if sp:
+            out[sp].append(dict(rec))
+    return dict(out)
+
+
 def _normalize_gold_records(
     gold_records: Sequence[Mapping[str, Any]],
 ) -> list[dict[str, Any]]:
@@ -639,22 +989,43 @@ def _paired_delta(v16: Mapping[str, Any], v18: Mapping[str, Any]) -> dict[str, A
 def _eval_variant(
     gold_records: list[dict[str, Any]],
     run: Mapping[str, Any],
+    split_map: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     results_by_key = run.get("results_by_key") or {}
+    print("[native-eval] scoring overall...", flush=True)
     overall = evaluate_native_gold(gold_records, results_by_key)
+    print("[native-eval] scoring strata...", flush=True)
     by_stratum: dict[str, Any] = {}
     grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for rec in gold_records:
         grouped[str(rec.get("stratum") or "unknown")].append(rec)
     for stratum, recs in sorted(grouped.items()):
         by_stratum[stratum] = evaluate_native_gold(recs, results_by_key)
-    return {
+    print("[native-eval] scoring content metrics (overall)...", flush=True)
+    out: dict[str, Any] = {
         "overall": overall,
         "by_stratum": by_stratum,
         "papers_ok": sum(1 for v in results_by_key.values() if (v or {}).get("status") == "ok"),
         "papers_error": dict(run.get("errors") or {}),
         "runtime_s": run.get("runtime_s"),
+        "content_metrics": compute_content_metrics(gold_records, results_by_key),
     }
+    if split_map:
+        print("[native-eval] scoring splits...", flush=True)
+        split_recs = split_gold_records(gold_records, split_map)
+        by_split: dict[str, Any] = {}
+        for sp in ("dev", "sealed_holdout"):
+            recs = split_recs.get(sp) or []
+            if not recs:
+                continue
+            by_split[sp] = {
+                "papers": len({str(r.get("key") or "") for r in recs}),
+                "pages": len(recs),
+                "evaluation": evaluate_native_gold(recs, results_by_key),
+                "content_metrics": compute_content_metrics(recs, results_by_key),
+            }
+        out["by_split"] = by_split
+    return out
 
 
 def _render_md(report: Mapping[str, Any]) -> str:
@@ -665,6 +1036,52 @@ def _render_md(report: Mapping[str, Any]) -> str:
         f"- Runtime (s): `{report.get('runtime_s')}`",
         "",
     ]
+    splits = report.get("splits") or {}
+    if splits:
+        lines.extend([
+            "## Splits",
+            "",
+            f"- Manifest: `{report.get('split_manifest')}`",
+            f"- Papers by split: `{splits.get('papers_by_split')}`; pages by split: `{splits.get('pages_by_split')}`",
+            f"- Journals by split: `{splits.get('journals_by_split')}`",
+            f"- Journal overlap (dev ∩ sealed_holdout): `{splits.get('journal_overlap')}`",
+            "",
+        ])
+
+    def _content_section(cm: Mapping[str, Any]) -> None:
+        o = cm.get("overall") or {}
+        lines.extend([
+            f"- Content normalization: {cm.get('normalization')}",
+            f"- Content overall: regions `{o.get('regions_total')}` matched `{o.get('regions_matched')}` "
+            f"missing `{o.get('regions_missing')}` coverage `{o.get('text_coverage')}`; "
+            f"CER micro `{o.get('cer_micro')}` macro `{o.get('cer_macro')}` (matched-only micro `{o.get('cer_matched_micro')}` macro `{o.get('cer_matched_macro')}`); "
+            f"WER micro `{o.get('wer_micro')}` macro `{o.get('wer_macro')}` (matched-only micro `{o.get('wer_matched_micro')}` macro `{o.get('wer_matched_macro')}`)",
+            "",
+            "| Content role | Regions | CER micro | WER micro | CER macro | WER macro | Coverage |",
+            "|---|---|---|---|---|---|---|",
+        ])
+        for role, vals in sorted((cm.get("per_role") or {}).items()):
+            lines.append(
+                f"| {role} | {vals.get('regions_total')} | {vals.get('cer_micro')} | {vals.get('wer_micro')} "
+                f"| {vals.get('cer_macro')} | {vals.get('wer_macro')} | {vals.get('text_coverage')} |"
+            )
+        fp = cm.get("formula_math_proxy") or {}
+        tp = cm.get("table_text_proxy") or {}
+        ro = cm.get("reading_order") or {}
+        ck = cm.get("content_checks") or {}
+        lines.extend([
+            "",
+            f"- Formula proxy ({fp.get('note')}): gold_regions `{fp.get('gold_regions')}` "
+            f"symbol P/R/F1 `{fp.get('symbol_precision')}`/`{fp.get('symbol_recall')}`/`{fp.get('symbol_f1')}` "
+            f"symbol CER `{fp.get('symbol_cer_micro')}` (gold/pred/tp `{fp.get('sym_gold')}`/`{fp.get('sym_pred')}`/`{fp.get('sym_tp')}`)",
+            f"- Table proxy ({tp.get('note')}): regions `{tp.get('regions_total')}` CER micro `{tp.get('cer_micro')}` macro `{tp.get('cer_macro')}`; WER micro `{tp.get('wer_micro')}` macro `{tp.get('wer_macro')}`",
+            f"- Reading order ({ro.get('note')}): pages `{ro.get('pages_evaluated')}` mean Kendall tau `{ro.get('mean_kendall_tau')}` "
+            f"concordant rate `{ro.get('concordant_rate')}` (concordant `{ro.get('concordant_pairs')}` / discordant `{ro.get('discordant_pairs')}`)",
+            f"- Content checks: heading present `{ck.get('heading_text_present')}/{ck.get('heading_total')}` (missing `{ck.get('heading_missing')}`); "
+            f"body present `{ck.get('body_text_present')}/{ck.get('body_total')}` (missing `{ck.get('body_missing')}`); "
+            f"text regions engine-nonempty `{ck.get('text_regions_engine_nonempty')}/{ck.get('text_regions_total')}`",
+            "",
+        ])
 
     def _section(name: str, v: Mapping[str, Any]) -> None:
         o = v.get("overall") or {}
@@ -709,6 +1126,36 @@ def _render_md(report: Mapping[str, Any]) -> str:
                 f"| {(sv.get('body_survival') or {}).get('recall')} | {sv.get('pages_evaluated')} |"
             )
         lines.append("")
+        # Split tables + content metrics for this variant.
+        for sp, sv in sorted((v.get("by_split") or {}).items()):
+            ev = sv.get("evaluation") or {}
+            sm = ev.get("native_mapping") or {}
+            hs2, bs2 = ev.get("heading_survival") or {}, ev.get("body_survival") or {}
+            ch2 = ev.get("independent_chrome_suppression") or {}
+            lines.extend([
+                f"### Split `{sp}` (papers `{sv.get('papers')}`, pages `{sv.get('pages')}`)",
+                "",
+                f"- Macro-F1: `{ev.get('macro_f1')}`; heading R `{hs2.get('recall')}` ({hs2.get('survived')}/{hs2.get('total')}); "
+                f"body R `{bs2.get('recall')}` ({bs2.get('survived')}/{bs2.get('total')}); chrome `{ch2.get('suppression_rate')}`",
+                f"- Mapping: matched `{sm.get('blocks_matched')}`/`{sm.get('gold_regions')}` rate `{sm.get('match_rate')}`, missing `{sm.get('missing_regions')}`, extra `{sm.get('extra_blocks')}`",
+                "",
+                "| Role | P | R | F1 | TP | FP | FN |",
+                "|---|---|---|---|---|---|---|",
+            ])
+            for role, vals in sorted((ev.get("per_class") or {}).items()):
+                lines.append(
+                    f"| {role} | {vals.get('precision')} | {vals.get('recall')} | {vals.get('f1')} "
+                    f"| {vals.get('tp')} | {vals.get('fp')} | {vals.get('fn')} |"
+                )
+            lines.extend(["", "| Object metric | P | R | F1 |", "|---|---|---|---|"])
+            for oname, vals in sorted((ev.get("visual_objects") or {}).items()):
+                lines.append(f"| {oname} | {vals.get('precision')} | {vals.get('recall')} | {vals.get('f1')} |")
+            lines.append("")
+            _content_section(sv.get("content_metrics") or {})
+        if v.get("content_metrics"):
+            lines.append("### Content metrics (overall)")
+            lines.append("")
+            _content_section(v["content_metrics"])
 
     for name in ("1.6", "1.8"):
         if name in (report.get("variants") or {}):
@@ -748,6 +1195,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--vault-16", type=Path, default=Path("D:/L/OB/Literature-hub/.paperforge/ocr"))
     p.add_argument("--vault-18", type=Path, default=Path("D:/L/AI/PaperForge-trans/target/pocr18_vault"))
     p.add_argument("--only-18", action="store_true", help="Skip the 1.6 variant.")
+    p.add_argument("--split-json", type=Path, default=None,
+                   help="Split manifest (papers key/journal/split); fails if any gold key missing.")
+    p.add_argument("--report-stem", default="native_eval_report",
+                   help="Report file stem (e.g. native_eval_report_v5).")
     return p
 
 
@@ -758,6 +1209,24 @@ def main(argv: list[str] | None = None) -> int:
 
     gold_records = _read_jsonl(args.gold)
     keys = sorted({str(r.get("key") or "") for r in gold_records if r.get("key")})
+    split_meta: dict[str, Any] | None = None
+    split_map: dict[str, str] | None = None
+    if args.split_json:
+        try:
+            split_meta = load_split_manifest(args.split_json, keys)
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            print(f"ERROR: split manifest unusable: {exc}")
+            return 2
+        split_map = split_meta["key_to_split"]
+        pages_by_split = {
+            sp: sum(1 for r in gold_records if split_map.get(str(r.get("key") or "")) == sp)
+            for sp in split_meta["papers_by_split"]
+        }
+        split_meta["pages_by_split"] = pages_by_split
+        print(
+            f"[native-eval] splits: papers={split_meta['papers_by_split']} pages={pages_by_split} "
+            f"journal_overlap={split_meta['journal_overlap']}"
+        )
     db_map = build_db_pdf_map(args.db_path) if args.db_path else {}
 
     variants: dict[str, Any] = {}
@@ -771,7 +1240,7 @@ def main(argv: list[str] | None = None) -> int:
             db_map=db_map,
             keys=keys,
         )
-        variants[name] = _eval_variant(gold_records, run)
+        variants[name] = _eval_variant(gold_records, run, split_map=split_map)
 
     report: dict[str, Any] = {
         "gold": str(args.gold),
@@ -781,17 +1250,19 @@ def main(argv: list[str] | None = None) -> int:
         "vault_18": str(args.vault_18),
         "variants": variants,
         "runtime_s": round(time.time() - t_start, 1),
+        "split_manifest": str(args.split_json) if args.split_json else None,
+        "splits": split_meta,
     }
     if "1.6" in variants and "1.8" in variants:
         report["paired_delta"] = _paired_delta(variants["1.6"], variants["1.8"])
 
     args.out.mkdir(parents=True, exist_ok=True)
-    (args.out / "native_eval_report.json").write_text(
+    (args.out / f"{args.report_stem}.json").write_text(
         json.dumps(report, indent=2, ensure_ascii=False, default=str) + "\n", encoding="utf-8"
     )
-    (args.out / "native_eval_report.md").write_text(_render_md(report), encoding="utf-8")
+    (args.out / f"{args.report_stem}.md").write_text(_render_md(report), encoding="utf-8")
     print(
-        f"Wrote {args.out / 'native_eval_report.json'} and native_eval_report.md "
+        f"Wrote {args.out / f'{args.report_stem}.json'} and {args.report_stem}.md "
         f"in {report['runtime_s']}s"
     )
     return 0
