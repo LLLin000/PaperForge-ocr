@@ -492,6 +492,7 @@ def evaluate_engine_against_gold(
     *,
     gold_records: Sequence[Mapping[str, Any]],
     results_by_key: Mapping[str, Mapping[str, Any]],
+    include_missing: bool = False,
 ) -> dict[str, Any]:
     """Evaluate PaperForge-ocr outputs against V2-Consensus / H2 gold records."""
     gold_eval_roles = [r for r in GOLD_ROLES if r not in {"uncertain", "duplicate_ghost_box"}]
@@ -571,7 +572,14 @@ def evaluate_engine_against_gold(
                 continue
             blk = by_id.get(str(bid))
             if blk is None:
-                continue
+                if not include_missing:
+                    continue
+                blk = {
+                    "page": pg,
+                    "block_id": str(bid),
+                    "role": "__missing__",
+                    "render_default": False,
+                }
             pred_role = map_engine_role_to_gold(str(blk.get("role") or ""))
             if is_legacy_v20 and pred_role == "callout_box":
                 pred_role = "other"
