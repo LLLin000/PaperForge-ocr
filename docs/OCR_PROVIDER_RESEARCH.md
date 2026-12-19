@@ -23,7 +23,7 @@ Provider 的唯一契约是 `OCRProvider.parse_document() -> RawDocument`（`src
 
 | 位置 | 事实 |
 |---|---|
-| `providers/paddleocr.py` | 已实现 PaddleOCR 官方异步托管 API：`POST /api/v2/ocr/jobs`（multipart 上传 PDF）→ 轮询 `GET /api/v2/ocr/jobs/{jobId}` → 读取 `resultUrl.jsonUrl` JSONL → `normalize_paddleocr_payload()`。默认模型 `PaddleOCR-VL-1.6`，默认在 `optionalPayload` 关闭 `useDocOrientationClassify` / `useDocUnwarping` / `useChartRecognition`（数字原生 PDF 保持源坐标；可用 provider 配置覆盖）。 |
+| `providers/paddleocr.py` | 已实现 PaddleOCR 官方异步托管 API：`POST /api/v2/ocr/jobs`（multipart 上传 PDF）→ 轮询 `GET /api/v2/ocr/jobs/{jobId}` → 读取 `resultUrl.jsonUrl` JSONL → `normalize_paddleocr_payload()`。默认模型 `PaddleOCR-VL-1.8`，默认在 `optionalPayload` 关闭 `useDocOrientationClassify` / `useDocUnwarping` / `useChartRecognition`（数字原生 PDF 保持源坐标；可用 provider 配置覆盖）。 |
 | `providers/mineru.py` | 已实现 `content_list.json`、legacy `middle.json`、4.x `docvortex.middle` 归一化；优先尝试 MinerU Python SDK（`tier`，旧版回退 `backend`），否则回退 CLI 并支持解压输出 zip。4.x block 缺 bbox 时明确报错，不生成假坐标。 |
 | `providers/mineru_api.py` | 已实现 MinerU 云端精准 API v4 provider（`mineru-api` / `mineru-cloud`）：批量上传、轮询、下载 zip、路径穿越防护、复用 MinerU normalizer；需要 `MINERU_API_KEY`。 |
 | `providers/preparsed.py` | 离线导入 raw JSON/JSONL；不是 OCR 厂商。 |
@@ -38,7 +38,7 @@ Provider 的唯一契约是 `OCRProvider.parse_document() -> RawDocument`（`src
 
 - **OCR 任务**：`PP-OCRv5`、`PP-OCRv6`（官方 SDK 3.8.0 文档；CLI 还列出 `PP-OCRv5-latin`）。输出是 `prunedResult`（检测/识别框和文本），**不是**完整文档版面结构。
 - **文档解析任务**：`PP-StructureV3`、`PaddleOCR-VL`、`PaddleOCR-VL-1.5`、`PaddleOCR-VL-1.6`（官方 SDK 3.8.0 / CLI 列表）。第三方实测站点与官方 AI Studio 页面还出现了 `PaddleOCR-VL-1.8`、`PP-StructureV4`（服务端/自托管 3.8.0 默认 VLM 为 VL-1.8）；**客户端 SDK 的 Model 枚举截至 3.8.0 仍以 VL-1.6 为文档解析默认**。
-- 对 PaperForge-ocr：论文版面精修应使用**文档解析任务**（`PaddleOCR-VL-*` 或 `PP-StructureV3`），不要用纯 OCR 任务；当前默认 `PaddleOCR-VL-1.6` 与官方 SDK 文档解析默认一致。
+- 对 PaperForge-ocr：论文版面精修应使用**文档解析任务**（`PaddleOCR-VL-*` 或 `PP-StructureV3`），不要用纯 OCR 任务；当前默认 `PaddleOCR-VL-1.8`（1.6 已从服务端下线）；历史 benchmark 中 1.6 的结果仅保留作对照。
 
 ### 3.2 接入方式与时序
 

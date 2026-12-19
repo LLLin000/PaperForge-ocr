@@ -25,6 +25,7 @@ from paperforge_ocr.providers.base import (
 )
 
 DEFAULT_JOB_URL = "https://paddleocr.aistudio-app.com/api/v2/ocr/jobs"
+DEFAULT_MODEL = "PaddleOCR-VL-1.8"
 
 
 class PaddleOCRProviderError(Exception):
@@ -105,7 +106,7 @@ def normalize_paddleocr_payload(
     *,
     doc_id: str,
     provider_name: str = "paddleocr",
-    provider_version: str = "1.6",
+    provider_version: str = DEFAULT_MODEL,
 ) -> RawDocument:
     """Normalize any PaddleOCR layoutParsingResults payload into immutable L1 RawDocument."""
     raw_pages: list[RawPage] = []
@@ -283,7 +284,7 @@ class PaddleOCRTransport:
         self,
         token: str,
         job_url: str = DEFAULT_JOB_URL,
-        model: str = "PaddleOCR-VL-1.6",
+        model: str = DEFAULT_MODEL,
         optional_payload: dict[str, Any] | None = None,
         timeout: int = 120,
         max_retries: int = 3,
@@ -441,7 +442,7 @@ class PaddleOCRProvider:
                 if base_url and base_url.rstrip("/").endswith("/api/v2/ocr/jobs")
                 else f"{base_url.rstrip('/')}/api/v2/ocr/jobs" if base_url else DEFAULT_JOB_URL
             )
-        model = model or os.getenv("PADDLEOCR_MODEL") or "PaddleOCR-VL-1.6"
+        model = model or os.getenv("PADDLEOCR_MODEL") or DEFAULT_MODEL
         self._model = model
         self._max_upload_bytes = int(max_upload_mb * 1024 * 1024)
         self._poll_interval_s = poll_interval_s
