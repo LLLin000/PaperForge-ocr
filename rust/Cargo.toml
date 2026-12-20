@@ -4,6 +4,7 @@ members = [
     "crates/paperforge-ocr-ir",
     "crates/paperforge-ocr-core",
     "crates/paperforge-ocr-layout",
+    "crates/paperforge-ocr-evidence",
     "crates/paperforge-ocr-cli",
 ]
 
@@ -15,6 +16,7 @@ authors = ["PaperForge-ocr Contributors"]
 
 [workspace.dependencies]
 hex = "0.4"
+libloading = "0.8"
 regex = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -24,6 +26,7 @@ thiserror = "2"
 paperforge-ocr-ir = { path = "crates/paperforge-ocr-ir" }
 paperforge-ocr-core = { path = "crates/paperforge-ocr-core" }
 paperforge-ocr-layout = { path = "crates/paperforge-ocr-layout" }
+paperforge-ocr-evidence = { path = "crates/paperforge-ocr-evidence" }
 
 [profile.release]
 lto = "thin"

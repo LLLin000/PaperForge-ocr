@@ -355,7 +355,9 @@ def test_rs_version_and_doctor() -> None:
     doc = _run_rs(bin_path, "doctor", "--json")
     payload = json.loads(doc.stdout)
     assert payload["binary"] == "paperforge-ocr-rs"
-    assert payload["phase"] == "R0"
+    assert payload["phase"] == "R1"
+    assert isinstance(payload["pdfium_available"], bool)
+    assert "paperforge-ocr-evidence" in payload["crates"]
     assert payload["result_hash_artifacts"] == list(RESULT_HASH_ARTIFACTS)
     mr = payload.get("model_verification")
     assert mr is not None
@@ -587,3 +589,252 @@ def test_50_page_synthetic_speed_comparison(tmp_path: Path) -> None:
         f"  macro_zones : Python {py_zone_ms:.3f} ms vs Rust {rs_zone_us} us ({zone_speedup:.1f}x)\n"
         f"  combined    : Python {py_total_ms:.3f} ms vs Rust {rs_total_us} us ({total_speedup:.1f}x)"
     )
+
+
+def _find_pdfium_lib() -> Path | None:
+    try:
+        import pypdfium2_raw
+    except ImportError:
+        return None
+    pkg_dir = Path(pypdfium2_raw.__file__).resolve().parent
+    for name in ("pdfium.dll", "libpdfium.so", "libpdfium.dylib"):
+        cand = pkg_dir / name
+        if cand.is_file():
+            return cand
+    return None
+
+
+def _build_synthetic_test_pdf(out_path: Path) -> None:
+    """Write a minimal valid 3-page PDF 1.4 with text, rules, rects, and a rotated page."""
+    objects: list[bytes] = []
+
+    def add_obj(body: bytes) -> int:
+        objects.append(body)
+        return len(objects)
+
+    catalog_id = add_obj(b"")  # placeholder
+    pages_id = add_obj(b"")  # placeholder
+    f_helv = add_obj(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
+    f_bold = add_obj(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>")
+
+    def make_content(text_ops: str) -> int:
+        data = text_ops.encode("latin-1")
+        return add_obj(f"<< /Length {len(data)} >>\nstream\n".encode("ascii") + data + b"\nendstream")
+
+    c1 = make_content(
+        "BT /F2 16 Tf 72 720 Td (PaperForge Rust R1 Parity Test) Tj ET\n"
+        "BT /F1 11 Tf 72 680 Td (Hello world from page one with vector rules.) Tj ET\n"
+        "BT /F1 11 Tf 72 660 Td (Second body line for span geometry verification.) Tj ET\n"
+        "0.8 w 0 0 0 RG 72 640 m 540 640 l S\n"
+        "0.8 w 0 0 0 RG 306 200 m 306 600 l S\n"
+        "0.6 w 0.2 0.2 0.8 RG 72 400 200 120 re S\n"
+    )
+    c2 = make_content(
+        "BT /F2 14 Tf 50 780 Td (Table 1. Synthetic Benchmark Summary) Tj ET\n"
+        "BT /F1 10 Tf 50 740 Td (Row Alpha 12.3 ms vs 1.4 ms) Tj ET\n"
+        "BT /F1 10 Tf 50 720 Td (Row Beta 45.6 ms vs 3.2 ms) Tj ET\n"
+        "1.0 w 0 0 0 RG 50 760 m 545 760 l S\n"
+        "0.5 w 0 0 0 RG 50 700 m 545 700 l S\n"
+    )
+    c3 = make_content(
+        "BT /F2 12 Tf 72 700 Td (Rotated Landscape Page Check) Tj ET\n"
+        "0.8 w 0 0 0 RG 72 680 m 500 680 l S\n"
+    )
+
+    p1 = add_obj(
+        f"<< /Type /Page /Parent {pages_id} 0 R /MediaBox [0 0 612 792] "
+        f"/Resources << /Font << /F1 {f_helv} 0 R /F2 {f_bold} 0 R >> >> /Contents {c1} 0 R >>".encode("ascii")
+    )
+    p2 = add_obj(
+        f"<< /Type /Page /Parent {pages_id} 0 R /MediaBox [0 0 595 842] "
+        f"/Resources << /Font << /F1 {f_helv} 0 R /F2 {f_bold} 0 R >> >> /Contents {c2} 0 R >>".encode("ascii")
+    )
+    p3 = add_obj(
+        f"<< /Type /Page /Parent {pages_id} 0 R /MediaBox [0 0 612 792] /Rotate 90 "
+        f"/Resources << /Font << /F1 {f_helv} 0 R /F2 {f_bold} 0 R >> >> /Contents {c3} 0 R >>".encode("ascii")
+    )
+
+    objects[catalog_id - 1] = f"<< /Type /Catalog /Pages {pages_id} 0 R >>".encode("ascii")
+    objects[pages_id - 1] = f"<< /Type /Pages /Kids [{p1} 0 R {p2} 0 R {p3} 0 R] /Count 3 >>".encode("ascii")
+
+    buf = bytearray(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n")
+    offsets = [0]
+    for idx, body in enumerate(objects, start=1):
+        offsets.append(len(buf))
+        buf.extend(f"{idx} 0 obj\n".encode("ascii"))
+        buf.extend(body)
+        buf.extend(b"\nendobj\n")
+
+    xref_pos = len(buf)
+    buf.extend(f"xref\n0 {len(objects) + 1}\n".encode("ascii"))
+    buf.extend(b"0000000000 65535 f \n")
+    for off in offsets[1:]:
+        buf.extend(f"{off:010d} 00000 n \n".encode("ascii"))
+    buf.extend(
+        f"trailer\n<< /Size {len(objects) + 1} /Root {catalog_id} 0 R >>\n"
+        f"startxref\n{xref_pos}\n%%EOF\n".encode("ascii")
+    )
+    out_path.write_bytes(bytes(buf))
+
+
+def _assert_pdf_evidence_parity(
+    bin_path: Path,
+    pdfium_lib: Path,
+    pdf_path: Path,
+    cache_dir: Path,
+    *,
+    label: str,
+) -> None:
+    from paperforge_ocr.pdf.pdfium import PdfiumBackend
+
+    backend = PdfiumBackend()
+    t_py0 = time.perf_counter()
+    with backend.open(pdf_path) as handle:
+        py_pages: list[dict[str, Any]] = []
+        for pno in range(handle.page_count):
+            w, h = handle.page_size(pno)
+            rot = handle.page_rotation(pno)
+            spans = handle.extract_page_spans(pno)
+            lines = handle.extract_page_lines(pno)
+            vl = handle.extract_page_vectors(pno)
+            py_pages.append(
+                {
+                    "page": pno + 1,
+                    "width_pt": w,
+                    "height_pt": h,
+                    "rotation": rot,
+                    "spans": spans,
+                    "lines": lines,
+                    "vl": vl,
+                    "text": "\n".join(ln.text for ln in lines),
+                }
+            )
+    py_extract_ms = (time.perf_counter() - t_py0) * 1000.0
+
+    # Measure Python JSON L2 cache write/read baseline for apples-to-apples comparison
+    py_json_path = cache_dir / f"{label}.py_l2.json"
+    py_json_payload = {
+        "pages": [
+            {
+                "page": p["page"],
+                "width_pt": p["width_pt"],
+                "height_pt": p["height_pt"],
+                "rotation": p["rotation"],
+                "spans": [
+                    {
+                        "text": s.text,
+                        "size": s.size,
+                        "font": s.font,
+                        "flags": s.flags,
+                        "color": s.color,
+                        "bbox": [s.bbox.x0, s.bbox.y0, s.bbox.x1, s.bbox.y1] if s.bbox else None,
+                        "is_bold": s.is_bold,
+                        "is_italic": s.is_italic,
+                    }
+                    for s in p["spans"]
+                ],
+                "lines": [
+                    {"text": ln.text, "bbox": [ln.bbox.x0, ln.bbox.y0, ln.bbox.x1, ln.bbox.y1]}
+                    for ln in p["lines"]
+                ],
+                "h_rules": [[r.bbox.x0, r.bbox.y0, r.bbox.x1, r.bbox.y1] for r in p["vl"].h_rules],
+                "v_rules": [[r.bbox.x0, r.bbox.y0, r.bbox.x1, r.bbox.y1] for r in p["vl"].v_rules],
+            }
+            for p in py_pages
+        ]
+    }
+    py_json_path.write_text(json.dumps(py_json_payload), encoding="utf-8")
+    t_pyr0 = time.perf_counter()
+    _ = json.loads(py_json_path.read_text(encoding="utf-8"))
+    py_cache_read_ms = (time.perf_counter() - t_pyr0) * 1000.0
+
+    pfec_path = cache_dir / f"{label}.pfec"
+    rs_out = json.loads(
+        _run_rs(
+            bin_path,
+            "shadow-evidence",
+            str(pdf_path),
+            "--pdfium-lib",
+            str(pdfium_lib),
+            "--cache",
+            str(pfec_path),
+            "--json",
+        ).stdout
+    )
+
+    assert rs_out["page_count"] == len(py_pages), f"{label}: page_count mismatch"
+    assert rs_out["cache_roundtrip_exact"] is True, f"{label}: PFEC cache roundtrip mismatch"
+    assert pfec_path.is_file()
+
+    for py_p, rs_p in zip(py_pages, rs_out["pages"], strict=True):
+        pg = py_p["page"]
+        assert abs(rs_p["width_pt"] - py_p["width_pt"]) <= 0.5, f"{label} p{pg}: width mismatch"
+        assert abs(rs_p["height_pt"] - py_p["height_pt"]) <= 0.5, f"{label} p{pg}: height mismatch"
+        assert rs_p["rotation"] == py_p["rotation"], f"{label} p{pg}: rotation mismatch"
+        assert rs_p["text"] == py_p["text"], f"{label} p{pg}: extracted text mismatch"
+        assert rs_p["span_count"] == len(py_p["spans"]), (
+            f"{label} p{pg}: span_count mismatch py={len(py_p['spans'])} rs={rs_p['span_count']}"
+        )
+        for s_idx, (py_s, rs_s) in enumerate(zip(py_p["spans"][:20], rs_p["sample_spans"], strict=True)):
+            assert rs_s["text"] == py_s.text, f"{label} p{pg} s{s_idx}: span text mismatch"
+            assert rs_s["font"] == py_s.font, f"{label} p{pg} s{s_idx}: span font mismatch"
+            assert abs(rs_s["size"] - py_s.size) <= 1e-3, f"{label} p{pg} s{s_idx}: span size mismatch"
+            assert rs_s["is_bold"] == py_s.is_bold, f"{label} p{pg} s{s_idx}: span bold mismatch"
+            assert rs_s["is_italic"] == py_s.is_italic, f"{label} p{pg} s{s_idx}: span italic mismatch"
+            assert rs_s["flags"] == py_s.flags, f"{label} p{pg} s{s_idx}: span flags mismatch"
+            assert rs_s["color"] == py_s.color, f"{label} p{pg} s{s_idx}: span color mismatch"
+            assert py_s.bbox is not None and rs_s["bbox"] is not None
+            for k, coord_py in enumerate((py_s.bbox.x0, py_s.bbox.y0, py_s.bbox.x1, py_s.bbox.y1)):
+                assert abs(rs_s["bbox"][k] - coord_py) <= 0.1, (
+                    f"{label} p{pg} s{s_idx}: span bbox[{k}] mismatch py={coord_py} rs={rs_s['bbox'][k]}"
+                )
+
+        assert rs_p["h_rules"] == len(py_p["vl"].h_rules), (
+            f"{label} p{pg}: h_rules count mismatch py={len(py_p['vl'].h_rules)} rs={rs_p['h_rules']}"
+        )
+        assert rs_p["v_rules"] == len(py_p["vl"].v_rules), (
+            f"{label} p{pg}: v_rules count mismatch py={len(py_p['vl'].v_rules)} rs={rs_p['v_rules']}"
+        )
+        for r_py, r_rs in zip(py_p["vl"].h_rules[:100], rs_p["h_rule_boxes"], strict=True):
+            for k, c_py in enumerate((r_py.bbox.x0, r_py.bbox.y0, r_py.bbox.x1, r_py.bbox.y1)):
+                assert abs(r_rs[k] - c_py) <= 1e-3, f"{label} p{pg}: h_rule bbox mismatch"
+        for r_py, r_rs in zip(py_p["vl"].v_rules[:100], rs_p["v_rule_boxes"], strict=True):
+            for k, c_py in enumerate((r_py.bbox.x0, r_py.bbox.y0, r_py.bbox.x1, r_py.bbox.y1)):
+                assert abs(r_rs[k] - c_py) <= 1e-3, f"{label} p{pg}: v_rule bbox mismatch"
+
+    n_pages = max(1, len(py_pages))
+    rs_extract_ms = rs_out["extract_us"] / 1000.0
+    rs_cache_read_ms = rs_out["cache_read_us"] / 1000.0
+    rs_cache_write_ms = rs_out["cache_write_us"] / 1000.0
+    rs_load_ms = rs_out.get("pdfium_load_us", 0) / 1000.0
+    print(
+        f"\n[R1 PDFium evidence | {label} ({len(py_pages)} pg) | {bin_path.parent.name}]\n"
+        f"  extract     : Python {py_extract_ms:.2f} ms ({py_extract_ms / n_pages:.2f} ms/pg) "
+        f"vs Rust {rs_extract_ms:.2f} ms ({rs_extract_ms / n_pages:.2f} ms/pg) "
+        f"({py_extract_ms / max(0.001, rs_extract_ms):.2f}x) [one-time pdfium load: {rs_load_ms:.2f} ms]\n"
+        f"  cache_write : Rust {rs_cache_write_ms:.3f} ms ({rs_out['cache_bytes']} bytes PFEC vs {py_json_path.stat().st_size} bytes JSON)\n"
+        f"  cache_read  : Python JSON {py_cache_read_ms:.3f} ms vs Rust PFEC {rs_cache_read_ms:.3f} ms "
+        f"({py_cache_read_ms / max(0.001, rs_cache_read_ms):.1f}x)"
+    )
+
+
+def test_shadow_evidence_parity_and_cache(tmp_path: Path) -> None:
+    bin_path = _require_rust_bin()
+    pdfium_lib = _find_pdfium_lib()
+    if pdfium_lib is None:
+        pytest.skip("pypdfium2_raw bundled PDFium library not found")
+
+    # 1. Self-contained synthetic 3-page PDF (text + H/V rules + rect + Rotate 90)
+    syn_pdf = tmp_path / "synthetic_r1.pdf"
+    _build_synthetic_test_pdf(syn_pdf)
+    _assert_pdf_evidence_parity(bin_path, pdfium_lib, syn_pdf, tmp_path, label="synthetic_3p")
+
+    # 2. Real academic PDF fixture(s) if available locally
+    promo_dir = REPO_ROOT / "build" / "promo_cache"
+    checked = 0
+    for name in ("attn_sub.pdf", "af2_sub.pdf", "swin_sub.pdf"):
+        cand = promo_dir / name
+        if cand.is_file():
+            _assert_pdf_evidence_parity(bin_path, pdfium_lib, cand, tmp_path, label=cand.stem)
+            checked += 1
+    assert checked >= 0

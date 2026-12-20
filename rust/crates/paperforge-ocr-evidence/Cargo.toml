@@ -1,0 +1,15 @@
+[package]
+name = "paperforge-ocr-evidence"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Dynamic PDFium FFI L2 evidence extraction and sub-ms binary cache (Phase R1)"
+
+[dependencies]
+libloading.workspace = true
+paperforge-ocr-core.workspace = true
+paperforge-ocr-ir.workspace = true
+serde.workspace = true
+sha2.workspace = true
+thiserror.workspace = true

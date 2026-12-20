@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
-description = "Shadow/native CLI for PaperForge-ocr Rust runtime (Phase R0)"
+description = "Shadow/native CLI for PaperForge-ocr Rust runtime (Phase R1)"
 
 [[bin]]
 name = "paperforge-ocr-rs"
@@ -12,6 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 paperforge-ocr-core.workspace = true
+paperforge-ocr-evidence.workspace = true
 paperforge-ocr-ir.workspace = true
 paperforge-ocr-layout.workspace = true
 serde.workspace = true

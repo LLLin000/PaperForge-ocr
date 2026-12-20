@@ -1,4 +1,5 @@
-//! `paperforge-ocr-rs` CLI (Phase R0): version, doctor, bundle hash, and shadow layout/Viterbi.
+//! `paperforge-ocr-rs` CLI (Phase R1): version, doctor, bundle hash, shadow layout/Viterbi,
+//! and shadow PDFium L2 evidence extraction + binary cache.
 
 use std::collections::BTreeSet;
 use std::env;
@@ -10,6 +11,10 @@ use std::time::Instant;
 use paperforge_ocr_core::{
     compute_result_hash, default_model_dir, dump_canonical_json, load_engine_manifest_json,
     load_model_manifest, verify_model_bundle, RESULT_HASH_ARTIFACTS,
+};
+use paperforge_ocr_evidence::{
+    compute_pdf_fingerprint, probe_pdfium_library, read_evidence_cache, write_evidence_cache,
+    CachedEvidenceBundle, ExtractOptions, PdfiumBackend, DEFAULT_MAX_FORM_DEPTH,
 };
 use paperforge_ocr_ir::BBox;
 use paperforge_ocr_layout::{decode_macro_zones, xy_cut_plus_order_ids, LayoutBlock};
@@ -111,7 +116,7 @@ fn default_one() -> f64 {
 
 fn usage() {
     eprintln!(
-        "Usage:\n  paperforge-ocr-rs --version\n  paperforge-ocr-rs doctor [--json]\n  paperforge-ocr-rs hash <bundle_dir> [--json]\n  paperforge-ocr-rs shadow-layout <input.json> [--json]"
+        "Usage:\n  paperforge-ocr-rs --version\n  paperforge-ocr-rs doctor [--json]\n  paperforge-ocr-rs hash <bundle_dir> [--json]\n  paperforge-ocr-rs shadow-layout <input.json> [--json]\n  paperforge-ocr-rs shadow-evidence <pdf_path> [--pdfium-lib <path>] [--cache <path>] [--max-form-depth N] [--json]"
     );
 }
 
@@ -121,6 +126,20 @@ fn cmd_doctor(as_json: bool) -> Result<(), String> {
         .as_str()
         .unwrap_or("unknown")
         .to_string();
+
+    let pdfium_env = env::var("PAPERFORGE_PDFIUM_PATH")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let pdfium_info = probe_pdfium_library(None);
+    if pdfium_env.is_some() && pdfium_info.is_none() {
+        return Err(format!(
+            "PAPERFORGE_PDFIUM_PATH is set ({}) but PDFium could not be loaded",
+            pdfium_env.as_deref().unwrap_or("")
+        ));
+    }
+    let pdfium_available = pdfium_info.is_some();
+    let pdfium_path = pdfium_info.map(|i| i.path);
 
     // Optional model manifest verification when env var or bundled path exists.
     let mut model_report = None;
@@ -155,15 +174,18 @@ fn cmd_doctor(as_json: bool) -> Result<(), String> {
         "binary": "paperforge-ocr-rs",
         "version": VERSION,
         "engine_version": engine_version,
-        "phase": "R0",
+        "phase": "R1",
         "os": env::consts::OS,
         "arch": env::consts::ARCH,
         "crates": [
             "paperforge-ocr-ir",
             "paperforge-ocr-core",
             "paperforge-ocr-layout",
+            "paperforge-ocr-evidence",
             "paperforge-ocr-cli"
         ],
+        "pdfium_available": pdfium_available,
+        "pdfium_path": pdfium_path,
         "result_hash_artifacts": RESULT_HASH_ARTIFACTS,
         "model_verification": model_report,
     });
@@ -175,10 +197,11 @@ fn cmd_doctor(as_json: bool) -> Result<(), String> {
         );
     } else {
         println!(
-            "paperforge-ocr-rs {VERSION} (engine {engine_version}, phase R0, {}/{})",
+            "paperforge-ocr-rs {VERSION} (engine {engine_version}, phase R1, {}/{})",
             env::consts::OS,
             env::consts::ARCH
         );
+        println!("pdfium_available: {pdfium_available}");
         if let Some(mr) = model_report {
             println!(
                 "model_bundle {} ok={} dir={}",
@@ -345,6 +368,256 @@ fn cmd_shadow_layout(input_path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Debug, Serialize)]
+struct SampleSpanOut {
+    text: String,
+    size: f64,
+    font: String,
+    flags: i32,
+    color: i64,
+    bbox: Option<[f64; 4]>,
+    is_bold: bool,
+    is_italic: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct PageEvidenceSummaryOut {
+    page: i32,
+    width_pt: f64,
+    height_pt: f64,
+    rotation: i32,
+    span_count: usize,
+    line_count: usize,
+    h_rules: usize,
+    v_rules: usize,
+    rects: usize,
+    table_bands: usize,
+    header_rules: usize,
+    figure_frames: usize,
+    image_boxes: usize,
+    h_rule_boxes: Vec<[f64; 4]>,
+    v_rule_boxes: Vec<[f64; 4]>,
+    text: String,
+    sample_spans: Vec<SampleSpanOut>,
+}
+
+#[derive(Debug, Serialize)]
+struct ShadowEvidenceOutput {
+    pdf_path: String,
+    pdfium_lib: Option<String>,
+    page_count: usize,
+    max_form_depth: usize,
+    pdfium_load_us: u128,
+    extract_us: u128,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cache_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cache_bytes: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cache_write_us: Option<u128>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cache_read_us: Option<u128>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cache_roundtrip_exact: Option<bool>,
+    pages: Vec<PageEvidenceSummaryOut>,
+}
+
+fn cmd_shadow_evidence(args: &[String]) -> Result<(), String> {
+    if args.is_empty() {
+        return Err("shadow-evidence requires <pdf_path>".to_string());
+    }
+    let pdf_path = PathBuf::from(&args[0]);
+    let mut pdfium_lib: Option<PathBuf> = None;
+    let mut cache_path: Option<PathBuf> = None;
+    let mut max_form_depth: usize = DEFAULT_MAX_FORM_DEPTH;
+    let mut as_json = false;
+
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--pdfium-lib" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--pdfium-lib requires a path".to_string())?;
+                pdfium_lib = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--cache" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--cache requires a path".to_string())?;
+                cache_path = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--max-form-depth" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--max-form-depth requires an integer".to_string())?;
+                max_form_depth = val
+                    .parse::<usize>()
+                    .map_err(|e| format!("Invalid --max-form-depth `{val}`: {e}"))?;
+                i += 2;
+            }
+            "--json" => {
+                as_json = true;
+                i += 1;
+            }
+            other => return Err(format!("Unknown flag for shadow-evidence: {other}")),
+        }
+    }
+
+    let backend = match &pdfium_lib {
+        Some(p) => PdfiumBackend::with_library_path(p),
+        None => PdfiumBackend::new(),
+    };
+    let doc_id = pdf_path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "doc".to_string());
+    let opts = ExtractOptions {
+        max_form_depth,
+        collect_vectors: true,
+        collect_images: true,
+    };
+
+    let t_load = Instant::now();
+    let _ = probe_pdfium_library(pdfium_lib.as_deref())
+        .ok_or_else(|| "Failed to locate/load PDFium dynamic library".to_string())?;
+    let pdfium_load_us = t_load.elapsed().as_micros();
+
+    let t_extract = Instant::now();
+    let handle = backend.open(&pdf_path).map_err(|e| e.to_string())?;
+    let (evidence, page_spans, page_images) = handle
+        .extract_document(doc_id, opts)
+        .map_err(|e| e.to_string())?;
+    let extract_us = t_extract.elapsed().as_micros();
+    drop(handle);
+
+    let bundle = CachedEvidenceBundle {
+        evidence,
+        page_spans,
+        page_images,
+    };
+
+    let (cache_bytes, cache_write_us, cache_read_us, cache_roundtrip_exact) =
+        if let Some(ref cpath) = cache_path {
+            let fp = compute_pdf_fingerprint(&pdf_path).map_err(|e| e.to_string())?;
+            let t_w = Instant::now();
+            let written = write_evidence_cache(cpath, &fp, &bundle).map_err(|e| e.to_string())?;
+            let write_us = t_w.elapsed().as_micros();
+
+            let t_r = Instant::now();
+            let (_hdr, reloaded) =
+                read_evidence_cache(cpath, &pdf_path).map_err(|e| e.to_string())?;
+            let read_us = t_r.elapsed().as_micros();
+            let exact = reloaded == bundle;
+            (Some(written), Some(write_us), Some(read_us), Some(exact))
+        } else {
+            (None, None, None, None)
+        };
+
+    let mut pages_out = Vec::with_capacity(bundle.evidence.pages.len());
+    for (idx, pe) in bundle.evidence.pages.iter().enumerate() {
+        let spans = bundle.page_spans.get(idx).map(Vec::as_slice).unwrap_or(&[]);
+        let imgs = bundle
+            .page_images
+            .get(idx)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let vl = pe.vector_layout.as_ref();
+        let h_rule_boxes: Vec<[f64; 4]> = vl
+            .map(|v| {
+                v.h_rules
+                    .iter()
+                    .take(100)
+                    .map(|r| [r.bbox.x0, r.bbox.y0, r.bbox.x1, r.bbox.y1])
+                    .collect()
+            })
+            .unwrap_or_default();
+        let v_rule_boxes: Vec<[f64; 4]> = vl
+            .map(|v| {
+                v.v_rules
+                    .iter()
+                    .take(100)
+                    .map(|r| [r.bbox.x0, r.bbox.y0, r.bbox.x1, r.bbox.y1])
+                    .collect()
+            })
+            .unwrap_or_default();
+        let text = pe
+            .lines
+            .iter()
+            .map(|l| l.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let sample_spans: Vec<SampleSpanOut> = spans
+            .iter()
+            .take(20)
+            .map(|sp| SampleSpanOut {
+                text: sp.text.clone(),
+                size: sp.size,
+                font: sp.font.clone(),
+                flags: sp.flags,
+                color: sp.color,
+                bbox: sp.bbox.map(|b| [b.x0, b.y0, b.x1, b.y1]),
+                is_bold: sp.is_bold,
+                is_italic: sp.is_italic,
+            })
+            .collect();
+
+        pages_out.push(PageEvidenceSummaryOut {
+            page: pe.page,
+            width_pt: pe.page_width_pt,
+            height_pt: pe.page_height_pt,
+            rotation: pe.rotation,
+            span_count: spans.len(),
+            line_count: pe.lines.len(),
+            h_rules: vl.map(|v| v.h_rules.len()).unwrap_or(0),
+            v_rules: vl.map(|v| v.v_rules.len()).unwrap_or(0),
+            rects: vl.map(|v| v.rects.len()).unwrap_or(0),
+            table_bands: vl.map(|v| v.table_bands.len()).unwrap_or(0),
+            header_rules: vl.map(|v| v.header_rules.len()).unwrap_or(0),
+            figure_frames: vl.map(|v| v.figure_frames.len()).unwrap_or(0),
+            image_boxes: imgs.len(),
+            h_rule_boxes,
+            v_rule_boxes,
+            text,
+            sample_spans,
+        });
+    }
+
+    let out = ShadowEvidenceOutput {
+        pdf_path: pdf_path.display().to_string(),
+        pdfium_lib: pdfium_lib.map(|p| p.display().to_string()),
+        page_count: bundle.evidence.pages.len(),
+        max_form_depth,
+        pdfium_load_us,
+        extract_us,
+        cache_path: cache_path.map(|p| p.display().to_string()),
+        cache_bytes,
+        cache_write_us,
+        cache_read_us,
+        cache_roundtrip_exact,
+        pages: pages_out,
+    };
+
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string(&out).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!(
+            "pages={} extract_us={} cache_write_us={:?} cache_read_us={:?} roundtrip_exact={:?}",
+            out.page_count,
+            out.extract_us,
+            out.cache_write_us,
+            out.cache_read_us,
+            out.cache_roundtrip_exact
+        );
+    }
+    Ok(())
+}
+
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() {
@@ -376,6 +649,7 @@ fn main() {
             }
             cmd_shadow_layout(Path::new(&args[1]))
         }
+        "shadow-evidence" => cmd_shadow_evidence(&args[1..]),
         "-h" | "--help" | "help" => {
             usage();
             Ok(())
