@@ -5,6 +5,7 @@ members = [
     "crates/paperforge-ocr-core",
     "crates/paperforge-ocr-layout",
     "crates/paperforge-ocr-evidence",
+    "crates/paperforge-ocr-arbiter",
     "crates/paperforge-ocr-cli",
 ]
 
@@ -15,6 +16,7 @@ license = "Apache-2.0"
 authors = ["PaperForge-ocr Contributors"]
 
 [workspace.dependencies]
+flate2 = "1"
 hex = "0.4"
 libloading = "0.8"
 regex = "1"
@@ -27,6 +29,7 @@ paperforge-ocr-ir = { path = "crates/paperforge-ocr-ir" }
 paperforge-ocr-core = { path = "crates/paperforge-ocr-core" }
 paperforge-ocr-layout = { path = "crates/paperforge-ocr-layout" }
 paperforge-ocr-evidence = { path = "crates/paperforge-ocr-evidence" }
+paperforge-ocr-arbiter = { path = "crates/paperforge-ocr-arbiter" }
 
 [profile.release]
 lto = "thin"

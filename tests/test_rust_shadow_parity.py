@@ -355,9 +355,12 @@ def test_rs_version_and_doctor() -> None:
     doc = _run_rs(bin_path, "doctor", "--json")
     payload = json.loads(doc.stdout)
     assert payload["binary"] == "paperforge-ocr-rs"
-    assert payload["phase"] == "R1"
+    assert payload["phase"] == "R2"
     assert isinstance(payload["pdfium_available"], bool)
+    assert isinstance(payload["ort_available"], bool)
     assert "paperforge-ocr-evidence" in payload["crates"]
+    assert "paperforge-ocr-arbiter" in payload["crates"]
+    assert payload["npz_keys_count"] == 119
     assert payload["result_hash_artifacts"] == list(RESULT_HASH_ARTIFACTS)
     mr = payload.get("model_verification")
     assert mr is not None
@@ -838,3 +841,354 @@ def test_shadow_evidence_parity_and_cache(tmp_path: Path) -> None:
             _assert_pdf_evidence_parity(bin_path, pdfium_lib, cand, tmp_path, label=cand.stem)
             checked += 1
     assert checked >= 0
+
+
+def _find_ort_lib() -> Path | None:
+    try:
+        import onnxruntime
+    except ImportError:
+        return None
+    capi_dir = Path(onnxruntime.__file__).resolve().parent / "capi"
+    for name in ("onnxruntime.dll", "libonnxruntime.so", "libonnxruntime.dylib"):
+        cand = capi_dir / name
+        if cand.is_file():
+            return cand
+    return None
+
+
+def test_shadow_arbiter_npz_and_head_parity(tmp_path: Path) -> None:
+    import numpy as np
+
+    from paperforge_ocr.arbiter.hybrid import (
+        _numpy_lgbm_predict_proba,
+        _numpy_mlp_predict_proba,
+        _numpy_roi_align_mean,
+        _tfidf_svd_transform,
+        apply_mc_neighborhood_stacker_numpy,
+    )
+
+    bin_path = _require_rust_bin()
+    model_dir = REPO_ROOT / "src" / "paperforge_ocr" / "arbiter" / "models"
+    npz_path = model_dir / "ocr_arbiter_heads.npz"
+    assert npz_path.is_file(), f"Missing {npz_path}"
+
+    with np.load(str(npz_path), allow_pickle=False) as arc:
+        store = {k: arc[k] for k in arc.files}
+    assert len(store) == 119
+
+    rng = np.random.default_rng(20261220)
+    n_rows = 64
+
+    lgbm_names = [
+        "asset_is_table_geom",
+        "asset_is_table_vis",
+        "asset_real_fig_geom",
+        "asset_real_fig_vis",
+        "caption_match_geom",
+        "caption_match_vis",
+        "inner_text_geom",
+        "inner_text_vis",
+        "same_figure_geom",
+        "same_figure_vis",
+        "table_caption_match_geom",
+        "table_caption_match_vis",
+    ]
+    mlp_names = ["seam1_role", "seam1_meta_callout"]
+    pca_names = [
+        "asset_is_table",
+        "asset_real_fig",
+        "caption_match",
+        "inner_text",
+        "same_figure",
+        "table_caption_match",
+    ]
+
+    heads_x: dict[str, np.ndarray] = {}
+    for name in lgbm_names:
+        dim = int(np.max(store[f"{name}__feat"])) + 1
+        # Mix normal values with exact sampled split thresholds to hit both branches
+        x = rng.normal(loc=0.25, scale=0.6, size=(n_rows, dim)).astype(np.float32)
+        thr_vals = store[f"{name}__thr"]
+        feat_vals = store[f"{name}__feat"]
+        valid = np.nonzero(feat_vals >= 0)[0]
+        if valid.size > 0:
+            for r in range(0, n_rows, 4):
+                idx = int(valid[r % valid.size])
+                x[r, int(feat_vals[idx])] = np.float32(thr_vals[idx])
+        heads_x[name] = x
+
+    for name in mlp_names:
+        dim = int(store[f"{name}__mean"].shape[0])
+        heads_x[name] = rng.normal(loc=0.0, scale=1.0, size=(n_rows, dim)).astype(np.float32)
+
+    pca_x: dict[str, np.ndarray] = {}
+    for name in pca_names:
+        in_dim = int(store[f"{name}__pca_mean"].shape[0])
+        pca_x[name] = rng.normal(loc=0.0, scale=0.8, size=(16, in_dim)).astype(np.float32)
+
+    sample_texts = [
+        "Figure 1. Architecture overview of our multimodal neural network for radiology.",
+        "Table 2: Diagnostic performance across external validation cohorts (n=512).",
+        "Keywords: deep learning, segmentation, magnetic resonance imaging, clinical validation.",
+        "Received 12 March 2025; accepted 20 August 2025; available online 1 September 2025.",
+        "1. Introduction\nWe present a robust framework for automated document parsing.",
+        "Department of Radiology, University Hospital. Corresponding author: alice@example.org",
+        "Key points: High sensitivity; strong calibration; zero journal overlap.",
+        "摘要 本研究提出了一种用于医学文献版面解析的轻量级方法。",
+    ]
+
+    mc_probs = rng.dirichlet(np.ones(5), size=12).astype(np.float64)
+    mc_seq_ids = ["p1"] * 4 + ["p2"] * 5 + ["p3"] * 3
+    mc_cont_ids = ["c1"] * 2 + ["c2"] * 2 + ["c3"] * 5 + ["c4"] * 3
+
+    roi_feat = rng.normal(size=(96, 16, 12)).astype(np.float32)
+    roi_boxes = [
+        [0.0, 0.0, 1.0, 1.0],
+        [0.08, 0.12, 0.48, 0.45],
+        [0.52, 0.50, 0.94, 0.88],
+        [0.33, 0.33, 0.34, 0.34],
+    ]
+
+    # Python reference evaluation + timing
+    role_vocab = {str(t): i for i, t in enumerate(store["seam1_vocab_terms"].tolist())}
+    mc_vocab = {str(t): i for i, t in enumerate(store["seam1_mc_vocab_terms"].tolist())}
+
+    # Warmup one head
+    _ = _numpy_lgbm_predict_proba(lgbm_names[0], store, heads_x[lgbm_names[0]])
+
+    t_py0 = time.perf_counter()
+    py_heads: dict[str, np.ndarray] = {}
+    for name in lgbm_names:
+        py_heads[name] = _numpy_lgbm_predict_proba(name, store, heads_x[name])
+    for name in mlp_names:
+        py_heads[name] = _numpy_mlp_predict_proba(name, store, heads_x[name])
+    py_pca = {
+        name: ((pca_x[name] - store[f"{name}__pca_mean"]) @ store[f"{name}__pca_components"].T).astype(np.float32)
+        for name in pca_names
+    }
+    py_tfidf = {
+        "seam1_role": _tfidf_svd_transform(sample_texts, role_vocab, store["seam1_idf"], store["seam1_svd_components"]),
+        "seam1_meta_callout": _tfidf_svd_transform(
+            sample_texts, mc_vocab, store["seam1_mc_idf"], store["seam1_mc_svd_components"]
+        ),
+    }
+    py_mc_stack = apply_mc_neighborhood_stacker_numpy(
+        mc_probs,
+        mc_seq_ids,
+        mc_cont_ids,
+        coef=store["seam1_mc_stack_coef"],
+        intercept=store["seam1_mc_stack_intercept"],
+    )
+    py_roi = _numpy_roi_align_mean(roi_feat, [tuple(b) for b in roi_boxes])
+    py_eval_ms = (time.perf_counter() - t_py0) * 1000.0
+
+    # Rust evaluation via shadow-arbiter
+    in_payload = {
+        "heads": {k: v.tolist() for k, v in heads_x.items()},
+        "pca": {k: v.tolist() for k, v in pca_x.items()},
+        "tfidf_svd": {
+            "seam1_role": sample_texts,
+            "seam1_meta_callout": sample_texts,
+        },
+        "mc_stacker": {
+            "probs": mc_probs.tolist(),
+            "seq_ids": mc_seq_ids,
+            "container_ids": mc_cont_ids,
+        },
+        "roi_align": {
+            "feat": roi_feat.ravel().tolist(),
+            "channels": 96,
+            "feat_h": 16,
+            "feat_w": 12,
+            "boxes": roi_boxes,
+        },
+    }
+    in_json = tmp_path / "arbiter_features.json"
+    in_json.write_text(json.dumps(in_payload), encoding="utf-8")
+
+    rs_out = json.loads(
+        _run_rs(
+            bin_path,
+            "shadow-arbiter",
+            str(model_dir),
+            "--input-json",
+            str(in_json),
+            "--json",
+        ).stdout
+    )
+
+    assert rs_out["npz_key_count"] == 119
+    assert len(rs_out["heads_loaded"]) == 15
+
+    worst_diff = 0.0
+    print(f"\n[R2 NPZ + ML Heads parity | {bin_path.parent.name} | npz_load={rs_out['npz_load_us']} us]")
+    for name in lgbm_names:
+        rs_p = np.asarray(rs_out["head_results"][name]["probs"], dtype=np.float32)
+        diff = float(np.max(np.abs(rs_p - py_heads[name])))
+        worst_diff = max(worst_diff, diff)
+        assert diff <= 1e-5, f"LGBM head {name} max_abs_diff={diff:.3e} > 1e-5"
+        print(f"  {name:26s}: max_abs_diff={diff:.3e}")
+
+    for name in mlp_names:
+        rs_p = np.asarray(rs_out["head_results"][name]["probs"], dtype=np.float32)
+        diff = float(np.max(np.abs(rs_p - py_heads[name])))
+        worst_diff = max(worst_diff, diff)
+        assert diff <= 1e-5, f"MLP head {name} max_abs_diff={diff:.3e} > 1e-5"
+        print(f"  {name:26s}: max_abs_diff={diff:.3e}")
+
+    for name in pca_names:
+        rs_p = np.asarray(rs_out["pca_results"][name], dtype=np.float32)
+        diff = float(np.max(np.abs(rs_p - py_pca[name])))
+        worst_diff = max(worst_diff, diff)
+        assert diff <= 1e-5, f"PCA {name} max_abs_diff={diff:.3e} > 1e-5"
+
+    for name in ("seam1_role", "seam1_meta_callout"):
+        rs_t = np.asarray(rs_out["tfidf_results"][name], dtype=np.float32)
+        diff = float(np.max(np.abs(rs_t - py_tfidf[name])))
+        worst_diff = max(worst_diff, diff)
+        assert diff <= 1e-5, f"TF-IDF/SVD {name} max_abs_diff={diff:.3e} > 1e-5"
+        print(f"  tfidf_svd:{name:16s}: max_abs_diff={diff:.3e}")
+
+    rs_mc = np.asarray(rs_out["mc_stacker_result"], dtype=np.float64)
+    mc_diff = float(np.max(np.abs(rs_mc - py_mc_stack)))
+    worst_diff = max(worst_diff, mc_diff)
+    assert mc_diff <= 1e-5, f"MC stacker max_abs_diff={mc_diff:.3e} > 1e-5"
+    print(f"  {'seam1_mc_stack':26s}: max_abs_diff={mc_diff:.3e}")
+
+    rs_roi = np.asarray(rs_out["roi_align_result"], dtype=np.float32)
+    roi_diff = float(np.max(np.abs(rs_roi - py_roi)))
+    worst_diff = max(worst_diff, roi_diff)
+    assert roi_diff <= 1e-5, f"RoIAlign max_abs_diff={roi_diff:.3e} > 1e-5"
+    print(f"  {'roi_align_mean':26s}: max_abs_diff={roi_diff:.3e}")
+
+    rs_eval_ms = rs_out["heads_eval_us"] / 1000.0
+    print(
+        f"  eval total (64 rows/head) : Python {py_eval_ms:.3f} ms vs Rust {rs_eval_ms:.3f} ms "
+        f"({py_eval_ms / max(0.001, rs_eval_ms):.1f}x) | worst_diff={worst_diff:.3e}"
+    )
+
+
+def test_shadow_arbiter_pdf_vision_parity_and_speedup(tmp_path: Path) -> None:
+    import numpy as np
+    import onnxruntime as ort
+
+    from paperforge_ocr.pdf.pdfium import PdfiumBackend
+
+    bin_path = _require_rust_bin()
+    pdfium_lib = _find_pdfium_lib()
+    ort_lib = _find_ort_lib()
+    if pdfium_lib is None or ort_lib is None:
+        pytest.skip("pypdfium2_raw or onnxruntime native library not found")
+
+    model_dir = REPO_ROOT / "src" / "paperforge_ocr" / "arbiter" / "models"
+    onnx_path = model_dir / "mobilenetv3_small_s16.onnx"
+    assert onnx_path.is_file()
+
+    promo_dir = REPO_ROOT / "build" / "promo_cache"
+    pdfs: list[tuple[str, Path]] = []
+    for name in ("attn_sub.pdf", "af2_sub.pdf", "swin_sub.pdf"):
+        cand = promo_dir / name
+        if cand.is_file():
+            pdfs.append((cand.stem, cand))
+    if not pdfs:
+        syn_pdf = tmp_path / "synthetic_r2.pdf"
+        _build_synthetic_test_pdf(syn_pdf)
+        pdfs.append(("synthetic_3p", syn_pdf))
+
+    sess_opts = ort.SessionOptions()
+    sess_opts.intra_op_num_threads = min(4, max(1, (os.cpu_count() or 2) // 2))
+    sess_opts.inter_op_num_threads = 1
+    ort_sess = ort.InferenceSession(str(onnx_path), sess_options=sess_opts, providers=["CPUExecutionProvider"])
+    mean_rgb = np.array([0.485, 0.456, 0.406], dtype=np.float32).reshape(1, 3, 1, 1)
+    std_rgb = np.array([0.229, 0.224, 0.225], dtype=np.float32).reshape(1, 3, 1, 1)
+    backend = PdfiumBackend()
+
+    for label, pdf_path in pdfs:
+        py_render_s = 0.0
+        py_prep_s = 0.0
+        py_ort_s = 0.0
+        py_feats: list[np.ndarray] = []
+
+        t_py_total0 = time.perf_counter()
+        with backend.open(pdf_path) as handle:
+            n_pages = handle.page_count
+            for pno in range(n_pages):
+                t0 = time.perf_counter()
+                pil_img = handle.render_page_rgb(pno, target_size=(384, 512))
+                py_render_s += time.perf_counter() - t0
+
+                t1 = time.perf_counter()
+                x = np.asarray(pil_img, dtype=np.float32).transpose(2, 0, 1)[None, :, :, :] / 255.0
+                x = (x - mean_rgb) / std_rgb
+                py_prep_s += time.perf_counter() - t1
+
+                t2 = time.perf_counter()
+                feat = ort_sess.run(None, {"image": x})[0][0]
+                py_ort_s += time.perf_counter() - t2
+                py_feats.append(feat)
+        py_total_s = time.perf_counter() - t_py_total0
+
+        feat_bin = tmp_path / f"{label}_feats.bin"
+        rs_out = json.loads(
+            _run_rs(
+                bin_path,
+                "shadow-arbiter",
+                str(model_dir),
+                "--pdf",
+                str(pdf_path),
+                "--pdfium-lib",
+                str(pdfium_lib),
+                "--ort-lib",
+                str(ort_lib),
+                "--features-out",
+                str(feat_bin),
+                "--batch-size",
+                "4",
+                "--json",
+            ).stdout
+        )
+        vis = rs_out["vision"]
+        assert vis is not None
+        assert vis["page_count"] == n_pages
+        assert vis["cache_capacity"] == 128
+        assert vis["cache_len"] == min(n_pages, 128)
+        assert feat_bin.is_file()
+
+        rs_feats = np.fromfile(str(feat_bin), dtype=np.float32).reshape(n_pages, 96, 16, 12)
+        min_cos = 1.0
+        max_mae = 0.0
+        max_abs = 0.0
+        for pno, py_f in enumerate(py_feats):
+            rs_f = rs_feats[pno]
+            a = py_f.ravel().astype(np.float64)
+            b = rs_f.ravel().astype(np.float64)
+            denom = np.linalg.norm(a) * np.linalg.norm(b)
+            cos = float(np.dot(a, b) / max(1e-12, denom))
+            mae = float(np.mean(np.abs(a - b)))
+            mabs = float(np.max(np.abs(a - b)))
+            min_cos = min(min_cos, cos)
+            max_mae = max(max_mae, mae)
+            max_abs = max(max_abs, mabs)
+            assert cos >= 0.998, f"{label} p{pno + 1}: cosine similarity {cos:.6f} < 0.998"
+            assert mae <= 0.05, f"{label} p{pno + 1}: MAE {mae:.6f} > 0.05"
+
+        np_f = max(1, n_pages)
+        py_r_pg = py_render_s * 1000.0 / np_f
+        py_p_pg = py_prep_s * 1000.0 / np_f
+        py_o_pg = py_ort_s * 1000.0 / np_f
+        py_t_pg = py_total_s * 1000.0 / np_f
+        rs_r_pg = vis["render_us"] / 1000.0 / np_f
+        rs_p_pg = vis["preprocess_us"] / 1000.0 / np_f
+        rs_o_pg = vis["ort_us"] / 1000.0 / np_f
+        rs_t_pg = (vis["render_us"] + vis["preprocess_us"] + vis["ort_us"]) / 1000.0 / np_f
+        print(
+            f"\n[R2 Vision MobileNetV3-Small | {label} ({n_pages} pg) | {bin_path.parent.name} | "
+            f"ort={vis['ort_version']} dyn_batch={vis['dynamic_batch']}]\n"
+            f"  parity     : min_cos={min_cos:.6f}  max_mae={max_mae:.6e}  max_abs={max_abs:.6e}  "
+            f"cache={vis['cache_len']}/{vis['cache_capacity']}\n"
+            f"  render     : Python {py_r_pg:.2f} ms/pg vs Rust {rs_r_pg:.2f} ms/pg\n"
+            f"  preprocess : Python {py_p_pg:.2f} ms/pg vs Rust {rs_p_pg:.2f} ms/pg\n"
+            f"  ort        : Python {py_o_pg:.2f} ms/pg vs Rust {rs_o_pg:.2f} ms/pg\n"
+            f"  pipeline   : Python {py_t_pg:.2f} ms/pg vs Rust {rs_t_pg:.2f} ms/pg "
+            f"({py_t_pg / max(0.001, rs_t_pg):.2f}x) [ort_load={vis['ort_load_us'] / 1000.0:.2f} ms]"
+        )

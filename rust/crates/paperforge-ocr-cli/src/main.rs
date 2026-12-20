@@ -1,13 +1,18 @@
-//! `paperforge-ocr-rs` CLI (Phase R1): version, doctor, bundle hash, shadow layout/Viterbi,
-//! and shadow PDFium L2 evidence extraction + binary cache.
+//! `paperforge-ocr-rs` CLI (Phase R2): version, doctor, bundle hash, shadow layout/Viterbi,
+//! shadow PDFium L2 evidence extraction + binary cache, and shadow ML arbiter + ONNX backbone.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process;
 use std::time::Instant;
 
+use paperforge_ocr_arbiter::{
+    apply_mc_neighborhood_stacker, preprocess_rgb_to_chw, probe_ort_library, roi_align_mean,
+    ArbiterHeads, HeadOutput, NpzArchive, OnnxBackbone, OnnxOptions, BACKBONE_INPUT_H,
+    BACKBONE_INPUT_W, DEFAULT_MAX_CACHED_PAGES,
+};
 use paperforge_ocr_core::{
     compute_result_hash, default_model_dir, dump_canonical_json, load_engine_manifest_json,
     load_model_manifest, verify_model_bundle, RESULT_HASH_ARTIFACTS,
@@ -116,7 +121,7 @@ fn default_one() -> f64 {
 
 fn usage() {
     eprintln!(
-        "Usage:\n  paperforge-ocr-rs --version\n  paperforge-ocr-rs doctor [--json]\n  paperforge-ocr-rs hash <bundle_dir> [--json]\n  paperforge-ocr-rs shadow-layout <input.json> [--json]\n  paperforge-ocr-rs shadow-evidence <pdf_path> [--pdfium-lib <path>] [--cache <path>] [--max-form-depth N] [--json]"
+        "Usage:\n  paperforge-ocr-rs --version\n  paperforge-ocr-rs doctor [--json]\n  paperforge-ocr-rs hash <bundle_dir> [--json]\n  paperforge-ocr-rs shadow-layout <input.json> [--json]\n  paperforge-ocr-rs shadow-evidence <pdf_path> [--pdfium-lib <path>] [--cache <path>] [--max-form-depth N] [--json]\n  paperforge-ocr-rs shadow-arbiter <model_dir> [--pdf <pdf>] [--pdfium-lib <path>] [--ort-lib <path>] [--input-json <features.json>] [--features-out <path.bin>] [--batch-size N] [--max-cached-pages N] [--json]"
     );
 }
 
@@ -143,6 +148,7 @@ fn cmd_doctor(as_json: bool) -> Result<(), String> {
 
     // Optional model manifest verification when env var or bundled path exists.
     let mut model_report = None;
+    let mut npz_keys_count: Option<usize> = None;
     let model_manifest_candidates: Vec<PathBuf> = [
         env::var_os("PAPERFORGE_OCR_MODEL_MANIFEST").map(PathBuf::from),
         Some(PathBuf::from(
@@ -163,6 +169,10 @@ fn cmd_doctor(as_json: bool) -> Result<(), String> {
                     .filter(|p| p.is_dir())
                     .or_else(|| cand.parent().map(Path::to_path_buf));
                 if let Some(dir) = model_dir {
+                    let npz_path = dir.join("ocr_arbiter_heads.npz");
+                    if npz_path.is_file() {
+                        npz_keys_count = NpzArchive::open(&npz_path).ok().map(|a| a.len());
+                    }
                     model_report = verify_model_bundle(&mm, &dir).ok();
                 }
             }
@@ -170,11 +180,16 @@ fn cmd_doctor(as_json: bool) -> Result<(), String> {
         }
     }
 
+    let ort_info = probe_ort_library(None);
+    let ort_available = ort_info.is_some();
+    let ort_version = ort_info.as_ref().map(|i| i.version.clone());
+    let ort_path = ort_info.map(|i| i.path);
+
     let report = serde_json::json!({
         "binary": "paperforge-ocr-rs",
         "version": VERSION,
         "engine_version": engine_version,
-        "phase": "R1",
+        "phase": "R2",
         "os": env::consts::OS,
         "arch": env::consts::ARCH,
         "crates": [
@@ -182,10 +197,15 @@ fn cmd_doctor(as_json: bool) -> Result<(), String> {
             "paperforge-ocr-core",
             "paperforge-ocr-layout",
             "paperforge-ocr-evidence",
+            "paperforge-ocr-arbiter",
             "paperforge-ocr-cli"
         ],
         "pdfium_available": pdfium_available,
         "pdfium_path": pdfium_path,
+        "ort_available": ort_available,
+        "ort_version": ort_version,
+        "ort_path": ort_path,
+        "npz_keys_count": npz_keys_count,
         "result_hash_artifacts": RESULT_HASH_ARTIFACTS,
         "model_verification": model_report,
     });
@@ -197,11 +217,15 @@ fn cmd_doctor(as_json: bool) -> Result<(), String> {
         );
     } else {
         println!(
-            "paperforge-ocr-rs {VERSION} (engine {engine_version}, phase R1, {}/{})",
+            "paperforge-ocr-rs {VERSION} (engine {engine_version}, phase R2, {}/{})",
             env::consts::OS,
             env::consts::ARCH
         );
         println!("pdfium_available: {pdfium_available}");
+        println!("ort_available: {ort_available}");
+        if let Some(cnt) = npz_keys_count {
+            println!("npz_keys_count: {cnt}");
+        }
         if let Some(mr) = model_report {
             println!(
                 "model_bundle {} ok={} dir={}",
@@ -618,6 +642,486 @@ fn cmd_shadow_evidence(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Debug, Deserialize)]
+struct McStackerInput {
+    probs: Vec<Vec<f64>>,
+    seq_ids: Vec<String>,
+    #[serde(default)]
+    container_ids: Option<Vec<String>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RoiAlignInput {
+    feat: Vec<f32>,
+    channels: usize,
+    feat_h: usize,
+    feat_w: usize,
+    boxes: Vec<[f32; 4]>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ArbiterBatchInput {
+    #[serde(default)]
+    heads: BTreeMap<String, Vec<Vec<f32>>>,
+    #[serde(default)]
+    pca: BTreeMap<String, Vec<Vec<f32>>>,
+    #[serde(default)]
+    tfidf_svd: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    mc_stacker: Option<McStackerInput>,
+    #[serde(default)]
+    roi_align: Option<RoiAlignInput>,
+}
+
+#[derive(Debug, Serialize)]
+struct PageFeatureSummary {
+    page: usize,
+    channels: usize,
+    feat_h: usize,
+    feat_w: usize,
+    render_w: u32,
+    render_h: u32,
+    mean: f32,
+    std: f32,
+    l2_norm: f32,
+    min: f32,
+    max: f32,
+    channel_means: Vec<f32>,
+    roi_full_page: Vec<f32>,
+}
+
+#[derive(Debug, Serialize)]
+struct VisionOutput {
+    pdf_path: String,
+    page_count: usize,
+    batch_size: usize,
+    dynamic_batch: bool,
+    ort_version: String,
+    ort_path: String,
+    cache_len: usize,
+    cache_capacity: usize,
+    ort_load_us: u128,
+    pdfium_open_us: u128,
+    render_us: u128,
+    preprocess_us: u128,
+    ort_us: u128,
+    total_us: u128,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    features_out: Option<String>,
+    pages: Vec<PageFeatureSummary>,
+}
+
+#[derive(Debug, Serialize)]
+struct ShadowArbiterOutput {
+    model_dir: String,
+    npz_key_count: usize,
+    npz_load_us: u128,
+    heads_loaded: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    heads_eval_us: Option<u128>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    head_results: Option<BTreeMap<String, HeadOutput>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pca_results: Option<BTreeMap<String, Vec<Vec<f32>>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tfidf_results: Option<BTreeMap<String, Vec<Vec<f32>>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mc_stacker_result: Option<Vec<Vec<f64>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    roi_align_result: Option<Vec<Vec<f32>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    vision: Option<VisionOutput>,
+}
+
+fn summarize_feature_map(
+    page: usize,
+    feat: &paperforge_ocr_arbiter::FeatureMap,
+    render_w: u32,
+    render_h: u32,
+) -> PageFeatureSummary {
+    let n = feat.data.len().max(1) as f64;
+    let mut sum = 0.0_f64;
+    let mut sum_sq = 0.0_f64;
+    let mut min_v = f32::INFINITY;
+    let mut max_v = f32::NEG_INFINITY;
+    for &v in &feat.data {
+        let vf = v as f64;
+        sum += vf;
+        sum_sq += vf * vf;
+        if v < min_v {
+            min_v = v;
+        }
+        if v > max_v {
+            max_v = v;
+        }
+    }
+    let mean = sum / n;
+    let var = (sum_sq / n - mean * mean).max(0.0);
+    let hw = (feat.feat_h * feat.feat_w).max(1);
+    let mut channel_means = Vec::with_capacity(feat.channels);
+    for c in 0..feat.channels {
+        let slice = &feat.data[c * hw..(c + 1) * hw];
+        let cs: f64 = slice.iter().map(|&v| v as f64).sum();
+        channel_means.push((cs / hw as f64) as f32);
+    }
+    let roi_full_page = roi_align_mean(
+        &feat.data,
+        feat.channels,
+        feat.feat_h,
+        feat.feat_w,
+        &[[0.0, 0.0, 1.0, 1.0]],
+    )
+    .into_iter()
+    .next()
+    .unwrap_or_default();
+
+    PageFeatureSummary {
+        page,
+        channels: feat.channels,
+        feat_h: feat.feat_h,
+        feat_w: feat.feat_w,
+        render_w,
+        render_h,
+        mean: mean as f32,
+        std: var.sqrt() as f32,
+        l2_norm: sum_sq.sqrt() as f32,
+        min: min_v,
+        max: max_v,
+        channel_means,
+        roi_full_page,
+    }
+}
+
+fn cmd_shadow_arbiter(args: &[String]) -> Result<(), String> {
+    if args.is_empty() {
+        return Err("shadow-arbiter requires <model_dir>".to_string());
+    }
+    let model_dir = PathBuf::from(&args[0]);
+    let mut pdf_path: Option<PathBuf> = None;
+    let mut pdfium_lib: Option<PathBuf> = None;
+    let mut ort_lib: Option<PathBuf> = None;
+    let mut input_json: Option<PathBuf> = None;
+    let mut features_out: Option<PathBuf> = None;
+    let mut batch_size: usize = 8;
+    let mut max_cached_pages: usize = DEFAULT_MAX_CACHED_PAGES;
+    let mut as_json = false;
+
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--pdf" => {
+                pdf_path = Some(PathBuf::from(
+                    args.get(i + 1)
+                        .ok_or_else(|| "--pdf requires a path".to_string())?,
+                ));
+                i += 2;
+            }
+            "--pdfium-lib" => {
+                pdfium_lib = Some(PathBuf::from(
+                    args.get(i + 1)
+                        .ok_or_else(|| "--pdfium-lib requires a path".to_string())?,
+                ));
+                i += 2;
+            }
+            "--ort-lib" => {
+                ort_lib = Some(PathBuf::from(
+                    args.get(i + 1)
+                        .ok_or_else(|| "--ort-lib requires a path".to_string())?,
+                ));
+                i += 2;
+            }
+            "--input-json" => {
+                input_json = Some(PathBuf::from(
+                    args.get(i + 1)
+                        .ok_or_else(|| "--input-json requires a path".to_string())?,
+                ));
+                i += 2;
+            }
+            "--features-out" => {
+                features_out =
+                    Some(PathBuf::from(args.get(i + 1).ok_or_else(|| {
+                        "--features-out requires a path".to_string()
+                    })?));
+                i += 2;
+            }
+            "--batch-size" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--batch-size requires an integer".to_string())?;
+                batch_size = val
+                    .parse::<usize>()
+                    .map_err(|e| format!("Invalid --batch-size `{val}`: {e}"))?
+                    .max(1);
+                i += 2;
+            }
+            "--max-cached-pages" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--max-cached-pages requires an integer".to_string())?;
+                max_cached_pages = val
+                    .parse::<usize>()
+                    .map_err(|e| format!("Invalid --max-cached-pages `{val}`: {e}"))?;
+                i += 2;
+            }
+            "--json" => {
+                as_json = true;
+                i += 1;
+            }
+            other => return Err(format!("Unknown flag for shadow-arbiter: {other}")),
+        }
+    }
+
+    let npz_path = model_dir.join("ocr_arbiter_heads.npz");
+    let t_npz = Instant::now();
+    let heads = ArbiterHeads::load_npz(&npz_path).map_err(|e| e.to_string())?;
+    let npz_load_us = t_npz.elapsed().as_micros();
+    let npz_key_count = heads.npz_key_count;
+    let heads_loaded = heads.loaded_head_names();
+
+    let mut heads_eval_us = None;
+    let mut head_results = None;
+    let mut pca_results = None;
+    let mut tfidf_results = None;
+    let mut mc_stacker_result = None;
+    let mut roi_align_result = None;
+
+    if let Some(ref in_path) = input_json {
+        let raw = fs::read_to_string(in_path)
+            .map_err(|e| format!("Failed reading {}: {e}", in_path.display()))?;
+        let batch_in: ArbiterBatchInput = serde_json::from_str(&raw)
+            .map_err(|e| format!("Invalid JSON in {}: {e}", in_path.display()))?;
+
+        let t_eval = Instant::now();
+        let mut h_out = BTreeMap::new();
+        for (name, rows) in &batch_in.heads {
+            let res = heads.predict_head(name, rows).map_err(|e| e.to_string())?;
+            h_out.insert(name.clone(), res);
+        }
+        let mut p_out = BTreeMap::new();
+        for (name, rows) in &batch_in.pca {
+            let proj = heads
+                .pca_projections
+                .get(name)
+                .ok_or_else(|| format!("Unknown PCA projection `{name}`"))?;
+            let mut projected = Vec::with_capacity(rows.len());
+            for row in rows {
+                projected.push(proj.project(row).map_err(|e| e.to_string())?);
+            }
+            p_out.insert(name.clone(), projected);
+        }
+        let mut t_out = BTreeMap::new();
+        for (name, texts) in &batch_in.tfidf_svd {
+            let tfidf = heads
+                .tfidf_svd
+                .get(name)
+                .ok_or_else(|| format!("Unknown TF-IDF/SVD `{name}`"))?;
+            t_out.insert(name.clone(), tfidf.transform_batch(texts));
+        }
+        if let Some(ref mc) = batch_in.mc_stacker {
+            let stacker = heads
+                .mc_stacker
+                .as_ref()
+                .ok_or_else(|| "seam1_mc_stack not present in NPZ".to_string())?;
+            mc_stacker_result = Some(
+                apply_mc_neighborhood_stacker(
+                    stacker,
+                    &mc.probs,
+                    &mc.seq_ids,
+                    mc.container_ids.as_deref(),
+                )
+                .map_err(|e| e.to_string())?,
+            );
+        }
+        if let Some(ref roi) = batch_in.roi_align {
+            roi_align_result = Some(roi_align_mean(
+                &roi.feat,
+                roi.channels,
+                roi.feat_h,
+                roi.feat_w,
+                &roi.boxes,
+            ));
+        }
+        heads_eval_us = Some(t_eval.elapsed().as_micros());
+        if !h_out.is_empty() {
+            head_results = Some(h_out);
+        }
+        if !p_out.is_empty() {
+            pca_results = Some(p_out);
+        }
+        if !t_out.is_empty() {
+            tfidf_results = Some(t_out);
+        }
+    }
+
+    let vision = if let Some(ref pdf) = pdf_path {
+        let onnx_path = model_dir.join("mobilenetv3_small_s16.onnx");
+        let t_total = Instant::now();
+
+        let t_ort_load = Instant::now();
+        let mut backbone = OnnxBackbone::load(
+            &onnx_path,
+            OnnxOptions {
+                ort_lib_path: ort_lib.clone(),
+                max_cached_pages,
+                ..OnnxOptions::default()
+            },
+        )
+        .map_err(|e| e.to_string())?;
+        let ort_load_us = t_ort_load.elapsed().as_micros();
+
+        let backend = match &pdfium_lib {
+            Some(p) => PdfiumBackend::with_library_path(p),
+            None => PdfiumBackend::new(),
+        };
+        let t_pdf_open = Instant::now();
+        let handle = backend.open(pdf).map_err(|e| e.to_string())?;
+        let pdfium_open_us = t_pdf_open.elapsed().as_micros();
+        let page_count = handle.page_count();
+
+        let per_img = 3 * BACKBONE_INPUT_H * BACKBONE_INPUT_W;
+        let mut render_us = 0_u128;
+        let mut preprocess_us = 0_u128;
+        let mut ort_us = 0_u128;
+        let mut pages_out = Vec::with_capacity(page_count);
+        let mut raw_dump: Vec<u8> = if features_out.is_some() {
+            Vec::with_capacity(page_count * 96 * 16 * 12 * 4)
+        } else {
+            Vec::new()
+        };
+
+        let mut chw_buf = vec![0.0_f32; batch_size.min(page_count.max(1)) * per_img];
+        let mut p_start = 0;
+        while p_start < page_count {
+            let p_end = (p_start + batch_size).min(page_count);
+            let chunk_n = p_end - p_start;
+            let mut dims = Vec::with_capacity(chunk_n);
+            chw_buf.resize(chunk_n * per_img, 0.0_f32);
+
+            for (offset, pno) in (p_start..p_end).enumerate() {
+                let t_r = Instant::now();
+                let (disp_w, disp_h, _rot) =
+                    handle.page_geometry(pno).map_err(|e| e.to_string())?;
+                let sx = BACKBONE_INPUT_W as f64 / disp_w.max(1.0);
+                let sy = BACKBONE_INPUT_H as f64 / disp_h.max(1.0);
+                let scale = sx.min(sy);
+                let bm = handle
+                    .render_page_bgr(pno, scale, true)
+                    .map_err(|e| e.to_string())?;
+                render_us += t_r.elapsed().as_micros();
+                dims.push((bm.width, bm.height));
+
+                let t_pp = Instant::now();
+                let dst = &mut chw_buf[offset * per_img..(offset + 1) * per_img];
+                preprocess_rgb_to_chw(
+                    &bm.bytes,
+                    bm.width as usize,
+                    bm.height as usize,
+                    bm.stride as usize,
+                    dst,
+                )
+                .map_err(|e| e.to_string())?;
+                preprocess_us += t_pp.elapsed().as_micros();
+            }
+
+            let t_o = Instant::now();
+            let feats = backbone
+                .run_chw_batch(&chw_buf[..chunk_n * per_img], chunk_n, batch_size)
+                .map_err(|e| e.to_string())?;
+            ort_us += t_o.elapsed().as_micros();
+
+            for (offset, feat) in feats.into_iter().enumerate() {
+                let page_num = p_start + offset + 1;
+                let (rw, rh) = dims[offset];
+                if features_out.is_some() {
+                    for &v in &feat.data {
+                        raw_dump.extend_from_slice(&v.to_le_bytes());
+                    }
+                }
+                pages_out.push(summarize_feature_map(page_num, &feat, rw, rh));
+                backbone.cache_feature_map(page_num, feat);
+            }
+            p_start = p_end;
+        }
+        drop(handle);
+
+        let features_out_str = if let Some(ref fout) = features_out {
+            fs::write(fout, &raw_dump)
+                .map_err(|e| format!("Failed writing {}: {e}", fout.display()))?;
+            Some(fout.display().to_string())
+        } else {
+            None
+        };
+
+        let total_us = t_total.elapsed().as_micros();
+        Some(VisionOutput {
+            pdf_path: pdf.display().to_string(),
+            page_count,
+            batch_size,
+            dynamic_batch: backbone.supports_dynamic_batch(),
+            ort_version: backbone.ort_version().to_string(),
+            ort_path: backbone.ort_path().to_string(),
+            cache_len: backbone.cache_len(),
+            cache_capacity: backbone.cache_capacity(),
+            ort_load_us,
+            pdfium_open_us,
+            render_us,
+            preprocess_us,
+            ort_us,
+            total_us,
+            features_out: features_out_str,
+            pages: pages_out,
+        })
+    } else {
+        None
+    };
+
+    let out = ShadowArbiterOutput {
+        model_dir: model_dir.display().to_string(),
+        npz_key_count,
+        npz_load_us,
+        heads_loaded,
+        heads_eval_us,
+        head_results,
+        pca_results,
+        tfidf_results,
+        mc_stacker_result,
+        roi_align_result,
+        vision,
+    };
+
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string(&out).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!(
+            "npz_keys={} npz_load_us={} heads={}",
+            out.npz_key_count,
+            out.npz_load_us,
+            out.heads_loaded.len()
+        );
+        if let Some(ev) = out.heads_eval_us {
+            println!("heads_eval_us={ev}");
+        }
+        if let Some(ref v) = out.vision {
+            println!(
+                "vision pages={} ort={} dynamic_batch={} render_us={} preprocess_us={} ort_us={} total_us={} cache={}/{}",
+                v.page_count,
+                v.ort_version,
+                v.dynamic_batch,
+                v.render_us,
+                v.preprocess_us,
+                v.ort_us,
+                v.total_us,
+                v.cache_len,
+                v.cache_capacity
+            );
+        }
+    }
+    Ok(())
+}
+
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() {
@@ -650,6 +1154,7 @@ fn main() {
             cmd_shadow_layout(Path::new(&args[1]))
         }
         "shadow-evidence" => cmd_shadow_evidence(&args[1..]),
+        "shadow-arbiter" => cmd_shadow_arbiter(&args[1..]),
         "-h" | "--help" | "help" => {
             usage();
             Ok(())
