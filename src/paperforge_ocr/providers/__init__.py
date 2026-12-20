@@ -8,6 +8,7 @@ from paperforge_ocr.providers.base import (
     ProviderStatus,
     compute_raw_hash,
     list_providers,
+    provider_aliases,
     register_provider,
     resolve_provider,
 )
@@ -24,6 +25,12 @@ from paperforge_ocr.providers.paddleocr import (
     normalize_paddleocr_payload,
 )
 from paperforge_ocr.providers.preparsed import PreParsedProvider
+from paperforge_ocr.providers.status import (
+    canonical_provider_name,
+    default_provider_for,
+    provider_status,
+    provider_statuses,
+)
 
 register_provider("paddleocr", PaddleOCRProvider, aliases=("paddle",))
 register_provider("mineru", MinerUProvider, aliases=("magic-pdf",))
@@ -44,6 +51,11 @@ __all__ = [
     "ProviderCancelled",
     "ProviderCapabilities",
     "ProviderStatus",
+    "canonical_provider_name",
+    "default_provider_for",
+    "provider_status",
+    "provider_aliases",
+    "provider_statuses",
     "compute_raw_hash",
     "list_providers",
     "normalize_mineru_payload",

@@ -13,11 +13,177 @@ from paperforge_ocr.providers.mineru import MinerUProviderError, normalize_miner
 from paperforge_ocr.providers.mineru_api import MinerUApiProvider, MinerUApiProviderError
 
 
+def _normalized_middle() -> dict[str, Any]:
+    return {
+        "schema": "docvortex.middle",
+        "schema_version": "2.0",
+        "extensions": {"docvortex_layout": {"pages": [{"width_pt": 612, "height_pt": 792}]}},
+        "pages": [{"page_idx": 0, "blocks": [
+            {"type": "doc_title", "bbox": [0.1, 0.2, 0.5, 0.4], "content": [{"type": "text", "content": "Title"}]},
+        ]}],
+    }
+
+
+def test_docvortex_normalized_bbox_is_kept_as_page_normalized() -> None:
+    doc = normalize_mineru_payload(_normalized_middle(), doc_id="norm")
+    blk = doc.pages[0].blocks[0]
+    assert blk.bbox.x0 == pytest.approx(0.1)
+    assert blk.bbox.y0 == pytest.approx(0.2)
+    assert blk.bbox.x1 == pytest.approx(0.5)
+    assert blk.bbox.y1 == pytest.approx(0.4)
+    assert blk.raw_bbox.x0 == pytest.approx(61.2)
+    assert blk.raw_bbox.y1 == pytest.approx(316.8)
+
+
+def test_openxlab_ak_sk_exchanges_for_bearer_token() -> None:
+    calls: list[tuple[str, dict[str, Any]]] = []
+
+    class AuthSession:
+        def request(self, method: str, url: str, **kwargs: Any) -> _Response:
+            calls.append((url, kwargs.get("json") or {}))
+            if url.endswith("/auth"):
+                return _Response({"msgCode": "10000", "data": {"msgCode": "10000", "data": {
+                    "nonce": "abc", "algorithm": "HmacSHA1"}}})
+            if url.endswith("/getJwt"):
+                return _Response({"msgCode": "10000", "data": {"msgCode": "10000", "data": {
+                    "jwt": "jwt-token"}}})
+            raise AssertionError(url)
+
+    provider = MinerUApiProvider(
+        token=None, access_key="ak-test", secret_key="sk-test",
+        openxlab_auth_url="https://openxlab.test/open/", session=AuthSession(),
+    )
+    assert provider._ensure_token() == "jwt-token"
+    assert provider.token == "jwt-token"
+    assert calls[0][0].endswith("/auth") and calls[0][1] == {"ak": "ak-test"}
+    assert calls[1][0].endswith("/getJwt") and calls[1][1]["ak"] == "ak-test"
+    assert calls[1][1]["d"]
+
+
 def _middle(*, bbox: bool = True) -> dict[str, Any]:
     block = {"type": "text", "text": "Hello 4.x", "bbox": [10, 20, 100, 50]} if bbox else {"type": "text", "text": "Hello 4.x"}
     return {"schema": "docvortex.middle", "schema_version": "2.0", "metadata": {"producer": {"version": "4.1"}},
             "extensions": {"docvortex_layout": {"pages": [{"width_pt": 612, "height_pt": 792}]}},
             "pages": [{"page_idx": 0, "blocks": [block]}]}
+
+
+def test_docvortex_middle_flattens_nested_captions_and_maps_paragraph_titles() -> None:
+    payload = {
+        "schema": "docvortex.middle",
+        "schema_version": "2.0",
+        "metadata": {"producer": {"version": "4.4.1"}},
+        "extensions": {"docvortex_layout": {"pages": [{"width_pt": 612, "height_pt": 792}]}},
+        "pages": [{
+            "page_idx": 0,
+            "blocks": [
+                {
+                    "type": "paragraph_title",
+                    "bbox": [0.1, 0.2, 0.5, 0.24],
+                    "content": [{"type": "text", "content": "1. Introduction"}],
+                },
+                {
+                    "type": "chart",
+                    "bbox": [0.1, 0.3, 0.5, 0.6],
+                    "content": [
+                        {"type": "chart_body", "bbox": [0.1, 0.3, 0.5, 0.5], "image_path": "images/c.jpg", "content": ""},
+                        {
+                            "type": "chart_caption",
+                            "bbox": [0.1, 0.52, 0.5, 0.56],
+                            "content": [{"type": "text", "content": "Figure 1. Nested chart caption."}],
+                        },
+                    ],
+                },
+                {
+                    "type": "table",
+                    "bbox": [0.1, 0.65, 0.5, 0.85],
+                    "content": [
+                        {
+                            "type": "table_caption",
+                            "bbox": [0.1, 0.63, 0.5, 0.67],
+                            "content": [{"type": "text", "content": "Table 1. Nested table caption."}],
+                        },
+                        {"type": "table_body", "bbox": [0.1, 0.67, 0.5, 0.85], "content": "<table><tr><td>A</td></tr></table>"},
+                    ],
+                },
+            ],
+        }],
+    }
+    doc = normalize_mineru_payload(payload, doc_id="nested")
+    labels = [b.raw_label for b in doc.pages[0].blocks]
+    assert labels == ["paragraph_title", "image", "figure_title", "table_title", "table"]
+    assert doc.pages[0].blocks[2].text == "Figure 1. Nested chart caption."
+    assert doc.pages[0].blocks[3].text == "Table 1. Nested table caption."
+    assert doc.pages[0].blocks[2].bbox.y0 == pytest.approx(0.52)
+    assert doc.pages[0].blocks[4].bbox.y1 == pytest.approx(0.85)
+
+
+def test_docvortex_preserves_math_image_path_and_heading_level() -> None:
+    payload = {
+        "schema": "docvortex.middle",
+        "schema_version": "2.0",
+        "extensions": {"docvortex_layout": {"pages": [{"width_pt": 612, "height_pt": 792}]}},
+        "pages": [{
+            "page_idx": 0,
+            "blocks": [
+                {
+                    "type": "text",
+                    "bbox": [0.1, 0.2, 0.8, 0.25],
+                    "content": [
+                        {"type": "text", "content": "Energy "},
+                        {"type": "equation_inline", "content": "x^2"},
+                        {"type": "text", "content": " is minimized."},
+                    ],
+                },
+                {
+                    "type": "paragraph_title",
+                    "bbox": [0.1, 0.3, 0.5, 0.34],
+                    "level": 2,
+                    "content": [{"type": "text", "content": "2.1 Method"}],
+                },
+                {
+                    "type": "chart",
+                    "bbox": [0.1, 0.4, 0.5, 0.7],
+                    "content": [{
+                        "type": "chart_body",
+                        "bbox": [0.1, 0.4, 0.5, 0.62],
+                        "image_path": "images/page_1_chart_1.jpg",
+                        "content": "",
+                    }],
+                },
+            ],
+        }],
+    }
+    doc = normalize_mineru_payload(payload, doc_id="adapter")
+    assert doc.pages[0].blocks[0].text == "Energy\n$x^2$\nis minimized."
+    assert doc.pages[0].blocks[1].raw_label == "paragraph_title"
+    assert doc.pages[0].blocks[1].extra["text_level"] == 2
+    assert doc.pages[0].blocks[2].extra["img_path"] == "images/page_1_chart_1.jpg"
+
+
+def test_structured_content_fallback_normalizes_without_schema_tag() -> None:
+    payload = {
+        "metadata": {"producer": {"version": "4.4.1"}},
+        "extensions": {"docvortex_layout": {"pages": [{"width_pt": 612, "height_pt": 792}]}},
+        "pages": [{
+            "page_idx": 0,
+            "blocks": [
+                {"type": "paragraph_title", "bbox": [0.1, 0.2, 0.5, 0.24], "content": "1. Introduction"},
+                {"type": "image", "bbox": [0.1, 0.3, 0.5, 0.6], "content": ""},
+            ],
+        }],
+    }
+    doc = normalize_mineru_payload(payload, doc_id="structured")
+    assert [b.raw_label for b in doc.pages[0].blocks] == ["paragraph_title", "image"]
+    assert doc.pages[0].blocks[0].text == "1. Introduction"
+
+
+def test_cloud_api_accepts_uploading_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(sys.modules, "pypdfium2", None)
+    pdf = tmp_path / "x.pdf"
+    pdf.write_bytes(b"%PDF-fake")
+    session = _Session(["uploading", "done"])
+    doc = MinerUApiProvider(token="test", session=session, poll_interval_s=0, retry_backoff_s=0).parse_document(pdf)
+    assert doc.pages[0].blocks[0].text == "cloud"
 
 
 def test_docvortex_middle_preserves_geometry_and_rejects_missing_bbox() -> None:
@@ -233,6 +399,8 @@ def test_tasks_api_does_not_leak_auth_to_external_upload(tmp_path: Path, monkeyp
 def test_tasks_api_cancel_event_cancels_remote_task(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import threading
 
+    from paperforge_ocr.providers.base import ProviderCancelled
+
     monkeypatch.setitem(sys.modules, "pypdfium2", None)
     pdf = tmp_path / "cancel.pdf"
     pdf.write_bytes(b"%PDF")
@@ -253,7 +421,7 @@ def test_tasks_api_cancel_event_cancels_remote_task(tmp_path: Path, monkeypatch:
             raise AssertionError((method, url))
 
     session = CancelSession()
-    with pytest.raises(MinerUApiProviderError, match="canceled"):
+    with pytest.raises(ProviderCancelled, match="canceled"):
         MinerUApiProvider(token="secret", session=session, poll_interval_s=1).parse_document(
             pdf, cancel_event=event,
         )

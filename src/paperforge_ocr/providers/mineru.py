@@ -27,9 +27,14 @@ from paperforge_ocr.providers.base import (
 MINERU_LABEL_MAP: dict[str, str] = {
     "text": "text",
     "title": "paragraph_title",
+    "paragraph_title": "paragraph_title",
     "doc_title": "doc_title",
+    "abstract": "abstract",
     "image": "image",
     "image_body": "image",
+    "figure": "image",
+    "figure_body": "image",
+    "figure_caption": "figure_title",
     "image_caption": "figure_title",
     "image_footnote": "footnote",
     "table": "table",
@@ -50,6 +55,9 @@ MINERU_LABEL_MAP: dict[str, str] = {
     "list": "text",
     "index": "reference_content",
     "chart": "image",
+    "chart_body": "image",
+    "chart_caption": "figure_title",
+    "chart_footnote": "footnote",
 }
 
 
@@ -139,20 +147,93 @@ def _is_docvortex_middle(payload: Any) -> bool:
     return "docvortex.middle" in schema
 
 
+_INLINE_MATH_TYPES = {"equation_inline", "inline_equation", "inline_formula", "formula_inline"}
+_DISPLAY_MATH_TYPES = {
+    "equation_display",
+    "display_equation",
+    "interline_equation",
+    "display_formula",
+    "equation_block",
+}
+
+
+def _wrap_math_text(value: Any, node_type: str) -> str:
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    kind = (node_type or "").strip().lower()
+    if kind in _INLINE_MATH_TYPES:
+        if text.startswith("$") or text.startswith("\\("):
+            return text
+        return f"${text}$"
+    if kind in _DISPLAY_MATH_TYPES:
+        if text.startswith("$$") or text.startswith("\\["):
+            return text
+        return f"$${text}$$"
+    return text
+
+
+def _middle_content_item_text(item: Mapping[str, Any]) -> str:
+    node_type = str(item.get("type") or "").strip().lower()
+    raw = item.get("text")
+    if raw is None:
+        raw = item.get("content")
+    if raw is None:
+        raw = item.get("html")
+    if isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
+        parts = [_middle_content_item_text(child) for child in raw if isinstance(child, Mapping)]
+        text = "\n".join(part for part in parts if part)
+    else:
+        text = str(raw or "")
+    return _wrap_math_text(text, node_type)
+
+
 def _middle_block_text(block: Mapping[str, Any]) -> str:
     for key in ("text", "html"):
         if block.get(key):
-            return str(block[key])
+            return _wrap_math_text(block[key], str(block.get("type") or ""))
     content = block.get("content")
     if isinstance(content, Sequence) and not isinstance(content, (str, bytes)):
-        parts = [
-            str(item.get("text") or item.get("content") or item.get("html") or "")
-            for item in content if isinstance(item, Mapping)
-        ]
+        parts = [_middle_content_item_text(item) for item in content if isinstance(item, Mapping)]
         text = "\n".join(part for part in parts if part)
         if text:
             return text
+    elif content is not None:
+        wrapped = _wrap_math_text(content, str(block.get("type") or ""))
+        if wrapped:
+            return wrapped
     return _extract_lines_text(block)
+
+
+def _flatten_docvortex_blocks(blocks: Sequence[Any]) -> list[Mapping[str, Any]]:
+    """Flatten MinerU 4.x composite blocks whose ``content`` children carry bboxes.
+
+    For example ``chart``/``image``/``table`` parents can nest ``*_body`` and
+    ``*_caption`` children; two-column grouped blocks can nest paragraph blocks.
+    Leaf text spans have no bbox and stay inside their parent.
+    """
+    flattened: list[Mapping[str, Any]] = []
+    for block in blocks:
+        if not isinstance(block, Mapping):
+            continue
+        content = block.get("content")
+        children: list[Mapping[str, Any]] = []
+        if isinstance(content, Sequence) and not isinstance(content, (str, bytes)):
+            for item in content:
+                if not isinstance(item, Mapping):
+                    continue
+                bbox = item.get("bbox")
+                if (
+                    isinstance(bbox, Sequence)
+                    and not isinstance(bbox, (str, bytes))
+                    and len(bbox) >= 4
+                ):
+                    children.append(item)
+        if children:
+            flattened.extend(_flatten_docvortex_blocks(children))
+        else:
+            flattened.append(block)
+    return flattened
 
 
 def _normalize_docvortex_middle(
@@ -182,11 +263,12 @@ def _normalize_docvortex_middle(
         else:
             pw = float(layout.get("width_pt") or page_info.get("width_pt") or 595.0)
             ph = float(layout.get("height_pt") or page_info.get("height_pt") or 842.0)
-        blocks = page_info.get("blocks") or []
-        if not any(isinstance(b, Mapping) and any(b.get(k) is not None for k in ("bbox", "box", "position")) for b in blocks):
+        raw_blocks = page_info.get("blocks") or []
+        if not any(isinstance(b, Mapping) and any(b.get(k) is not None for k in ("bbox", "box", "position")) for b in raw_blocks):
             raise MinerUProviderError(
                 f"MinerU 4.x docvortex.middle page {pg} has no block bbox; without bbox, L1 geometry cannot be constructed"
             )
+        blocks = _flatten_docvortex_blocks(raw_blocks)
         ir_blocks: list[RawBlock] = []
         for order_idx, blk in enumerate(blocks):
             if not isinstance(blk, Mapping):
@@ -197,18 +279,39 @@ def _normalize_docvortex_middle(
                 mtype = {"figure": "image_caption", "image": "image_caption", "table": "table_caption"}.get(
                     subtype, subtype if subtype.endswith("_caption") else f"{subtype}_caption"
                 )
-            label = map_mineru_label(mtype, text_level=blk.get("text_level"), page=pg, order_on_page=order_idx)
+            label = map_mineru_label(
+                mtype,
+                text_level=blk.get("text_level", blk.get("level")),
+                page=pg,
+                order_on_page=order_idx,
+            )
             coords = _safe_bbox(blk.get("bbox") or blk.get("box") or blk.get("position"))
-            raw_box = BBox.from_xyxy(coords, CoordinateSpace.PROVIDER)
+            # MinerU 4.x docvortex.middle emits [0, 1] normalized bboxes.
+            # Treat those directly as PAGE_NORMALIZED instead of dividing by page points.
+            if 0.0 <= coords[0] <= coords[2] <= 1.5 and 0.0 <= coords[1] <= coords[3] <= 1.5:
+                raw_box = BBox.from_xyxy(
+                    [coords[0] * pw, coords[1] * ph, coords[2] * pw, coords[3] * ph],
+                    CoordinateSpace.PROVIDER,
+                )
+                normalized_box = BBox.from_xyxy(coords, CoordinateSpace.PAGE_NORMALIZED)
+            else:
+                raw_box = BBox.from_xyxy(coords, CoordinateSpace.PROVIDER)
+                normalized_box = raw_box.normalize(pw, ph, clamp=True)
             text = _middle_block_text(blk)
             extra: dict[str, Any] = {"mineru_type": mtype}
             if blk.get("type") and str(blk.get("type")).lower() not in MINERU_LABEL_MAP:
                 extra["mineru_type"] = str(blk.get("type"))
             if subtype:
                 extra["mineru_subtype"] = subtype
+            text_level = blk.get("text_level", blk.get("level"))
+            if text_level is not None:
+                extra["text_level"] = text_level
+            image_path = blk.get("image_path") or blk.get("img_path")
+            if image_path:
+                extra["img_path"] = str(image_path)
             ir_blocks.append(RawBlock(
                 block_id=f"p{pg}_b{order_idx}", page=pg, text=text, raw_label=label,
-                raw_order=order_idx, bbox=raw_box.normalize(pw, ph, clamp=True),
+                raw_order=order_idx, bbox=normalized_box,
                 raw_bbox=raw_box, extra=extra,
             ))
         pages.append(RawPage(page=pg, width=pw, height=ph, blocks=tuple(ir_blocks), rotation=0))
@@ -221,6 +324,20 @@ def _normalize_docvortex_middle(
 
 def _is_middle_json(payload: Any) -> bool:
     return isinstance(payload, Mapping) and isinstance(payload.get("pdf_info"), Sequence)
+
+
+def _is_structured_content_json(payload: Any) -> bool:
+    """MinerU 4.x ``structured_content.json`` shares docvortex page/block shape without a schema tag."""
+    if not isinstance(payload, Mapping):
+        return False
+    pages = payload.get("pages")
+    return (
+        isinstance(pages, Sequence)
+        and not isinstance(pages, (str, bytes))
+        and bool(pages)
+        and isinstance(pages[0], Mapping)
+        and isinstance(pages[0].get("blocks"), Sequence)
+    )
 
 
 def _is_content_list_json(payload: Any) -> bool:
@@ -495,7 +612,7 @@ def normalize_mineru_payload(
     """Normalize a MinerU ``content_list.json`` or ``middle.json`` payload into L1 RawDocument."""
     if isinstance(raw_payload, RawDocument):
         return raw_payload
-    if _is_docvortex_middle(raw_payload):
+    if _is_docvortex_middle(raw_payload) or _is_structured_content_json(raw_payload):
         return _normalize_docvortex_middle(raw_payload, doc_id=doc_id, provider_version=provider_version)
     if _is_middle_json(raw_payload):
         return _normalize_middle_json(raw_payload, doc_id=doc_id, provider_version=provider_version)
@@ -585,7 +702,7 @@ class MinerUProvider:
         for key in list(env):
             # Scrub credentials generically so no host or provider token leaks
             # into the local MinerU child process.
-            if key.upper().endswith(("_API_KEY", "_KEY", "_TOKEN", "_SECRET", "_PASSWORD")):
+            if key.upper().endswith(("_API_KEY", "_KEY", "_TOKEN", "_SECRET", "_PASSWORD", "_AK", "_SK")):
                 env.pop(key, None)
         return env
 
@@ -652,7 +769,7 @@ class MinerUProvider:
                     continue
             if proc.returncode != 0:
                 raise MinerUProviderError(
-                    f"Local MinerU failed ({proc.returncode}): {proc.stderr[:300]}. "
+                    f"Local MinerU failed ({proc.returncode}): {(stderr or '')[:300]}. "
                     "Install/upgrade MinerU and verify its local model dependencies."
                 )
             for archive in out_dir.rglob("*.zip"):

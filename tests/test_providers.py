@@ -129,6 +129,59 @@ def test_preparsed_imports_raw_jsonl_and_raw_document_json(tmp_path: Path) -> No
     assert doc_from_json == doc_from_jsonl
 
 
+def test_provider_statuses_share_one_schema_and_never_expose_secrets(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from paperforge_ocr.providers import provider_status, provider_statuses
+
+    monkeypatch.setenv("PADDLEOCR_ACCESS_TOKEN", "paddle-secret")
+    monkeypatch.setenv("MINERU_ACCESS_KEY", "ak-secret")
+    monkeypatch.setenv("MINERU_SECRET_KEY", "sk-secret")
+    snapshots = {item["name"]: item for item in provider_statuses()}
+    assert {"paddleocr", "mineru", "mineru-api", "preparsed"} <= set(snapshots)
+    required = {
+        "name",
+        "aliases",
+        "provider_name",
+        "provider_version",
+        "execution_mode",
+        "coordinate_space",
+        "supports_tables",
+        "supports_formulas",
+        "supports_reading_order",
+        "max_batch_pages",
+        "state",
+        "ready",
+        "reason",
+        "credential_env",
+        "help_url",
+    }
+    for item in snapshots.values():
+        assert required <= set(item)
+        assert item["state"] in {"ready", "auth_required", "dependency_missing"}
+        assert item["ready"] is (item["state"] == "ready")
+        payload = json.dumps(item)
+        assert "paddle-secret" not in payload
+        assert "ak-secret" not in payload
+        assert "sk-secret" not in payload
+    assert snapshots["paddleocr"]["ready"] is True
+    assert snapshots["mineru-api"]["ready"] is True
+    assert provider_status("paddle")["name"] == "paddleocr"
+    assert provider_status("mineru-cloud")["name"] == "mineru-api"
+
+    monkeypatch.delenv("PADDLEOCR_ACCESS_TOKEN", raising=False)
+    monkeypatch.delenv("PADDLEOCR_API_TOKEN", raising=False)
+    monkeypatch.delenv("MINERU_API_KEY", raising=False)
+    monkeypatch.delenv("MINERU_TOKEN", raising=False)
+    monkeypatch.delenv("MINERU_ACCESS_KEY", raising=False)
+    monkeypatch.delenv("MINERU_SECRET_KEY", raising=False)
+    monkeypatch.delenv("OPENXLAB_AK", raising=False)
+    monkeypatch.delenv("OPENXLAB_SK", raising=False)
+    assert provider_status("paddleocr")["state"] == "auth_required"
+    assert provider_status("mineru-api")["state"] == "auth_required"
+    assert provider_status("preparsed")["ready"] is True
+
+
 def test_normalize_paddleocr_payload_rejects_malformed_pruned_result() -> None:
     from paperforge_ocr.providers.paddleocr import normalize_paddleocr_payload
 

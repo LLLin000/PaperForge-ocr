@@ -7,6 +7,7 @@ import hashlib
 import importlib.util
 import json
 import sys
+import threading
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -15,7 +16,7 @@ from paperforge_ocr import __version__
 from paperforge_ocr.arbiter import DEFAULT_MODELS_DIR
 from paperforge_ocr.export import project_bundle
 from paperforge_ocr.ir import export_ir_schemas
-from paperforge_ocr.providers import list_providers, resolve_provider
+from paperforge_ocr.providers import ProviderCancelled, default_provider_for, provider_statuses
 from paperforge_ocr.runtime import EngineOptions, derive_document, parse_document
 from paperforge_ocr.storage import DocumentBundle
 
@@ -30,6 +31,14 @@ def _provider_config(value: str) -> dict[str, Any]:
     if not isinstance(config, dict):
         raise argparse.ArgumentTypeError("provider config must be a JSON object")
     return config
+
+
+def _provider_config_file(path: str) -> dict[str, Any]:
+    try:
+        raw = Path(path).read_text(encoding="utf-8")
+    except OSError as exc:
+        raise argparse.ArgumentTypeError(f"cannot read provider config file {path!r}: {exc}") from exc
+    return _provider_config(raw)
 
 
 
@@ -74,13 +83,15 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     }
     models = _check_models_bundle()
     required_ok = all(deps[k] for k in ("pypdfium2", "numpy", "onnxruntime", "pillow")) and bool(models.get("ok"))
+    statuses = provider_statuses()
     report = {
         "version": __version__,
         "python": sys.version.split()[0],
         "status": "ok" if required_ok else "degraded",
         "dependencies": deps,
         "models": models,
-        "providers": list(list_providers()),
+        "providers": [item["name"] for item in statuses],
+        "provider_status": statuses,
     }
     if args.json:
         _print_json(report)
@@ -91,34 +102,22 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
             print(f"  dep {name}: {tag}")
         print(f"  models ({models.get('bundle_version', '?')}): {'OK' if models.get('ok') else 'FAIL'}")
         print(f"  providers: {', '.join(report['providers'])}")
+        for item in statuses:
+            tag = "READY" if item["ready"] else item["state"].upper()
+            print(f"    {item['name']}: {tag} ({item['reason']})")
     return 0 if required_ok else 1
 
 
 def _cmd_providers(args: argparse.Namespace) -> int:
-    items: list[dict[str, Any]] = []
-    for name in list_providers():
-        prov = resolve_provider(name)
-        caps = prov.capabilities
-        items.append(
-            {
-                "name": name,
-                "provider_name": caps.provider_name,
-                "provider_version": caps.provider_version,
-                "execution_mode": caps.execution_mode.value,
-                "coordinate_space": caps.coordinate_space.value,
-                "supports_tables": caps.supports_tables,
-                "supports_formulas": caps.supports_formulas,
-                "supports_reading_order": caps.supports_reading_order,
-                "max_batch_pages": caps.max_batch_pages,
-            }
-        )
+    items = provider_statuses()
     if args.json:
         _print_json({"providers": items})
     else:
         for item in items:
             print(
-                f"{item['name']} ({item['provider_version']}, mode={item['execution_mode']}, "
-                f"tables={item['supports_tables']}, formulas={item['supports_formulas']})"
+                f"{item['name']}: {item['state']} ({item['reason']}) "
+                f"[{item['provider_version']}, mode={item['execution_mode']}, "
+                f"tables={item['supports_tables']}, formulas={item['supports_formulas']}]"
             )
     return 0
 
@@ -138,6 +137,7 @@ def _cmd_schema(args: argparse.Namespace) -> int:
 def _result_summary(res: Any) -> dict[str, Any]:
     return {
         "doc_id": res.doc_id,
+        "provider": res.raw_document.provider_name,
         "bundle_dir": str(res.bundle_dir),
         "result_hash": res.result_hash,
         "raw_hash": res.raw_document.raw_hash,
@@ -168,18 +168,62 @@ def _cmd_parse(args: argparse.Namespace) -> int:
     progress = None
     if args.progress:
         def progress(event: str, payload: dict[str, object]) -> None:
-            print(json.dumps({"event": event, **payload}, ensure_ascii=False))
+            print(json.dumps({"event": event, **payload}, ensure_ascii=False), flush=True)
 
-    res = parse_document(
-        args.source,
-        args.bundle,
-        doc_id=args.doc_id,
-        pdf_path=args.pdf,
-        provider=args.provider,
-        provider_config=args.provider_config,
-        options=_options_from_args(args),
-        progress=progress,
+    provider_config = (
+        args.provider_config_file
+        if args.provider_config_file is not None
+        else args.provider_config
     )
+
+    cancel_event: threading.Event | None = None
+    stop_watching: threading.Event | None = None
+    if args.cancel_stdin:
+        cancel_event = threading.Event()
+        stop_watching = threading.Event()
+
+        def _watch_cancel_stdin() -> None:
+            if sys.stdin is None:
+                return
+            try:
+                for line in sys.stdin:
+                    if stop_watching.is_set():
+                        break
+                    if line.strip().lower() in {"cancel", "stop", "q"}:
+                        cancel_event.set()
+                        break
+            except (OSError, ValueError):
+                return
+
+        threading.Thread(
+            target=_watch_cancel_stdin,
+            name="paperforge-ocr-cancel-stdin",
+            daemon=True,
+        ).start()
+
+    parse_kwargs: dict[str, Any] = {
+        "doc_id": args.doc_id,
+        "pdf_path": args.pdf,
+        "provider": args.provider or default_provider_for(args.source),
+        "provider_config": provider_config,
+        "options": _options_from_args(args),
+        "progress": progress,
+    }
+    if cancel_event is not None:
+        parse_kwargs["cancel_event"] = cancel_event
+
+    try:
+        res = parse_document(args.source, args.bundle, **parse_kwargs)
+    except ProviderCancelled:
+        if args.progress:
+            print(json.dumps({"event": "cancelled"}, ensure_ascii=False), flush=True)
+        else:
+            print("cancelled", file=sys.stderr, flush=True)
+        return 130
+    finally:
+        if stop_watching is not None:
+            stop_watching.set()
+
     summary = _result_summary(res)
     if args.json:
         _print_json(summary)
@@ -300,17 +344,29 @@ def build_parser() -> argparse.ArgumentParser:
         help="Output DocumentBundle directory.",
     )
     p_parse.add_argument("--doc-id", default=None, help="Override document identifier.")
-    p_parse.add_argument("--provider", default="preparsed", help="OCR provider name (default: preparsed).")
-    p_parse.add_argument(
+    p_parse.add_argument("--provider", default=None, help="OCR provider name (default: paddleocr for PDF, preparsed otherwise).")
+    config_group = p_parse.add_mutually_exclusive_group()
+    config_group.add_argument(
         "--provider-config",
         type=_provider_config,
         default=None,
         help="Provider configuration as a JSON object.",
     )
+    config_group.add_argument(
+        "--provider-config-file",
+        type=_provider_config_file,
+        default=None,
+        help="Path to a JSON file containing provider configuration as an object.",
+    )
     p_parse.add_argument(
         "--progress",
         action="store_true",
         help="Print provider progress events as JSONL before the summary.",
+    )
+    p_parse.add_argument(
+        "--cancel-stdin",
+        action="store_true",
+        help="Watch stdin for cancel/stop/q lines to cancel the running OCR operation.",
     )
     _add_engine_flags(p_parse)
     p_parse.set_defaults(func=_cmd_parse)

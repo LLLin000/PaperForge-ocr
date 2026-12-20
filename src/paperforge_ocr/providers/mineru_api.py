@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import base64
 import email.utils
+import hmac
 import json
 import os
 import random
@@ -18,7 +20,7 @@ from uuid import uuid4
 
 from paperforge_ocr.ir.geometry import CoordinateSpace
 from paperforge_ocr.ir.layers import RawDocument
-from paperforge_ocr.providers.base import ExecutionMode, ProviderCapabilities
+from paperforge_ocr.providers.base import ExecutionMode, ProviderCancelled, ProviderCapabilities
 from paperforge_ocr.providers.mineru import MinerUProviderError, normalize_mineru_payload
 
 
@@ -34,7 +36,8 @@ class MinerUApiProvider:
         job_timeout_s: float = 600, poll_interval_s: float = 3.0, max_retries: int = 3,
         retry_backoff_s: float = 1.0, session: Any = None, transport: Any = None,
         max_upload_mb: int = 200, api_protocol: str = "auto", tier: str | None = None,
-        ocr_mode: str = "auto",
+        ocr_mode: str = "auto", access_key: str | None = None,
+        secret_key: str | None = None, openxlab_auth_url: str | None = None,
     ) -> None:
         if model_version not in {"pipeline", "vlm", "MinerU-HTML"}:
             raise ValueError(f"Unsupported MinerU API model_version: {model_version}")
@@ -44,7 +47,18 @@ class MinerUApiProvider:
             raise ValueError(f"Unsupported MinerU API tier: {tier}")
         if ocr_mode not in {"auto", "txt", "ocr"}:
             raise ValueError(f"Unsupported MinerU API ocr_mode: {ocr_mode}")
-        self.token = token or os.getenv("MINERU_API_KEY")
+        self.token = token or os.getenv("MINERU_API_KEY") or os.getenv("MINERU_TOKEN")
+        self.access_key = (
+            access_key or os.getenv("MINERU_ACCESS_KEY") or os.getenv("OPENXLAB_AK") or ""
+        )
+        self.secret_key = (
+            secret_key or os.getenv("MINERU_SECRET_KEY") or os.getenv("OPENXLAB_SK") or ""
+        )
+        self.openxlab_auth_url = (
+            openxlab_auth_url
+            or os.getenv("OPENXLAB_AUTH_URL")
+            or "https://openapi.openxlab.org.cn/api/v1/sso-be/api/v1/open/"
+        ).rstrip("/") + "/"
         configured_url = (
             base_url or os.getenv("MINERU_API_URL") or os.getenv("MINERU_API_BASE_URL")
         )
@@ -91,14 +105,74 @@ class MinerUApiProvider:
             self._session = requests.Session()
         return self._session
 
+    @staticmethod
+    def _openxlab_payload(data: Mapping[str, Any], action: str) -> Mapping[str, Any]:
+        body: Any = data
+        for _ in range(3):
+            if not isinstance(body, Mapping):
+                break
+            if isinstance(body.get("data"), Mapping):
+                body = body["data"]
+                continue
+            break
+        if not isinstance(body, Mapping):
+            raise MinerUApiProviderError(f"OpenXLab {action} returned an invalid payload")
+        if str(data.get("msgCode") or data.get("code") or "") not in ("", "0", "10000"):
+            raise MinerUApiProviderError(
+                f"OpenXLab {action} failed: {data.get('msg') or data.get('message') or 'unknown error'}"
+            )
+        return body
+
+    def _ensure_token(self, cancel_event: Any = None) -> str:
+        if self.token:
+            return self.token
+        if not (self.access_key and self.secret_key):
+            raise MinerUApiProviderError(
+                "MinerU API requires MINERU_API_KEY or "
+                "MINERU_ACCESS_KEY + MINERU_SECRET_KEY (OpenXLab AK/SK)"
+            )
+        headers = {"Content-Type": "application/json", "accept": "application/json"}
+        auth_response = self._request(
+            "POST",
+            self.openxlab_auth_url + "auth",
+            authenticated=False,
+            cancel_event=cancel_event,
+            json={"ak": self.access_key.strip()},
+            headers=headers,
+        )
+        auth_data = self._openxlab_payload(self._json(auth_response), "auth")
+        nonce = str(auth_data.get("nonce") or "")
+        algorithm = str(auth_data.get("algorithm") or "HmacSHA256")
+        if not nonce:
+            raise MinerUApiProviderError("OpenXLab auth response omitted nonce")
+        digestmod = algorithm[4:] if algorithm.startswith("Hmac") else algorithm
+        digest = hmac.new(
+            self.secret_key.strip().encode("utf-8"),
+            nonce.encode("utf-8"),
+            digestmod,
+        ).digest()
+        signature = base64.b64encode(digest).decode("ascii")
+        jwt_response = self._request(
+            "POST",
+            self.openxlab_auth_url + "getJwt",
+            authenticated=False,
+            cancel_event=cancel_event,
+            json={"ak": self.access_key.strip(), "d": signature},
+            headers=headers,
+        )
+        jwt_data = self._openxlab_payload(self._json(jwt_response), "getJwt")
+        token = str(jwt_data.get("jwt") or "")
+        if not token:
+            raise MinerUApiProviderError("OpenXLab getJwt response omitted jwt")
+        self.token = token
+        return token
+
     def _request(
         self, method: str, url: str, *, authenticated: bool = True, cancel_event: Any = None, **kwargs: Any,
     ) -> Any:
         headers = dict(kwargs.pop("headers", {}) or {})
         if authenticated:
-            if not self.token:
-                raise MinerUApiProviderError("MINERU_API_KEY is required to OCR a PDF with MinerU API v4")
-            headers["Authorization"] = f"Bearer {self.token}"
+            headers["Authorization"] = f"Bearer {self._ensure_token(cancel_event)}"
         for attempt in range(self.max_retries + 1):
             try:
                 body = kwargs.get("data")
@@ -157,8 +231,9 @@ class MinerUApiProvider:
 
     def cancel(self) -> bool:
         """Cancel the active v1 task, if one has been created."""
-        if not self._current_task_id or not self.token:
+        if not self._current_task_id:
             return False
+        self._ensure_token()
         try:
             self._request(
                 "POST", f"{self.v1_base_url}/v1/tasks/{quote(self._current_task_id, safe='')}/cancel",
@@ -184,7 +259,7 @@ class MinerUApiProvider:
     def _check_canceled(self, cancel_event: Any) -> None:
         if cancel_event is not None and cancel_event.is_set():
             self.cancel()
-            raise MinerUApiProviderError("MinerU API task canceled")
+            raise ProviderCancelled("MinerU API task canceled")
 
     def _sleep(self, seconds: float, cancel_event: Any = None) -> None:
         if cancel_event is None:
@@ -274,7 +349,7 @@ class MinerUApiProvider:
                     schema_version=doc.schema_version, raw_hash=doc.raw_hash, pages=doc.pages,
                     metadata={**doc.metadata, "task_id": str(task_id), "source_format": doc.metadata.get("source_format")},
                 )
-            if status not in {"waiting-file", "pending", "running"}:
+            if status not in {"waiting-file", "uploading", "pending", "running"}:
                 raise MinerUApiProviderError(f"MinerU Tasks API returned unknown status: {status}")
             self._sleep(self.poll_interval_s, cancel_event)
         self._current_task_id = None
@@ -328,8 +403,8 @@ class MinerUApiProvider:
             return normalize_mineru_payload(payload, doc_id=doc_id or path.stem, provider_version=self.model_version)
         if path.suffix.lower() != ".pdf":
             raise MinerUApiProviderError(f"Unsupported MinerU API input source: {source!r}")
-        if not self.token:
-            raise MinerUApiProviderError("MINERU_API_KEY is required to OCR a PDF with MinerU API")
+        cancel_event = kwargs.get("cancel_event")
+        self._ensure_token(cancel_event)
         size = path.stat().st_size
         if size > self.max_upload_bytes:
             raise MinerUApiProviderError(f"PDF is {size / 1024 / 1024:.1f} MiB; MinerU API upload limit is {self.max_upload_bytes / 1024 / 1024:.0f} MiB")
@@ -417,7 +492,7 @@ class MinerUApiProvider:
                     schema_version=doc.schema_version, raw_hash=doc.raw_hash, pages=doc.pages,
                     metadata={**doc.metadata, "batch_id": str(batch_id), "source_format": doc.metadata.get("source_format")},
                 )
-            if state not in {"waiting-file", "pending", "running", "converting"}:
+            if state not in {"waiting-file", "uploading", "pending", "running", "converting"}:
                 raise MinerUApiProviderError(f"MinerU API returned unknown extraction state: {state}")
             self._sleep(self.poll_interval_s, cancel_event)
         raise MinerUApiProviderError(f"MinerU API job timed out after {self.job_timeout_s:g}s (batch {batch_id})")

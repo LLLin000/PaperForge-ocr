@@ -134,3 +134,8 @@ def resolve_provider(name: str, **kwargs: Any) -> OCRProvider:
 def list_providers() -> tuple[str, ...]:
     """Return sorted tuple of canonical registered provider names."""
     return tuple(sorted(_PROVIDER_REGISTRY.keys()))
+
+
+def provider_aliases() -> dict[str, str]:
+    """Return a copy of the alias -> canonical provider name mapping."""
+    return dict(_PROVIDER_ALIASES)
