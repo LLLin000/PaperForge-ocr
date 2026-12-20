@@ -1,0 +1,12 @@
+[package]
+name = "paperforge-ocr-ir"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "L1-L5 frozen IR types and explicit coordinate-space geometry for PaperForge-ocr"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

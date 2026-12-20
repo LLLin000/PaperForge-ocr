@@ -1,0 +1,31 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/paperforge-ocr-ir",
+    "crates/paperforge-ocr-core",
+    "crates/paperforge-ocr-layout",
+    "crates/paperforge-ocr-cli",
+]
+
+[workspace.package]
+version = "0.1.6"
+edition = "2021"
+license = "Apache-2.0"
+authors = ["PaperForge-ocr Contributors"]
+
+[workspace.dependencies]
+hex = "0.4"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+
+paperforge-ocr-ir = { path = "crates/paperforge-ocr-ir" }
+paperforge-ocr-core = { path = "crates/paperforge-ocr-core" }
+paperforge-ocr-layout = { path = "crates/paperforge-ocr-layout" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+opt-level = 3
