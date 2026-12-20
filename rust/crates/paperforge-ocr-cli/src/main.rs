@@ -1,6 +1,8 @@
-//! `paperforge-ocr-rs` CLI (Phase R3): version, doctor, bundle hash, shadow layout/Viterbi,
-//! shadow PDFium L2 evidence extraction + binary cache, shadow ML arbiter + ONNX backbone,
-//! shadow L4 association/grouping/caption/writeback, and shadow L5 export/bundle writing.
+//! `paperforge-ocr-rs` CLI (Phase R4): standalone SDK-compatible end-to-end OCR runtime
+//! (`providers`, `parse`, `rebuild`, `doctor`, `hash`) plus shadow-parity commands
+//! (`shadow-layout`, `shadow-evidence`, `shadow-arbiter`, `shadow-assoc`, `shadow-export`).
+
+mod pipeline;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
@@ -34,6 +36,7 @@ use paperforge_ocr_export::{
 };
 use paperforge_ocr_ir::{BBox, ResolvedDocument};
 use paperforge_ocr_layout::{decode_macro_zones, xy_cut_plus_order_ids, LayoutBlock};
+use paperforge_ocr_providers::{providers_report, providers_report_json};
 use paperforge_ocr_semantics::{META_CALLOUT_FEAT_DIM, SEAM1_BLOCK_FEAT_DIM};
 use serde::{Deserialize, Serialize};
 
@@ -133,8 +136,45 @@ fn default_one() -> f64 {
 
 fn usage() {
     eprintln!(
-        "Usage:\n  paperforge-ocr-rs --version\n  paperforge-ocr-rs doctor [--json]\n  paperforge-ocr-rs hash <bundle_dir> [--json]\n  paperforge-ocr-rs shadow-layout <input.json> [--json]\n  paperforge-ocr-rs shadow-evidence <pdf_path> [--pdfium-lib <path>] [--cache <path>] [--max-form-depth N] [--json]\n  paperforge-ocr-rs shadow-arbiter <model_dir> [--pdf <pdf>] [--pdfium-lib <path>] [--ort-lib <path>] [--input-json <features.json>] [--features-out <path.bin>] [--batch-size N] [--max-cached-pages N] [--json]\n  paperforge-ocr-rs shadow-assoc <input.json> [--max-nodes N] [--json]\n  paperforge-ocr-rs shadow-export <input.json> --output <dir> [--format gfm|obsidian] [--json]"
+        "Usage:\n  paperforge-ocr-rs --version\n  paperforge-ocr-rs doctor [--json]\n  paperforge-ocr-rs providers [--json]\n  paperforge-ocr-rs parse <source> --bundle <dir> [--provider preparsed|native_pdf] [--provider-config <json>] [--provider-config-file <path>] [--doc-id <id>] [--pdf <pdf>] [--pdfium-lib <path>] [--ort-lib <path>] [--model-dir <path>] [--arbiter hybrid|geom_only|off] [--caged-seam1] [--pdf-backend pdfium|pymupdf] [--max-nodes N] [--format gfm|obsidian] [--no-materialize] [--no-markdown] [--json] [--progress] [--cancel-stdin]\n  paperforge-ocr-rs rebuild <bundle_dir> [--pdf <pdf>] [--pdfium-lib <path>] [--ort-lib <path>] [--model-dir <path>] [--arbiter hybrid|geom_only|off] [--caged-seam1] [--pdf-backend pdfium|pymupdf] [--max-nodes N] [--format gfm|obsidian] [--no-materialize] [--no-markdown] [--json] [--progress] [--cancel-stdin]\n  paperforge-ocr-rs hash <bundle_dir> [--json]\n  paperforge-ocr-rs shadow-layout <input.json> [--json]\n  paperforge-ocr-rs shadow-evidence <pdf_path> [--pdfium-lib <path>] [--cache <path>] [--max-form-depth N] [--json]\n  paperforge-ocr-rs shadow-arbiter <model_dir> [--pdf <pdf>] [--pdfium-lib <path>] [--ort-lib <path>] [--input-json <features.json>] [--features-out <path.bin>] [--batch-size N] [--max-cached-pages N] [--json]\n  paperforge-ocr-rs shadow-assoc <input.json> [--max-nodes N] [--json]\n  paperforge-ocr-rs shadow-export <input.json> --output <dir> [--format gfm|obsidian] [--json]"
     );
+}
+
+fn parse_usage() {
+    println!(
+        "Usage: paperforge-ocr-rs parse <source> --bundle <dir> [--provider preparsed|native_pdf] [--provider-config <json>] [--provider-config-file <path>] [--doc-id <id>] [--pdf <pdf>] [--pdfium-lib <path>] [--ort-lib <path>] [--model-dir <path>] [--arbiter hybrid|geom_only|off] [--caged-seam1] [--pdf-backend pdfium|pymupdf] [--max-nodes N] [--format gfm|obsidian] [--no-materialize] [--no-markdown] [--json] [--progress] [--cancel-stdin]"
+    );
+}
+
+fn rebuild_usage() {
+    println!(
+        "Usage: paperforge-ocr-rs rebuild <bundle_dir> [--pdf <pdf>] [--pdfium-lib <path>] [--ort-lib <path>] [--model-dir <path>] [--arbiter hybrid|geom_only|off] [--caged-seam1] [--pdf-backend pdfium|pymupdf] [--max-nodes N] [--format gfm|obsidian] [--no-materialize] [--no-markdown] [--json] [--progress] [--cancel-stdin]"
+    );
+}
+
+fn cmd_providers(as_json: bool) -> Result<(), String> {
+    let pdfium_available = probe_pdfium_library(None).is_some();
+    if as_json {
+        let payload = providers_report_json(pdfium_available);
+        print!(
+            "{}",
+            dump_canonical_json(&payload).map_err(|e| e.to_string())?
+        );
+    } else {
+        for item in providers_report(pdfium_available) {
+            println!(
+                "{}: {} ({}) [{}, mode={}, tables={}, formulas={}]",
+                item.name,
+                item.state,
+                item.reason,
+                item.provider_version,
+                item.execution_mode,
+                item.supports_tables,
+                item.supports_formulas
+            );
+        }
+    }
+    Ok(())
 }
 
 fn cmd_doctor(as_json: bool) -> Result<(), String> {
@@ -197,11 +237,17 @@ fn cmd_doctor(as_json: bool) -> Result<(), String> {
     let ort_version = ort_info.as_ref().map(|i| i.version.clone());
     let ort_path = ort_info.map(|i| i.path);
 
+    let provider_statuses = providers_report(pdfium_available);
+    let provider_names: Vec<&str> = provider_statuses.iter().map(|p| p.name.as_str()).collect();
+    let models_ok = model_report.as_ref().map(|m| m.ok).unwrap_or(true);
+    let overall_status = if models_ok { "ok" } else { "degraded" };
+
     let report = serde_json::json!({
         "binary": "paperforge-ocr-rs",
         "version": VERSION,
         "engine_version": engine_version,
-        "phase": "R3",
+        "phase": "R4",
+        "status": overall_status,
         "os": env::consts::OS,
         "arch": env::consts::ARCH,
         "crates": [
@@ -213,8 +259,11 @@ fn cmd_doctor(as_json: bool) -> Result<(), String> {
             "paperforge-ocr-arbiter",
             "paperforge-ocr-assoc",
             "paperforge-ocr-export",
+            "paperforge-ocr-providers",
             "paperforge-ocr-cli"
         ],
+        "providers": provider_names,
+        "provider_status": provider_statuses,
         "seam1_block_feat_dim": SEAM1_BLOCK_FEAT_DIM,
         "meta_callout_feat_dim": META_CALLOUT_FEAT_DIM,
         "pdfium_available": pdfium_available,
@@ -234,12 +283,13 @@ fn cmd_doctor(as_json: bool) -> Result<(), String> {
         );
     } else {
         println!(
-            "paperforge-ocr-rs {VERSION} (engine {engine_version}, phase R3, {}/{})",
+            "paperforge-ocr-rs {VERSION} (engine {engine_version}, phase R4, status={overall_status}, {}/{})",
             env::consts::OS,
             env::consts::ARCH
         );
         println!("pdfium_available: {pdfium_available}");
         println!("ort_available: {ort_available}");
+        println!("providers: {}", provider_names.join(", "));
         if let Some(cnt) = npz_keys_count {
             println!("npz_keys_count: {cnt}");
         }
@@ -1510,6 +1560,31 @@ fn main() {
         "doctor" => {
             let as_json = args.iter().skip(1).any(|a| a == "--json");
             cmd_doctor(as_json)
+        }
+        "providers" => {
+            let as_json = args.iter().skip(1).any(|a| a == "--json");
+            cmd_providers(as_json)
+        }
+        "parse" => {
+            if args.iter().skip(1).any(|a| a == "--help" || a == "-h") {
+                parse_usage();
+                process::exit(0);
+            }
+            match pipeline::parse_parse_args(&args[1..]).and_then(|pa| pipeline::cmd_parse(&pa)) {
+                Ok(exit) => process::exit(exit.code()),
+                Err(err) => Err(err),
+            }
+        }
+        "rebuild" => {
+            if args.iter().skip(1).any(|a| a == "--help" || a == "-h") {
+                rebuild_usage();
+                process::exit(0);
+            }
+            match pipeline::parse_rebuild_args(&args[1..]).and_then(|ra| pipeline::cmd_rebuild(&ra))
+            {
+                Ok(exit) => process::exit(exit.code()),
+                Err(err) => Err(err),
+            }
         }
         "hash" => {
             if args.len() < 2 {

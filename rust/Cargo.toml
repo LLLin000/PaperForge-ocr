@@ -9,6 +9,7 @@ members = [
     "crates/paperforge-ocr-arbiter",
     "crates/paperforge-ocr-assoc",
     "crates/paperforge-ocr-export",
+    "crates/paperforge-ocr-providers",
     "crates/paperforge-ocr-cli",
 ]
 
@@ -24,7 +25,7 @@ hex = "0.4"
 libloading = "0.8"
 regex = "1"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["float_roundtrip"] }
 sha2 = "0.10"
 thiserror = "2"
 
@@ -36,6 +37,7 @@ paperforge-ocr-evidence = { path = "crates/paperforge-ocr-evidence" }
 paperforge-ocr-arbiter = { path = "crates/paperforge-ocr-arbiter" }
 paperforge-ocr-assoc = { path = "crates/paperforge-ocr-assoc" }
 paperforge-ocr-export = { path = "crates/paperforge-ocr-export" }
+paperforge-ocr-providers = { path = "crates/paperforge-ocr-providers" }
 
 [profile.release]
 lto = "thin"

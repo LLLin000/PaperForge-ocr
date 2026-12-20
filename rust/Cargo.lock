@@ -166,6 +166,7 @@ dependencies = [
  "paperforge-ocr-export",
  "paperforge-ocr-ir",
  "paperforge-ocr-layout",
+ "paperforge-ocr-providers",
  "paperforge-ocr-semantics",
  "serde",
  "serde_json",
@@ -224,6 +225,20 @@ dependencies = [
  "paperforge-ocr-ir",
  "regex",
  "serde",
+]
+
+[[package]]
+name = "paperforge-ocr-providers"
+version = "0.1.6"
+dependencies = [
+ "paperforge-ocr-core",
+ "paperforge-ocr-evidence",
+ "paperforge-ocr-ir",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
 ]
 
 [[package]]

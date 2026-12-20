@@ -12,8 +12,11 @@ and timing benchmarks:
   - R2: `shadow-arbiter` 119-key `.npz` load, `max_abs_diff <= 1e-5` across all 15 heads
         (plus PCA, TF-IDF/SVD, MC stacker, RoIAlign), and end-to-end MobileNetV3-Small
         vision pipeline (`min_cos >= 0.999`, stage timings & speedup).
-  - R3: Auto-detected `shadow-assoc` / `shadow-export` parity (skips cleanly if unbuilt).
-  - R4: Hard cutover thresholds scoreboard anchored to `docs/benchmark_results.json`.
+  - R3: `shadow-assoc` (grouping + caption + conflict + writeback) and `shadow-export`
+        (GFM/Obsidian markdown + inner_text non-leakage + atomic bundle + byte-exact hash).
+  - R4: End-to-end `paperforge-ocr-rs parse` + `rebuild` on real PDFs/bundles,
+        20/20 byte-identical `result-hash.txt` determinism, `consistency_passed == true`,
+        cold `parse` ms/pg & warm `rebuild` ms/pg timings, plus corpus cutover thresholds.
 
 Example usage:
   python benchmarks/rust_parity_gate.py --synthetic
@@ -34,7 +37,7 @@ import sys
 import time
 import uuid
 from dataclasses import asdict, dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -1550,43 +1553,289 @@ def run_r2_gate(
 # ---------------------------------------------------------------------------
 
 
-def run_r3_gate(bin_path: Path, subcmds: set[str], bundles: list[Path]) -> StageReport:
+def _build_r3_assoc_fixture() -> dict[str, Any]:
+    return {
+        "grouping_cases": [
+            {
+                "case_id": "gate_two_panel_fig",
+                "page": 1,
+                "max_nodes": 64,
+                "assets": [
+                    {
+                        "proposal_id": "a1",
+                        "page": 1,
+                        "bbox": {"x0": 0.10, "y0": 0.20, "x1": 0.45, "y1": 0.48},
+                        "source_block_ids": ["a1"],
+                    },
+                    {
+                        "proposal_id": "a2",
+                        "page": 1,
+                        "bbox": {"x0": 0.48, "y0": 0.20, "x1": 0.85, "y1": 0.48},
+                        "source_block_ids": ["a2"],
+                    },
+                ],
+                "profiles": {
+                    "a1": {"semantic_kind": "figure", "representation": "raster", "role": "scientific"},
+                    "a2": {"semantic_kind": "figure", "representation": "raster", "role": "scientific"},
+                },
+                "pair_edges": [
+                    {"src_id": "a1", "dst_id": "a2", "probability": 0.88},
+                ],
+            }
+        ],
+        "caption_texts": [
+            "Figure 1. Architecture overview.",
+            "Table II: Cohort summary.",
+            "Figure 1 shows the overall pipeline.",
+        ],
+        "figure_inventory": {
+            "matched_figures": [
+                {
+                    "figure_id": "figure_001",
+                    "page": 1,
+                    "legend_page": 1,
+                    "legend_block_id": "c1",
+                    "text": "Figure 1. Architecture overview.",
+                    "asset_block_ids": ["a1"],
+                    "matched_assets": [{"block_id": "a1", "page": 1, "bbox": [0.10, 0.20, 0.85, 0.48]}],
+                    "crop_bbox": [0.10, 0.20, 0.85, 0.48],
+                }
+            ]
+        },
+        "table_inventory": {"tables": []},
+        "structured_blocks": [
+            {
+                "block_id": "a1",
+                "page": 1,
+                "bbox": [0.10, 0.20, 0.85, 0.48],
+                "role": "figure_asset",
+                "raw_label": "image",
+                "text": "",
+            },
+            {
+                "block_id": "inner1",
+                "page": 1,
+                "bbox": [0.15, 0.25, 0.30, 0.32],
+                "role": "figure_inner_text",
+                "raw_label": "text",
+                "text": "(A)",
+            },
+            {
+                "block_id": "c1",
+                "page": 1,
+                "bbox": [0.10, 0.50, 0.85, 0.55],
+                "role": "figure_caption",
+                "raw_label": "text",
+                "text": "Figure 1. Architecture overview.",
+            },
+        ],
+        "resolve_conflicts": True,
+    }
+
+
+def _build_r3_export_fixture() -> dict[str, Any]:
+    def sbox(x0: float, y0: float, x1: float, y1: float) -> dict[str, Any]:
+        return {"x0": x0, "y0": y0, "x1": x1, "y1": y1, "space": "page_normalized"}
+
+    return {
+        "doc_id": "r3_gate_doc",
+        "schema_version": "2.0.0",
+        "blocks": [
+            {
+                "block_id": "b_h1",
+                "page": 1,
+                "text": "1 Introduction",
+                "bbox": sbox(0.10, 0.08, 0.50, 0.11),
+                "role": "section_heading",
+                "zone": "body",
+                "reading_order": 0,
+            },
+            {
+                "block_id": "b_asset_1",
+                "page": 1,
+                "text": "",
+                "bbox": sbox(0.10, 0.15, 0.80, 0.45),
+                "role": "figure_asset",
+                "zone": "body",
+                "reading_order": 1,
+                "owner_id": "figure_001",
+                "owner_family": "figure",
+                "consumed": True,
+            },
+            {
+                "block_id": "b_inner_1",
+                "page": 1,
+                "text": "INNER_TEXT_SENTINEL_R3_GATE",
+                "bbox": sbox(0.05, 0.25, 0.12, 0.35),
+                "role": "figure_inner_text",
+                "zone": "body",
+                "reading_order": 2,
+                "owner_id": "figure_001",
+                "owner_family": "figure",
+                "association_reason": "side_adjacent",
+                "consumed": True,
+            },
+            {
+                "block_id": "b_cap_1",
+                "page": 1,
+                "text": "Figure 1. Gate fixture curve.",
+                "bbox": sbox(0.10, 0.48, 0.80, 0.52),
+                "role": "figure_caption",
+                "zone": "body",
+                "reading_order": 3,
+                "owner_id": "figure_001",
+                "owner_family": "figure",
+                "consumed": False,
+            },
+            {
+                "block_id": "b_tcap_1",
+                "page": 2,
+                "text": "Table 1. Gate summary.",
+                "bbox": sbox(0.10, 0.10, 0.80, 0.14),
+                "role": "table_caption",
+                "zone": "body",
+                "reading_order": 4,
+                "owner_id": "table_001",
+                "owner_family": "table",
+                "consumed": False,
+            },
+            {
+                "block_id": "b_tasset_1",
+                "page": 2,
+                "text": "",
+                "bbox": sbox(0.10, 0.16, 0.80, 0.35),
+                "role": "table_asset",
+                "zone": "body",
+                "reading_order": 5,
+                "owner_id": "table_001",
+                "owner_family": "table",
+                "consumed": True,
+            },
+        ],
+        "figures": [
+            {
+                "figure_id": "figure_001",
+                "figure_number": 1,
+                "page": 1,
+                "legend_block_id": "b_cap_1",
+                "asset_block_ids": ["b_asset_1"],
+                "inner_text_block_ids": ["b_inner_1"],
+                "caption_text": "Figure 1. Gate fixture curve.",
+                "crop_bbox": sbox(0.05, 0.15, 0.80, 0.45),
+                "image_path": "assets/figures/figure_001.png",
+                "status": "matched",
+                "confidence": 0.98,
+            }
+        ],
+        "tables": [
+            {
+                "table_id": "table_001",
+                "table_number": 1,
+                "page": 2,
+                "caption_block_id": "b_tcap_1",
+                "asset_block_ids": ["b_tasset_1"],
+                "caption_text": "Table 1. Gate summary.",
+                "crop_bbox": sbox(0.10, 0.16, 0.80, 0.35),
+                "html_content": "<table><tr><th>Metric</th><th>Val</th></tr><tr><td>F1</td><td>0.99</td></tr></table>",
+                "status": "matched",
+                "confidence": 0.95,
+            }
+        ],
+    }
+
+
+def run_r3_gate(bin_path: Path, subcmds: set[str], work_dir: Path) -> StageReport:
+    from paperforge_ocr.storage.bundle import compute_result_hash
+
     t_stage0 = time.perf_counter()
     checks: list[CheckResult] = []
-    for sub in ("shadow-assoc", "shadow-export"):
-        if sub not in subcmds:
-            checks.append(CheckResult(sub, "SKIP", f"subcommand `{sub}` not yet built in binary"))
-            continue
-        if not bundles:
-            checks.append(CheckResult(sub, "SKIP", f"subcommand `{sub}` detected; no bundles available to probe"))
-            continue
-        errors: list[str] = []
-        passed = 0
-        for bdir in bundles:
-            proc = run_rs(bin_path, sub, str(bdir), "--json", check=False)
+    metrics: dict[str, Any] = {}
+
+    if "shadow-assoc" not in subcmds:
+        checks.append(CheckResult("shadow-assoc", "SKIP", "subcommand `shadow-assoc` not built"))
+    else:
+        try:
+            assoc_in = work_dir / "r3_assoc_fixture.json"
+            assoc_in.write_text(json.dumps(_build_r3_assoc_fixture()), encoding="utf-8")
+            proc = run_rs(bin_path, "shadow-assoc", str(assoc_in), "--json", check=False)
             if proc.returncode != 0:
-                errors.append(f"{bdir.name}: exit={proc.returncode} {proc.stderr.strip()[:120]}")
-                continue
-            try:
-                payload = json.loads(proc.stdout)
-                if payload.get("ok") is False or payload.get("parity_ok") is False:
-                    errors.append(f"{bdir.name}: parity failed")
+                checks.append(CheckResult("shadow-assoc", "FAIL", f"exit={proc.returncode} {proc.stderr.strip()[:140]}"))
+            else:
+                out = json.loads(proc.stdout)
+                clusters = out["grouping_results"][0]["clusters"]
+                parsed = out["parsed_captions"]
+                cap_ok = (
+                    parsed[0] is not None
+                    and parsed[0]["kind"] == "figure"
+                    and parsed[1] is not None
+                    and parsed[1]["kind"] == "table"
+                    and parsed[2] is None
+                )
+                wb_ok = out.get("writebacks", {}).get("applied_count", 0) >= 1
+                ok = len(clusters) == 1 and cap_ok and wb_ok
+                metrics["assoc_us"] = out.get("elapsed_us", 0)
+                metrics["assoc_clusters"] = len(clusters)
+                checks.append(
+                    CheckResult(
+                        name="shadow-assoc",
+                        status="PASS" if ok else "FAIL",
+                        detail=f"clusters={len(clusters)} captions_exact={cap_ok} writebacks={out.get('writebacks', {}).get('applied_count', 0)} ({out.get('elapsed_us', 0)} us)",
+                        metrics={"elapsed_us": out.get("elapsed_us", 0), "clusters": len(clusters)},
+                    )
+                )
+        except Exception as exc:
+            checks.append(CheckResult("shadow-assoc", "FAIL", str(exc)))
+
+    if "shadow-export" not in subcmds:
+        checks.append(CheckResult("shadow-export", "SKIP", "subcommand `shadow-export` not built"))
+    else:
+        try:
+            exp_in = work_dir / "r3_export_fixture.json"
+            exp_in.write_text(json.dumps(_build_r3_export_fixture()), encoding="utf-8")
+            fmt_errors: list[str] = []
+            export_us_list: list[int] = []
+            for fmt in ("gfm", "obsidian"):
+                out_dir = work_dir / f"r3_export_{fmt}"
+                proc = run_rs(
+                    bin_path,
+                    "shadow-export",
+                    str(exp_in),
+                    "--output",
+                    str(out_dir),
+                    "--format",
+                    fmt,
+                    "--json",
+                    check=False,
+                )
+                if proc.returncode != 0:
+                    fmt_errors.append(f"{fmt}: exit={proc.returncode} {proc.stderr.strip()[:120]}")
+                    continue
+                res = json.loads(proc.stdout)
+                py_hash = compute_result_hash(out_dir)
+                md = (out_dir / "exports" / "fulltext.md").read_text(encoding="utf-8")
+                if not res.get("consistency_passed"):
+                    fmt_errors.append(f"{fmt}: consistency failed {res.get('consistency_errors')}")
+                elif res.get("leaked_inner_text") or "INNER_TEXT_SENTINEL_R3_GATE" in md:
+                    fmt_errors.append(f"{fmt}: inner_text leaked")
+                elif py_hash is None or res.get("result_hash") != py_hash:
+                    fmt_errors.append(f"{fmt}: result_hash mismatch")
                 else:
-                    passed += 1
-            except ValueError as exc:
-                errors.append(f"{bdir.name}: invalid json ({exc})")
-        checks.append(
-            CheckResult(
-                name=sub,
-                status="PASS" if not errors else "FAIL",
-                detail=(
-                    f"{passed}/{len(bundles)} bundle(s) OK"
-                    if not errors
-                    else "; ".join(errors[:3])
-                ),
-                metrics={"passed": passed, "total": len(bundles), "errors": errors},
+                    export_us_list.append(int(res.get("elapsed_us", 0)))
+            metrics["export_us"] = max(export_us_list) if export_us_list else 0
+            checks.append(
+                CheckResult(
+                    name="shadow-export",
+                    status="PASS" if not fmt_errors else "FAIL",
+                    detail=(
+                        f"gfm+obsidian PASS, consistency=PASS, leaked_inner_text=False, hash byte-exact ({metrics['export_us']} us)"
+                        if not fmt_errors
+                        else "; ".join(fmt_errors)
+                    ),
+                    metrics={"elapsed_us": metrics["export_us"], "errors": fmt_errors},
+                )
             )
-        )
+        except Exception as exc:
+            checks.append(CheckResult("shadow-export", "FAIL", str(exc)))
 
     active = [c for c in checks if c.status != "SKIP"]
     stage_status = "SKIP" if not active else ("PASS" if all(c.status == "PASS" for c in active) else "FAIL")
@@ -1596,6 +1845,274 @@ def run_r3_gate(bin_path: Path, subcmds: set[str], bundles: list[Path]) -> Stage
         status=stage_status,
         elapsed_ms=round((time.perf_counter() - t_stage0) * 1000.0, 2),
         checks=checks,
+        metrics=metrics,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Gate R4: End-to-End Runtime (`providers`, `parse`, `rebuild`, 20/20 determinism)
+# ---------------------------------------------------------------------------
+
+
+def run_r4_gate(
+    bin_path: Path,
+    subcmds: set[str],
+    pdfium_lib: Path | None,
+    pdfs: list[Path],
+    bundles: list[Path],
+    work_dir: Path,
+    *,
+    determinism_runs: int = 20,
+) -> StageReport:
+    from paperforge_ocr.storage.bundle import compute_result_hash
+
+    t_stage0 = time.perf_counter()
+    checks: list[CheckResult] = []
+    metrics: dict[str, Any] = {}
+
+    if not {"providers", "parse", "rebuild"}.issubset(subcmds):
+        missing = sorted({"providers", "parse", "rebuild"} - subcmds)
+        checks.append(CheckResult("r4_runtime", "SKIP", f"missing subcommand(s): {missing}"))
+        return StageReport(
+            stage="R4",
+            title="End-to-End Runtime & Determinism",
+            status="SKIP",
+            elapsed_ms=round((time.perf_counter() - t_stage0) * 1000.0, 2),
+            checks=checks,
+        )
+
+    # 1. `providers --json` SDK schema check
+    try:
+        proc = run_rs(bin_path, "providers", "--json")
+        prov_payload = json.loads(proc.stdout)
+        provs = prov_payload.get("providers", [])
+        required_keys = {
+            "name",
+            "aliases",
+            "provider_name",
+            "provider_version",
+            "execution_mode",
+            "coordinate_space",
+            "supports_tables",
+            "supports_formulas",
+            "supports_reading_order",
+            "max_batch_pages",
+            "state",
+            "ready",
+            "reason",
+            "credential_env",
+            "help_url",
+        }
+        names = [p.get("name") for p in provs]
+        schema_ok = (
+            "preparsed" in names
+            and "native_pdf" in names
+            and all(required_keys.issubset(set(p.keys())) for p in provs)
+        )
+        checks.append(
+            CheckResult(
+                name="providers_sdk_schema",
+                status="PASS" if schema_ok else "FAIL",
+                detail=f"providers={names} schema_ok={schema_ok}",
+                metrics={"providers": names},
+            )
+        )
+    except Exception as exc:
+        checks.append(CheckResult("providers_sdk_schema", "FAIL", str(exc)))
+
+    # 2. Cold `parse` + warm `rebuild` timings on PDFs (native_pdf) & pre-parsed bundles
+    total_pdf_pages = 0
+    cold_parse_ms_total = 0.0
+    warm_rebuild_ms_total = 0.0
+    per_source: list[dict[str, Any]] = []
+    det_target_bundle: Path | None = None
+    det_expected_hash: str | None = None
+    parse_errors: list[str] = []
+
+    if pdfium_lib is not None:
+        for pdf in pdfs:
+            bdir = work_dir / f"r4_native_{pdf.stem}"
+            cmd_parse = [
+                "parse",
+                str(pdf),
+                "--bundle",
+                str(bdir),
+                "--provider",
+                "native_pdf",
+                "--pdfium-lib",
+                str(pdfium_lib),
+                "--arbiter",
+                "geom_only",
+                "--no-materialize",
+                "--json",
+            ]
+            t_p0 = time.perf_counter()
+            proc_p = run_rs(bin_path, *cmd_parse, check=False)
+            parse_ms = (time.perf_counter() - t_p0) * 1000.0
+            if proc_p.returncode != 0:
+                parse_errors.append(f"{pdf.name}: parse exit={proc_p.returncode} {proc_p.stderr.strip()[:120]}")
+                continue
+            ps = json.loads(proc_p.stdout)
+
+            cmd_reb = [
+                "rebuild",
+                str(bdir),
+                "--arbiter",
+                "geom_only",
+                "--no-materialize",
+                "--json",
+            ]
+            t_r0 = time.perf_counter()
+            proc_r = run_rs(bin_path, *cmd_reb, check=False)
+            rebuild_ms = (time.perf_counter() - t_r0) * 1000.0
+            if proc_r.returncode != 0:
+                parse_errors.append(f"{pdf.name}: rebuild exit={proc_r.returncode} {proc_r.stderr.strip()[:120]}")
+                continue
+            rs = json.loads(proc_r.stdout)
+
+            pg = max(1, int(ps.get("page_count", 1)))
+            py_hash = compute_result_hash(bdir)
+            if not ps.get("consistency_passed") or not rs.get("consistency_passed"):
+                parse_errors.append(f"{pdf.name}: consistency_passed=False")
+                continue
+            if ps.get("result_hash") != rs.get("result_hash") or ps.get("result_hash") != py_hash:
+                parse_errors.append(f"{pdf.name}: parse/rebuild hash mismatch")
+                continue
+            if not rs.get("cache_hit"):
+                parse_errors.append(f"{pdf.name}: warm rebuild did not hit PFEC cache")
+                continue
+
+            total_pdf_pages += pg
+            cold_parse_ms_total += parse_ms
+            warm_rebuild_ms_total += rebuild_ms
+            per_source.append(
+                {
+                    "source": pdf.name,
+                    "provider": "native_pdf",
+                    "pages": pg,
+                    "cold_parse_ms_pg": round(parse_ms / pg, 2),
+                    "warm_rebuild_ms_pg": round(rebuild_ms / pg, 2),
+                    "cache_hit": bool(rs.get("cache_hit")),
+                    "blocks": int(ps.get("block_count", 0)),
+                    "figures": int(ps.get("figure_count", 0)),
+                    "tables": int(ps.get("table_count", 0)),
+                }
+            )
+            if det_target_bundle is None:
+                det_target_bundle = bdir
+                det_expected_hash = str(ps["result_hash"])
+
+    for bsrc in bundles:
+        raw_src = bsrc / "raw" / "raw_document.json"
+        if not raw_src.is_file():
+            continue
+        out_bdir = work_dir / f"r4_preparsed_{bsrc.name}"
+        t_p0 = time.perf_counter()
+        proc_p = run_rs(
+            bin_path,
+            "parse",
+            str(raw_src),
+            "--bundle",
+            str(out_bdir),
+            "--provider",
+            "preparsed",
+            "--arbiter",
+            "geom_only",
+            "--no-materialize",
+            "--json",
+            check=False,
+        )
+        parse_ms = (time.perf_counter() - t_p0) * 1000.0
+        if proc_p.returncode != 0:
+            parse_errors.append(f"{bsrc.name}: preparsed exit={proc_p.returncode} {proc_p.stderr.strip()[:120]}")
+            continue
+        ps = json.loads(proc_p.stdout)
+        py_hash = compute_result_hash(out_bdir)
+        if not ps.get("consistency_passed") or ps.get("result_hash") != py_hash:
+            parse_errors.append(f"{bsrc.name}: preparsed consistency/hash failure")
+            continue
+        pg = max(1, int(ps.get("page_count", 1)))
+        per_source.append(
+            {
+                "source": bsrc.name,
+                "provider": "preparsed",
+                "pages": pg,
+                "cold_parse_ms_pg": round(parse_ms / pg, 2),
+                "warm_rebuild_ms_pg": None,
+                "cache_hit": False,
+                "blocks": int(ps.get("block_count", 0)),
+                "figures": int(ps.get("figure_count", 0)),
+                "tables": int(ps.get("table_count", 0)),
+            }
+        )
+        if det_target_bundle is None:
+            det_target_bundle = out_bdir
+            det_expected_hash = str(ps["result_hash"])
+
+    cold_ms_pg = round(cold_parse_ms_total / max(1, total_pdf_pages), 2) if total_pdf_pages else 0.0
+    warm_ms_pg = round(warm_rebuild_ms_total / max(1, total_pdf_pages), 2) if total_pdf_pages else 0.0
+    metrics["total_pdf_pages"] = total_pdf_pages
+    metrics["cold_parse_ms_pg"] = cold_ms_pg
+    metrics["warm_rebuild_ms_pg"] = warm_ms_pg
+    metrics["per_source"] = per_source
+
+    checks.append(
+        CheckResult(
+            name="parse_and_rebuild_e2e",
+            status="PASS" if (not parse_errors and per_source) else "FAIL",
+            detail=(
+                f"{len(per_source)} source(s) OK, {total_pdf_pages}p cold parse {cold_ms_pg} ms/pg, warm rebuild {warm_ms_pg} ms/pg"
+                if (not parse_errors and per_source)
+                else ("; ".join(parse_errors[:3]) or "no sources available")
+            ),
+            metrics={"cold_parse_ms_pg": cold_ms_pg, "warm_rebuild_ms_pg": warm_ms_pg, "sources": len(per_source)},
+        )
+    )
+
+    # 3. 20/20 byte-identical `result-hash.txt` determinism across repeated rebuilds
+    det_passed = 0
+    if det_target_bundle is not None and det_expected_hash is not None:
+        for _ in range(determinism_runs):
+            proc_d = run_rs(
+                bin_path,
+                "rebuild",
+                str(det_target_bundle),
+                "--arbiter",
+                "geom_only",
+                "--no-materialize",
+                "--json",
+                check=False,
+            )
+            if proc_d.returncode != 0:
+                break
+            ds = json.loads(proc_d.stdout)
+            disk_h = (det_target_bundle / "result-hash.txt").read_text(encoding="utf-8").strip()
+            if (
+                ds.get("consistency_passed")
+                and ds.get("result_hash") == det_expected_hash
+                and disk_h == det_expected_hash
+            ):
+                det_passed += 1
+    det_ok = det_passed == determinism_runs
+    metrics["determinism_passed"] = det_passed
+    metrics["determinism_total"] = determinism_runs
+    checks.append(
+        CheckResult(
+            name="byte_determinism_20x",
+            status="PASS" if det_ok else "FAIL",
+            detail=f"{det_passed}/{determinism_runs} byte-identical result-hash.txt",
+            metrics={"passed": det_passed, "total": determinism_runs},
+        )
+    )
+
+    stage_status = "PASS" if all(c.status == "PASS" for c in checks) else "FAIL"
+    return StageReport(
+        stage="R4",
+        title="End-to-End Runtime & Determinism",
+        status=stage_status,
+        elapsed_ms=round((time.perf_counter() - t_stage0) * 1000.0, 2),
+        checks=checks,
+        metrics=metrics,
     )
 
 
@@ -1686,7 +2203,15 @@ def render_markdown(report: dict[str, Any]) -> str:
             )
             key = f"{m['heads_loaded']} heads `worst={m['worst_head_diff']:.2e}` ({m['heads_speedup_x']}x){vis_txt}"
         elif st["stage"] == "R3":
-            key = "auto-detected" if st["status"] != "SKIP" else "subcommands not yet built"
+            if st["status"] == "SKIP":
+                key = "subcommands not yet built"
+            else:
+                key = f"assoc `{m.get('assoc_us', 0)} us`, export `{m.get('export_us', 0)} us`, hash byte-exact"
+        elif st["stage"] == "R4" and "determinism_passed" in m:
+            key = (
+                f"cold `{m.get('cold_parse_ms_pg', 0)} ms/pg`, warm `{m.get('warm_rebuild_ms_pg', 0)} ms/pg`, "
+                f"det **{m['determinism_passed']}/{m['determinism_total']}**"
+            )
         else:
             key = "-"
         lines.append(f"| **{st['stage']}** | {st['title']} | **{st['status']}** | `{st['elapsed_ms']:.1f}` | {key} |")
@@ -1733,6 +2258,23 @@ def render_markdown(report: dict[str, Any]) -> str:
                     f"{row['py_prep_ms_pg']:.2f} | {row['rs_prep_ms_pg']:.2f} | "
                     f"{row['py_pipe_ms_pg']:.2f} | {row['rs_pipe_ms_pg']:.2f} | {row['pipe_speedup_x']:.2f}x |"
                 )
+        if st["stage"] == "R4" and st["metrics"].get("per_source"):
+            lines.extend(
+                [
+                    "",
+                    "## R4 End-to-End Runtime Breakdown",
+                    "",
+                    "| Source | Provider | Pages | Cold Parse (ms/pg) | Warm Rebuild (ms/pg) | PFEC Hit | Blocks | Figs | Tables |",
+                    "|---|---|---:|---:|---:|---|---:|---:|---:|",
+                ]
+            )
+            for row in st["metrics"]["per_source"]:
+                warm_s = f"{row['warm_rebuild_ms_pg']:.2f}" if row["warm_rebuild_ms_pg"] is not None else "-"
+                lines.append(
+                    f"| `{row['source']}` | `{row['provider']}` | {row['pages']} | "
+                    f"{row['cold_parse_ms_pg']:.2f} | {warm_s} | {row['cache_hit']} | "
+                    f"{row['blocks']} | {row['figures']} | {row['tables']} |"
+                )
 
     lines.extend(
         [
@@ -1757,12 +2299,12 @@ def render_markdown(report: dict[str, Any]) -> str:
 def _parse_stages(raw: str) -> set[str]:
     text = raw.strip().lower()
     if text in ("", "all"):
-        return {"r0", "r1", "r2", "r3"}
-    allowed = {"r0", "r1", "r2", "r3"}
+        return {"r0", "r1", "r2", "r3", "r4"}
+    allowed = {"r0", "r1", "r2", "r3", "r4"}
     chosen = {tok.strip() for tok in text.split(",") if tok.strip()}
     unknown = chosen - allowed
     if unknown:
-        raise argparse.ArgumentTypeError(f"Unknown stage(s): {sorted(unknown)}; valid: r0,r1,r2,r3,all")
+        raise argparse.ArgumentTypeError(f"Unknown stage(s): {sorted(unknown)}; valid: r0,r1,r2,r3,r4,all")
     return chosen
 
 
@@ -1782,7 +2324,7 @@ def main(argv: list[str] | None = None) -> int:
         help="Bundle dir(s) for hash/R3 checks (default: target/*_direct_check if present).",
     )
     parser.add_argument("--synthetic", action="store_true", help="Synthesize a multi-page PDF fixture instead of scanning defaults.")
-    parser.add_argument("--stages", type=_parse_stages, default={"r0", "r1", "r2", "r3"}, help="Comma-separated stages (r0,r1,r2,r3,all).")
+    parser.add_argument("--stages", type=_parse_stages, default={"r0", "r1", "r2", "r3", "r4"}, help="Comma-separated stages (r0,r1,r2,r3,r4,all).")
     parser.add_argument("--batch-size", type=int, default=4, help="ORT batch size for R2 vision benchmark.")
     parser.add_argument("--max-cached-pages", type=int, default=128, help="Feature-map cache capacity for R2 vision.")
     parser.add_argument("--min-cos", type=float, default=0.999, help="Minimum cosine similarity gate for R2 vision.")
@@ -1856,7 +2398,9 @@ def main(argv: list[str] | None = None) -> int:
                 )
             )
         if "r3" in args.stages:
-            stages.append(run_r3_gate(bin_path, subcmds, bundles))
+            stages.append(run_r3_gate(bin_path, subcmds, run_dir))
+        if "r4" in args.stages:
+            stages.append(run_r4_gate(bin_path, subcmds, pdfium_lib, pdfs, bundles, run_dir))
     finally:
         if not args.keep_tmp:
             _safe_rmtree(run_dir)
@@ -1880,7 +2424,7 @@ def main(argv: list[str] | None = None) -> int:
         "overall_status": overall,
         "total_elapsed_ms": round((time.perf_counter() - t_all0) * 1000.0, 2),
         "environment": {
-            "recorded_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "recorded_at_utc": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "python_version": sys.version.split()[0],
             "os": sys.platform,
             "rust_bin": str(bin_path),

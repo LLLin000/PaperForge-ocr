@@ -355,7 +355,8 @@ def test_rs_version_and_doctor() -> None:
     doc = _run_rs(bin_path, "doctor", "--json")
     payload = json.loads(doc.stdout)
     assert payload["binary"] == "paperforge-ocr-rs"
-    assert payload["phase"] == "R3"
+    assert payload["phase"] == "R4"
+    assert payload["status"] in ("ok", "degraded")
     assert isinstance(payload["pdfium_available"], bool)
     assert isinstance(payload["ort_available"], bool)
     expected_crates = {
@@ -367,9 +368,14 @@ def test_rs_version_and_doctor() -> None:
         "paperforge-ocr-arbiter",
         "paperforge-ocr-assoc",
         "paperforge-ocr-export",
+        "paperforge-ocr-providers",
         "paperforge-ocr-cli",
     }
     assert expected_crates.issubset(set(payload["crates"]))
+    assert len(payload["crates"]) == 10
+    assert {"native_pdf", "preparsed"}.issubset(set(payload["providers"]))
+    assert isinstance(payload["provider_status"], list)
+    assert len(payload["provider_status"]) == 2
     assert payload["seam1_block_feat_dim"] == 51
     assert payload["meta_callout_feat_dim"] == 65
     assert payload["npz_keys_count"] == 119
@@ -1645,7 +1651,13 @@ def test_r3a_grouping_64_and_256_benchmark(tmp_path: Path) -> None:
     import math
 
     from paperforge_ocr.voe.grouping import group_page_assets
-    from paperforge_ocr.voe.schema import AssetProposal, ObjectProfile, PageEvidenceBundle, PageGeometry, PairEdgeScore
+    from paperforge_ocr.voe.schema import (
+        AssetProposal,
+        ObjectProfile,
+        PageEvidenceBundle,
+        PageGeometry,
+        PairEdgeScore,
+    )
 
     bin_path = _require_rust_bin()
     bundle = PageEvidenceBundle(page=1, geometry=PageGeometry(page=1, width_pt=612.0, height_pt=792.0))
@@ -1970,4 +1982,228 @@ def test_r3b_export_markdown_consistency_and_atomic_bundle(tmp_path: Path) -> No
             f"\n[R3-B Export parity | {fmt}] "
             f"bytes={res['markdown_bytes']} hash={res['result_hash'][:12]}... "
             f"consistency=PASS leaked_inner_text=False elapsed_us={res['elapsed_us']}"
+        )
+
+
+def test_r4_end_to_end_parse_rebuild_determinism_and_providers(tmp_path: Path) -> None:
+    bin_path = _require_rust_bin()
+
+    # 1. SDK `ocr.providers` schema + `parse --help` capability probe
+    prov_out = json.loads(_run_rs(bin_path, "providers", "--json").stdout)
+    providers = prov_out["providers"]
+    assert isinstance(providers, list)
+    by_name = {p["name"]: p for p in providers}
+    assert {"native_pdf", "preparsed"}.issubset(set(by_name.keys()))
+    required_keys = {
+        "name",
+        "aliases",
+        "provider_name",
+        "provider_version",
+        "execution_mode",
+        "coordinate_space",
+        "supports_tables",
+        "supports_formulas",
+        "supports_reading_order",
+        "max_batch_pages",
+        "state",
+        "ready",
+        "reason",
+        "credential_env",
+        "help_url",
+    }
+    for item in providers:
+        assert required_keys.issubset(set(item.keys()))
+    assert by_name["preparsed"]["ready"] is True
+    assert by_name["preparsed"]["state"] == "ready"
+
+    help_text = _run_rs(bin_path, "parse", "--help").stdout
+    assert "--cancel-stdin" in help_text
+    assert "--provider-config-file" in help_text
+
+    # 2. Preparsed end-to-end `parse` -> `rebuild` (byte-exact hash matching Python)
+    paddle_payload = {
+        "result": {
+            "layoutParsingResults": [
+                {
+                    "prunedResult": {
+                        "width": 1000,
+                        "height": 1400,
+                        "parsing_res_list": [
+                            {
+                                "block_id": 0,
+                                "block_label": "doc_title",
+                                "block_content": "End-to-End Rust Runtime Validation",
+                                "block_bbox": [100, 100, 900, 180],
+                                "block_order": 0,
+                            },
+                            {
+                                "block_id": 1,
+                                "block_label": "paragraph_title",
+                                "block_content": "Abstract",
+                                "block_bbox": [100, 220, 400, 260],
+                                "block_order": 1,
+                            },
+                            {
+                                "block_id": 2,
+                                "block_label": "text",
+                                "block_content": "We verify deterministic 5-layer Rust OCR execution with byte-exact bundle hashes.",
+                                "block_bbox": [100, 280, 900, 420],
+                                "block_order": 2,
+                            },
+                            {
+                                "block_id": 3,
+                                "block_label": "image",
+                                "block_content": "",
+                                "block_bbox": [120, 480, 880, 860],
+                                "block_order": 3,
+                            },
+                            {
+                                "block_id": 4,
+                                "block_label": "text",
+                                "block_content": "Figure 1. Synthetic pipeline overview.",
+                                "block_bbox": [120, 880, 880, 940],
+                                "block_order": 4,
+                            },
+                        ],
+                    }
+                }
+            ]
+        }
+    }
+    payload_path = tmp_path / "ocr_payload.json"
+    payload_path.write_text(json.dumps(paddle_payload), encoding="utf-8")
+    pre_bundle = tmp_path / "preparsed_bundle"
+    proc_pre = _run_rs(
+        bin_path,
+        "parse",
+        str(payload_path),
+        "--bundle",
+        str(pre_bundle),
+        "--provider",
+        "preparsed",
+        "--doc-id",
+        "r4_preparsed_doc",
+        "--arbiter",
+        "geom_only",
+        "--no-materialize",
+        "--json",
+        "--progress",
+    )
+    lines = [ln.strip() for ln in proc_pre.stdout.splitlines() if ln.strip()]
+    events = [json.loads(ln) for ln in lines[:-1]]
+    summary = json.loads(lines[-1])
+    assert any(ev.get("event") == "stage" and ev.get("stage") == "L1_provider" for ev in events)
+    assert any(ev.get("event") == "stage" and ev.get("stage") == "L5_export" for ev in events)
+    for key in (
+        "doc_id",
+        "bundle_dir",
+        "result_hash",
+        "raw_hash",
+        "overall_health",
+        "page_count",
+        "block_count",
+        "figure_count",
+        "table_count",
+        "consistency_passed",
+        "consistency_errors",
+        "degradations",
+        "stage_us",
+    ):
+        assert key in summary, f"missing SDK summary key `{key}`"
+    assert summary["doc_id"] == "r4_preparsed_doc"
+    assert summary["consistency_passed"] is True
+    assert summary["figure_count"] == 1
+    py_pre_hash = compute_result_hash(pre_bundle)
+    disk_pre_hash = (pre_bundle / "result-hash.txt").read_text(encoding="utf-8").strip()
+    assert summary["result_hash"] == disk_pre_hash == py_pre_hash
+
+    # Replay `rebuild` from immutable `raw/raw_document.json` -> byte-exact match
+    reb_pre = json.loads(
+        _run_rs(
+            bin_path,
+            "rebuild",
+            str(pre_bundle),
+            "--arbiter",
+            "geom_only",
+            "--no-materialize",
+            "--json",
+        ).stdout
+    )
+    assert reb_pre["consistency_passed"] is True
+    assert reb_pre["result_hash"] == summary["result_hash"]
+
+    # 3. `native_pdf` offline PDFium extraction + PFEC warm `rebuild` cache hit
+    pdfium_lib = _find_pdfium_lib()
+    if pdfium_lib is not None:
+        syn_pdf = tmp_path / "r4_native.pdf"
+        _build_synthetic_test_pdf(syn_pdf)
+        nat_bundle = tmp_path / "native_bundle"
+        nat_parse = json.loads(
+            _run_rs(
+                bin_path,
+                "parse",
+                str(syn_pdf),
+                "--bundle",
+                str(nat_bundle),
+                "--provider",
+                "native_pdf",
+                "--pdfium-lib",
+                str(pdfium_lib),
+                "--arbiter",
+                "geom_only",
+                "--no-materialize",
+                "--json",
+            ).stdout
+        )
+        assert nat_parse["consistency_passed"] is True
+        assert nat_parse["page_count"] == 3
+        assert (nat_bundle / "evidence" / "evidence_cache.pfec").is_file()
+        py_nat_hash = compute_result_hash(nat_bundle)
+        assert nat_parse["result_hash"] == py_nat_hash
+
+        nat_reb = json.loads(
+            _run_rs(
+                bin_path,
+                "rebuild",
+                str(nat_bundle),
+                "--arbiter",
+                "geom_only",
+                "--no-materialize",
+                "--json",
+            ).stdout
+        )
+        assert nat_reb["consistency_passed"] is True
+        assert nat_reb["cache_hit"] is True
+        assert nat_reb["result_hash"] == nat_parse["result_hash"]
+
+        # 4. Graceful `--cancel-stdin` exit 130
+        cancel_bundle = tmp_path / "cancelled_bundle"
+        cancel_proc = subprocess.run(
+            [
+                str(bin_path),
+                "parse",
+                str(syn_pdf),
+                "--bundle",
+                str(cancel_bundle),
+                "--provider",
+                "native_pdf",
+                "--pdfium-lib",
+                str(pdfium_lib),
+                "--cancel-stdin",
+                "--progress",
+                "--json",
+            ],
+            input="cancel\n",
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            cwd=str(REPO_ROOT),
+            check=False,
+        )
+        assert cancel_proc.returncode in (0, 130)
+        if cancel_proc.returncode == 130:
+            assert "cancelled" in cancel_proc.stdout
+        print(
+            f"\n[R4 E2E | {bin_path.parent.name}] "
+            f"preparsed=PASS native_pdf=3p cache_hit=True cancel_rc={cancel_proc.returncode}"
         )
