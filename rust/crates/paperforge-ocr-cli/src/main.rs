@@ -1,5 +1,6 @@
-//! `paperforge-ocr-rs` CLI (Phase R2): version, doctor, bundle hash, shadow layout/Viterbi,
-//! shadow PDFium L2 evidence extraction + binary cache, and shadow ML arbiter + ONNX backbone.
+//! `paperforge-ocr-rs` CLI (Phase R3): version, doctor, bundle hash, shadow layout/Viterbi,
+//! shadow PDFium L2 evidence extraction + binary cache, shadow ML arbiter + ONNX backbone,
+//! shadow L4 association/grouping/caption/writeback, and shadow L5 export/bundle writing.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
@@ -13,6 +14,12 @@ use paperforge_ocr_arbiter::{
     ArbiterHeads, HeadOutput, NpzArchive, OnnxBackbone, OnnxOptions, BACKBONE_INPUT_H,
     BACKBONE_INPUT_W, DEFAULT_MAX_CACHED_PAGES,
 };
+use paperforge_ocr_assoc::{
+    apply_object_writebacks, group_page_assets, pair_captions_to_objects, parse_caption_ref,
+    resolve_media_asset_conflicts, AssetProposal, CaptionRef, CaptionUnit, ConflictResolution,
+    FigureInventory, GroupOptions, ObjectCluster, ObjectProfile, PairEdgeScore, StructuredBlock,
+    TableInventory, WritebackReport, DEFAULT_MAX_NODES_PARITY, DEFAULT_MERGE_THRESHOLD,
+};
 use paperforge_ocr_core::{
     compute_result_hash, default_model_dir, dump_canonical_json, load_engine_manifest_json,
     load_model_manifest, verify_model_bundle, RESULT_HASH_ARTIFACTS,
@@ -21,8 +28,13 @@ use paperforge_ocr_evidence::{
     compute_pdf_fingerprint, probe_pdfium_library, read_evidence_cache, write_evidence_cache,
     CachedEvidenceBundle, ExtractOptions, PdfiumBackend, DEFAULT_MAX_FORM_DEPTH,
 };
-use paperforge_ocr_ir::BBox;
+use paperforge_ocr_export::{
+    audit_bundle_consistency, build_health_report, render_fulltext_markdown, write_document_bundle,
+    BundleWriteOptions, RenderOptions,
+};
+use paperforge_ocr_ir::{BBox, ResolvedDocument};
 use paperforge_ocr_layout::{decode_macro_zones, xy_cut_plus_order_ids, LayoutBlock};
+use paperforge_ocr_semantics::{META_CALLOUT_FEAT_DIM, SEAM1_BLOCK_FEAT_DIM};
 use serde::{Deserialize, Serialize};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -121,7 +133,7 @@ fn default_one() -> f64 {
 
 fn usage() {
     eprintln!(
-        "Usage:\n  paperforge-ocr-rs --version\n  paperforge-ocr-rs doctor [--json]\n  paperforge-ocr-rs hash <bundle_dir> [--json]\n  paperforge-ocr-rs shadow-layout <input.json> [--json]\n  paperforge-ocr-rs shadow-evidence <pdf_path> [--pdfium-lib <path>] [--cache <path>] [--max-form-depth N] [--json]\n  paperforge-ocr-rs shadow-arbiter <model_dir> [--pdf <pdf>] [--pdfium-lib <path>] [--ort-lib <path>] [--input-json <features.json>] [--features-out <path.bin>] [--batch-size N] [--max-cached-pages N] [--json]"
+        "Usage:\n  paperforge-ocr-rs --version\n  paperforge-ocr-rs doctor [--json]\n  paperforge-ocr-rs hash <bundle_dir> [--json]\n  paperforge-ocr-rs shadow-layout <input.json> [--json]\n  paperforge-ocr-rs shadow-evidence <pdf_path> [--pdfium-lib <path>] [--cache <path>] [--max-form-depth N] [--json]\n  paperforge-ocr-rs shadow-arbiter <model_dir> [--pdf <pdf>] [--pdfium-lib <path>] [--ort-lib <path>] [--input-json <features.json>] [--features-out <path.bin>] [--batch-size N] [--max-cached-pages N] [--json]\n  paperforge-ocr-rs shadow-assoc <input.json> [--max-nodes N] [--json]\n  paperforge-ocr-rs shadow-export <input.json> --output <dir> [--format gfm|obsidian] [--json]"
     );
 }
 
@@ -189,17 +201,22 @@ fn cmd_doctor(as_json: bool) -> Result<(), String> {
         "binary": "paperforge-ocr-rs",
         "version": VERSION,
         "engine_version": engine_version,
-        "phase": "R2",
+        "phase": "R3",
         "os": env::consts::OS,
         "arch": env::consts::ARCH,
         "crates": [
             "paperforge-ocr-ir",
             "paperforge-ocr-core",
-            "paperforge-ocr-layout",
             "paperforge-ocr-evidence",
+            "paperforge-ocr-layout",
+            "paperforge-ocr-semantics",
             "paperforge-ocr-arbiter",
+            "paperforge-ocr-assoc",
+            "paperforge-ocr-export",
             "paperforge-ocr-cli"
         ],
+        "seam1_block_feat_dim": SEAM1_BLOCK_FEAT_DIM,
+        "meta_callout_feat_dim": META_CALLOUT_FEAT_DIM,
         "pdfium_available": pdfium_available,
         "pdfium_path": pdfium_path,
         "ort_available": ort_available,
@@ -217,7 +234,7 @@ fn cmd_doctor(as_json: bool) -> Result<(), String> {
         );
     } else {
         println!(
-            "paperforge-ocr-rs {VERSION} (engine {engine_version}, phase R2, {}/{})",
+            "paperforge-ocr-rs {VERSION} (engine {engine_version}, phase R3, {}/{})",
             env::consts::OS,
             env::consts::ARCH
         );
@@ -1122,6 +1139,362 @@ fn cmd_shadow_arbiter(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Debug, Deserialize)]
+struct AssocGroupingCase {
+    #[serde(default)]
+    case_id: Option<String>,
+    #[serde(default = "default_page_one")]
+    page: i32,
+    #[serde(default)]
+    assets: Vec<AssetProposal>,
+    #[serde(default)]
+    profiles: BTreeMap<String, ObjectProfile>,
+    #[serde(default)]
+    pair_edges: Vec<PairEdgeScore>,
+    #[serde(default)]
+    captions: Vec<CaptionUnit>,
+    #[serde(default)]
+    max_nodes: Option<usize>,
+    #[serde(default = "default_merge_threshold")]
+    merge_threshold: f64,
+    #[serde(default)]
+    geo_boost_weight: f64,
+}
+
+fn default_page_one() -> i32 {
+    1
+}
+
+fn default_merge_threshold() -> f64 {
+    DEFAULT_MERGE_THRESHOLD
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ShadowAssocInput {
+    #[serde(default)]
+    grouping_cases: Vec<AssocGroupingCase>,
+    #[serde(default)]
+    caption_texts: Vec<String>,
+    #[serde(default)]
+    pair_captions: Vec<CaptionUnit>,
+    #[serde(default)]
+    pair_clusters: Vec<ObjectCluster>,
+    #[serde(default)]
+    figure_inventory: Option<FigureInventory>,
+    #[serde(default)]
+    table_inventory: Option<TableInventory>,
+    #[serde(default)]
+    structured_blocks: Vec<StructuredBlock>,
+    #[serde(default)]
+    resolve_conflicts: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct AssocGroupingResult {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    case_id: Option<String>,
+    max_nodes: usize,
+    clusters: Vec<ObjectCluster>,
+    elapsed_us: u128,
+}
+
+#[derive(Debug, Serialize)]
+struct ShadowAssocOutput {
+    max_nodes: usize,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    grouping_results: Vec<AssocGroupingResult>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    parsed_captions: Vec<Option<CaptionRef>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    figure_inventory: Option<FigureInventory>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    table_inventory: Option<TableInventory>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    conflict_resolutions: Vec<ConflictResolution>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    writebacks: Option<WritebackReport>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    structured_blocks: Vec<StructuredBlock>,
+    grouping_elapsed_us: u128,
+    caption_elapsed_us: u128,
+    writeback_elapsed_us: u128,
+    elapsed_us: u128,
+}
+
+fn cmd_shadow_assoc(args: &[String]) -> Result<(), String> {
+    if args.is_empty() {
+        return Err("shadow-assoc requires <input.json>".to_string());
+    }
+    let input_path = PathBuf::from(&args[0]);
+    let mut cli_max_nodes: Option<usize> = None;
+    let mut as_json = false;
+
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--max-nodes" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--max-nodes requires an integer".to_string())?;
+                cli_max_nodes = Some(
+                    val.parse::<usize>()
+                        .map_err(|e| format!("Invalid --max-nodes `{val}`: {e}"))?
+                        .max(1),
+                );
+                i += 2;
+            }
+            "--json" => {
+                as_json = true;
+                i += 1;
+            }
+            other => return Err(format!("Unknown flag for shadow-assoc: {other}")),
+        }
+    }
+
+    let raw = fs::read_to_string(&input_path)
+        .map_err(|e| format!("Failed reading {}: {e}", input_path.display()))?;
+    let input: ShadowAssocInput = serde_json::from_str(&raw)
+        .map_err(|e| format!("Invalid JSON in {}: {e}", input_path.display()))?;
+
+    let default_max_nodes = cli_max_nodes.unwrap_or(DEFAULT_MAX_NODES_PARITY);
+    let t_total = Instant::now();
+
+    let t_grp = Instant::now();
+    let mut grouping_results = Vec::with_capacity(input.grouping_cases.len());
+    for case in input.grouping_cases {
+        let max_nodes = cli_max_nodes
+            .or(case.max_nodes)
+            .unwrap_or(default_max_nodes)
+            .max(1);
+        let opts = GroupOptions {
+            max_nodes,
+            merge_threshold: case.merge_threshold,
+            geo_boost_weight: case.geo_boost_weight,
+        };
+        let tc = Instant::now();
+        let clusters = group_page_assets(
+            case.page,
+            &case.assets,
+            &case.profiles,
+            &case.pair_edges,
+            &case.captions,
+            opts,
+        );
+        grouping_results.push(AssocGroupingResult {
+            case_id: case.case_id,
+            max_nodes,
+            clusters,
+            elapsed_us: tc.elapsed().as_micros(),
+        });
+    }
+    let grouping_elapsed_us = t_grp.elapsed().as_micros();
+
+    let t_cap = Instant::now();
+    let parsed_captions: Vec<Option<CaptionRef>> = input
+        .caption_texts
+        .iter()
+        .map(|s| parse_caption_ref(s))
+        .collect();
+    let mut fig_inv = input.figure_inventory;
+    let mut tbl_inv = input.table_inventory;
+    if !input.pair_captions.is_empty() || !input.pair_clusters.is_empty() {
+        let paired = pair_captions_to_objects(&input.pair_captions, &input.pair_clusters);
+        if fig_inv.is_none() {
+            fig_inv = Some(paired.figure_inventory);
+        }
+        if tbl_inv.is_none() {
+            tbl_inv = Some(paired.table_inventory);
+        }
+    }
+    let caption_elapsed_us = t_cap.elapsed().as_micros();
+
+    let t_wb = Instant::now();
+    let mut blocks = input.structured_blocks;
+    let mut conflict_resolutions = Vec::new();
+    let mut writebacks = None;
+    if let (Some(ref mut fi), Some(ref mut ti)) = (&mut fig_inv, &mut tbl_inv) {
+        if input.resolve_conflicts {
+            conflict_resolutions = resolve_media_asset_conflicts(fi, ti, &mut blocks);
+        }
+        if !blocks.is_empty() {
+            writebacks = Some(apply_object_writebacks(&mut blocks, fi, ti));
+        }
+    }
+    let writeback_elapsed_us = t_wb.elapsed().as_micros();
+
+    let out = ShadowAssocOutput {
+        max_nodes: default_max_nodes,
+        grouping_results,
+        parsed_captions,
+        figure_inventory: fig_inv,
+        table_inventory: tbl_inv,
+        conflict_resolutions,
+        writebacks,
+        structured_blocks: blocks,
+        grouping_elapsed_us,
+        caption_elapsed_us,
+        writeback_elapsed_us,
+        elapsed_us: t_total.elapsed().as_micros(),
+    };
+
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string(&out).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!(
+            "grouping_cases={} parsed_captions={} conflicts={} writebacks={} elapsed_us={}",
+            out.grouping_results.len(),
+            out.parsed_captions.len(),
+            out.conflict_resolutions.len(),
+            out.writebacks
+                .as_ref()
+                .map(|w| w.applied_count)
+                .unwrap_or(0),
+            out.elapsed_us
+        );
+    }
+    Ok(())
+}
+
+#[derive(Debug, Serialize)]
+struct ShadowExportOutput {
+    doc_id: String,
+    output_dir: String,
+    format: String,
+    result_hash: String,
+    consistency_passed: bool,
+    consistency_errors: Vec<String>,
+    consistency_warnings: Vec<String>,
+    health_overall: String,
+    readiness_status: String,
+    markdown_bytes: usize,
+    files_written: Vec<String>,
+    leaked_inner_text: bool,
+    elapsed_us: u128,
+}
+
+fn cmd_shadow_export(args: &[String]) -> Result<(), String> {
+    if args.is_empty() {
+        return Err("shadow-export requires <input.json> --output <dir>".to_string());
+    }
+    let input_path = PathBuf::from(&args[0]);
+    let mut output_dir: Option<PathBuf> = None;
+    let mut format = "gfm".to_string();
+    let mut as_json = false;
+
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--output" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--output requires a directory path".to_string())?;
+                output_dir = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--format" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--format requires gfm or obsidian".to_string())?;
+                match val.as_str() {
+                    "gfm" | "obsidian" => format = val.clone(),
+                    other => {
+                        return Err(format!(
+                            "Invalid --format `{other}`; expected `gfm` or `obsidian`"
+                        ));
+                    }
+                }
+                i += 2;
+            }
+            "--json" => {
+                as_json = true;
+                i += 1;
+            }
+            other => return Err(format!("Unknown flag for shadow-export: {other}")),
+        }
+    }
+
+    let out_dir = output_dir.ok_or_else(|| "shadow-export requires --output <dir>".to_string())?;
+    let raw = fs::read_to_string(&input_path)
+        .map_err(|e| format!("Failed reading {}: {e}", input_path.display()))?;
+    let doc: ResolvedDocument = serde_json::from_str(&raw).map_err(|e| {
+        format!(
+            "Invalid ResolvedDocument JSON in {}: {e}",
+            input_path.display()
+        )
+    })?;
+
+    let render_options = RenderOptions {
+        obsidian_embeds: format == "obsidian",
+        ..RenderOptions::default()
+    };
+    let page_count = doc
+        .blocks
+        .iter()
+        .map(|b| b.page.max(0) as usize)
+        .max()
+        .unwrap_or(0);
+
+    let t0 = Instant::now();
+    let render_output = render_fulltext_markdown(&doc, &render_options);
+    let markdown_bytes = render_output.markdown.len();
+    let (_health_summary, _health_json) =
+        build_health_report(&doc, &render_output.markdown, page_count, "hybrid", &[]);
+    let pre_audit = audit_bundle_consistency(&doc, &render_output, None);
+    let leaked_inner_text = render_output
+        .emitted_block_events
+        .iter()
+        .any(|e| e.role == "figure_inner_text")
+        || pre_audit.errors.iter().any(|e| {
+            e.contains("inner_text_leaked_to_export") || e.contains("inner_text_verbatim_leak")
+        });
+
+    let bundle_opts = BundleWriteOptions {
+        page_count,
+        render_options,
+        ..BundleWriteOptions::default()
+    };
+    let res = write_document_bundle(&out_dir, &doc, &bundle_opts).map_err(|e| e.to_string())?;
+    let elapsed_us = t0.elapsed().as_micros();
+
+    let out = ShadowExportOutput {
+        doc_id: res.doc_id,
+        output_dir: out_dir.display().to_string(),
+        format,
+        result_hash: res.result_hash,
+        consistency_passed: res.consistency.passed && pre_audit.passed,
+        consistency_errors: res.consistency.errors,
+        consistency_warnings: res.consistency.warnings,
+        health_overall: res.health.overall_status,
+        readiness_status: res.readiness.status.as_str().to_string(),
+        markdown_bytes,
+        files_written: res.files_written,
+        leaked_inner_text,
+        elapsed_us,
+    };
+
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string(&out).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!(
+            "doc_id={} format={} result_hash={} consistency_passed={} markdown_bytes={} leaked_inner_text={} elapsed_us={}",
+            out.doc_id,
+            out.format,
+            out.result_hash,
+            out.consistency_passed,
+            out.markdown_bytes,
+            out.leaked_inner_text,
+            out.elapsed_us
+        );
+    }
+    Ok(())
+}
+
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() {
@@ -1155,6 +1528,8 @@ fn main() {
         }
         "shadow-evidence" => cmd_shadow_evidence(&args[1..]),
         "shadow-arbiter" => cmd_shadow_arbiter(&args[1..]),
+        "shadow-assoc" => cmd_shadow_assoc(&args[1..]),
+        "shadow-export" => cmd_shadow_export(&args[1..]),
         "-h" | "--help" | "help" => {
             usage();
             Ok(())

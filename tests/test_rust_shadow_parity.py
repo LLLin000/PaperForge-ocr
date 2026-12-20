@@ -355,11 +355,23 @@ def test_rs_version_and_doctor() -> None:
     doc = _run_rs(bin_path, "doctor", "--json")
     payload = json.loads(doc.stdout)
     assert payload["binary"] == "paperforge-ocr-rs"
-    assert payload["phase"] == "R2"
+    assert payload["phase"] == "R3"
     assert isinstance(payload["pdfium_available"], bool)
     assert isinstance(payload["ort_available"], bool)
-    assert "paperforge-ocr-evidence" in payload["crates"]
-    assert "paperforge-ocr-arbiter" in payload["crates"]
+    expected_crates = {
+        "paperforge-ocr-ir",
+        "paperforge-ocr-core",
+        "paperforge-ocr-layout",
+        "paperforge-ocr-semantics",
+        "paperforge-ocr-evidence",
+        "paperforge-ocr-arbiter",
+        "paperforge-ocr-assoc",
+        "paperforge-ocr-export",
+        "paperforge-ocr-cli",
+    }
+    assert expected_crates.issubset(set(payload["crates"]))
+    assert payload["seam1_block_feat_dim"] == 51
+    assert payload["meta_callout_feat_dim"] == 65
     assert payload["npz_keys_count"] == 119
     assert payload["result_hash_artifacts"] == list(RESULT_HASH_ARTIFACTS)
     mr = payload.get("model_verification")
@@ -1191,4 +1203,771 @@ def test_shadow_arbiter_pdf_vision_parity_and_speedup(tmp_path: Path) -> None:
             f"  ort        : Python {py_o_pg:.2f} ms/pg vs Rust {rs_o_pg:.2f} ms/pg\n"
             f"  pipeline   : Python {py_t_pg:.2f} ms/pg vs Rust {rs_t_pg:.2f} ms/pg "
             f"({py_t_pg / max(0.001, rs_t_pg):.2f}x) [ort_load={vis['ort_load_us'] / 1000.0:.2f} ms]"
+        )
+
+
+def test_r3a_assoc_grouping_captions_conflicts_writeback_parity(tmp_path: Path) -> None:
+    from paperforge_ocr.association.figures.inventory import resolve_media_asset_conflicts
+    from paperforge_ocr.association.writeback import apply_object_writebacks
+    from paperforge_ocr.voe.captions import parse_caption_ref
+    from paperforge_ocr.voe.grouping import group_page_assets
+    from paperforge_ocr.voe.schema import (
+        AssetProposal,
+        CaptionUnit,
+        ObjectProfile,
+        PageEvidenceBundle,
+        PageGeometry,
+        PairEdgeScore,
+    )
+
+    bin_path = _require_rust_bin()
+
+    # 1. Caption parsing parity corpus (Arabic, Roman, S/A, Chinese, cont., inline verbs)
+    caption_samples = [
+        "Figure 1. Overview of the proposed pipeline.",
+        "Fig. 2 (a-d): Ablation results across cohorts.",
+        "Table IV: Baseline patient characteristics.",
+        "Table IIII: Invalid Roman numeral.",
+        "Fig. S3 (cont.) Kaplan-Meier survival curves.",
+        "Supplementary Figure 2. Additional validation.",
+        "Extended Data Fig. 4. Cohort flowchart.",
+        "Table A1. Sensitivity analysis.",
+        "Scheme 2. Synthesis route of compound 4.",
+        "注：(a) 示意图\n图 5 模型性能对比",
+        "表 3 各组指标比较",
+        "Figure 2 shows improved sensitivity on the external cohort.",
+        "Table 1 summarizes demographic variables.",
+        "Fig. 3 was used for calibration.",
+        "图 1 显示显著差异。",
+        "Figure 1 in the appendix gives details.",
+        "Not a caption at all.",
+    ]
+
+    # 2. Grouping cases: barriers + grid completion + composite forest plot + >64 premerge
+    def _mk_ap(pid: str, box: list[float], *, has_table_html: bool = False, feats: dict[str, float] | None = None) -> AssetProposal:
+        return AssetProposal(
+            proposal_id=pid,
+            page=1,
+            bbox=BBox(box[0], box[1], box[2], box[3], space=CoordinateSpace.PAGE_NORMALIZED),
+            source_block_ids=(pid,),
+            has_table_html=has_table_html,
+            features=feats or {},
+        )
+
+    def _ap_json(a: AssetProposal) -> dict[str, Any]:
+        return {
+            "proposal_id": a.proposal_id,
+            "page": a.page,
+            "bbox": {"x0": a.bbox.x0, "y0": a.bbox.y0, "x1": a.bbox.x1, "y1": a.bbox.y1},
+            "source_block_ids": list(a.source_block_ids),
+            "has_table_html": a.has_table_html,
+            "float_region_ids": list(a.float_region_ids),
+            "features": dict(a.features),
+        }
+
+    def _prof_json(p: ObjectProfile) -> dict[str, Any]:
+        return {
+            "semantic_kind": p.semantic_kind,
+            "representation": p.representation,
+            "composition": p.composition,
+            "role": p.role,
+            "kind_probs": dict(p.kind_probs),
+            "role_probs": dict(p.role_probs),
+        }
+
+    def _edge_json(e: PairEdgeScore) -> dict[str, Any]:
+        return {
+            "src_id": e.src_id,
+            "dst_id": e.dst_id,
+            "probability": e.probability,
+            "hard_barrier": e.hard_barrier,
+        }
+
+    def _cap_json(c: CaptionUnit) -> dict[str, Any]:
+        return {
+            "caption_id": c.caption_id,
+            "page": c.page,
+            "bbox": {"x0": c.bbox.x0, "y0": c.bbox.y0, "x1": c.bbox.x1, "y1": c.bbox.y1},
+            "source_block_ids": list(c.source_block_ids),
+            "text": c.text,
+            "caption_ref": (
+                {
+                    "kind": c.caption_ref.kind,
+                    "namespace": c.caption_ref.namespace,
+                    "number": c.caption_ref.number,
+                    "raw_label_token": c.caption_ref.raw_label_token,
+                    "is_continuation": c.caption_ref.is_continuation,
+                }
+                if c.caption_ref is not None
+                else None
+            ),
+            "slot_hint": c.slot_hint,
+            "is_formal": c.is_formal,
+            "style_consistency": c.style_consistency,
+        }
+
+    bundle1 = PageEvidenceBundle(page=1, geometry=PageGeometry(page=1, width_pt=612.0, height_pt=792.0))
+    g1_assets = [
+        _mk_ap("a3", [0.55, 0.10, 0.90, 0.30], feats={"raw_is_image": 1.0}),
+        _mk_ap("a1", [0.10, 0.10, 0.45, 0.30], feats={"raw_is_image": 1.0}),
+        _mk_ap("a2", [0.10, 0.35, 0.45, 0.55], feats={"raw_is_image": 1.0}),
+        _mk_ap("dec", [0.01, 0.01, 0.05, 0.05]),
+    ]
+    g1_profiles = {
+        "a1": ObjectProfile(semantic_kind="figure", representation="raster", role="scientific"),
+        "a2": ObjectProfile(semantic_kind="figure", representation="raster", role="scientific"),
+        "a3": ObjectProfile(semantic_kind="figure", representation="raster", role="scientific"),
+        "dec": ObjectProfile(semantic_kind="figure", representation="raster", role="decorative"),
+    }
+    g1_edges = [
+        PairEdgeScore(src_id="a1", dst_id="a2", probability=0.88),
+        PairEdgeScore(src_id="a1", dst_id="a3", probability=0.95, hard_barrier="caption_separator"),
+    ]
+
+    # Grid completion 2x2
+    g2_assets = [
+        _mk_ap("p00", [0.10, 0.10, 0.45, 0.30]),
+        _mk_ap("p01", [0.50, 0.10, 0.85, 0.30]),
+        _mk_ap("p10", [0.10, 0.35, 0.45, 0.55]),
+        _mk_ap("p11", [0.50, 0.35, 0.85, 0.55]),
+    ]
+    g2_profiles = {a.proposal_id: ObjectProfile(semantic_kind="chart", representation="vector") for a in g2_assets}
+
+    # Composite forest plot (side-by-side table + chart, no Table caption)
+    g3_assets = [
+        _mk_ap("tbl_side", [0.08, 0.20, 0.42, 0.60], has_table_html=True),
+        _mk_ap("chr_side", [0.44, 0.20, 0.90, 0.60], feats={"raw_is_chart": 1.0}),
+    ]
+    g3_profiles = {
+        "tbl_side": ObjectProfile(semantic_kind="table", representation="html_table"),
+        "chr_side": ObjectProfile(semantic_kind="chart", representation="vector"),
+    }
+
+    # Premerge >64 nodes (72 nodes with 8 overlaps)
+    g4_assets: list[AssetProposal] = []
+    for i in range(72):
+        r, c = divmod(i % 64, 8)
+        x0, y0 = 0.05 + c * 0.11, 0.05 + r * 0.11
+        if i >= 64:
+            # Overlap strongly with nodes 0..7
+            r2, c2 = 0, i - 64
+            x0, y0 = 0.05 + c2 * 0.11 + 0.005, 0.05 + r2 * 0.11 + 0.005
+        g4_assets.append(_mk_ap(f"n_{i:03d}", [x0, y0, x0 + 0.09, y0 + 0.09]))
+    g4_profiles = {a.proposal_id: ObjectProfile(semantic_kind="figure", representation="raster") for a in g4_assets}
+    g4_edges = [
+        PairEdgeScore(src_id=f"n_{i:03d}", dst_id=f"n_{i + 1:03d}", probability=0.78 if i % 3 == 0 else 0.20)
+        for i in range(0, 63, 2)
+    ]
+
+    grouping_specs = [
+        ("barriers_and_filter", g1_assets, g1_profiles, g1_edges, []),
+        ("grid_2x2", g2_assets, g2_profiles, [], []),
+        ("composite_forest_plot", g3_assets, g3_profiles, [], []),
+        ("premerge_72_to_64", g4_assets, g4_profiles, g4_edges, []),
+    ]
+
+    # 3. Conflict resolution + Seam-4 writeback parity case
+    py_blocks = [
+        {
+            "block_id": "img1",
+            "page": 1,
+            "bbox": [100.0, 100.0, 500.0, 400.0],
+            "role": "figure_asset",
+            "raw_label": "image",
+            "text": "",
+            "page_width": 1000.0,
+            "page_height": 1400.0,
+        },
+        {
+            "block_id": "inner_box",
+            "page": 1,
+            "bbox": [150.0, 150.0, 260.0, 190.0],
+            "role": "body_paragraph",
+            "raw_label": "text",
+            "text": "Panel A",
+            "page_width": 1000.0,
+            "page_height": 1400.0,
+        },
+        {
+            "block_id": "side_lbl",
+            "page": 1,
+            "bbox": [65.0, 180.0, 95.0, 320.0],
+            "role": "body_paragraph",
+            "raw_label": "text",
+            "text": "Y-axis (mL)",
+            "page_width": 1000.0,
+            "page_height": 1400.0,
+        },
+        {
+            "block_id": "cap1",
+            "page": 1,
+            "bbox": [100.0, 410.0, 500.0, 440.0],
+            "role": "figure_caption",
+            "raw_label": "figure_title",
+            "text": "Figure 1. Growth curve.",
+            "page_width": 1000.0,
+            "page_height": 1400.0,
+        },
+        {
+            "block_id": "orphan_lbl",
+            "page": 1,
+            "bbox": [850.0, 1200.0, 880.0, 1220.0],
+            "role": "figure_inner_text",
+            "raw_label": "text",
+            "text": "(Z)",
+            "page_width": 1000.0,
+            "page_height": 1400.0,
+        },
+    ]
+    py_fig_inv: dict[str, Any] = {
+        "matched_figures": [
+            {
+                "figure_id": "fig_001",
+                "page": 1,
+                "legend_page": 1,
+                "legend_block_id": "cap1",
+                "text": "Figure 1. Growth curve.",
+                "matched_assets": [{"block_id": "img1", "page": 1, "bbox": [100.0, 100.0, 500.0, 400.0]}],
+                "asset_block_ids": ["img1"],
+                "asset_pages": [1],
+                "cluster_bbox": [100.0, 100.0, 500.0, 400.0],
+                "crop_bbox": [100.0, 100.0, 500.0, 400.0],
+                "match_score": {"score": 0.90},
+            }
+        ],
+        "held_figures": [],
+        "unresolved_clusters": [],
+        "official_figure_count": 1,
+    }
+    py_tbl_inv: dict[str, Any] = {
+        "tables": [
+            {
+                "table_id": "table_001",
+                "page": 1,
+                "asset_page": 1,
+                "caption_block_id": "",
+                "caption_text": "",
+                "asset_block_id": "img1",
+                "asset_bbox": [100.0, 100.0, 500.0, 400.0],
+                "has_asset": True,
+                "match_score": {"score": 0.45},
+            }
+        ],
+        "official_table_count": 1,
+    }
+
+    rs_fig_inv = {
+        "matched_figures": [
+            {
+                "figure_id": "fig_001",
+                "page": 1,
+                "legend_page": 1,
+                "legend_block_id": "cap1",
+                "text": "Figure 1. Growth curve.",
+                "matched_assets": [{"block_id": "img1", "page": 1, "bbox": [100.0, 100.0, 500.0, 400.0]}],
+                "asset_block_ids": ["img1"],
+                "asset_pages": [1],
+                "cluster_bbox": [100.0, 100.0, 500.0, 400.0],
+                "crop_bbox": [100.0, 100.0, 500.0, 400.0],
+                "match_score": 0.90,
+            }
+        ],
+        "held_figures": [],
+        "unresolved_clusters": [],
+        "official_figure_count": 1,
+    }
+    rs_tbl_inv = {
+        "tables": [
+            {
+                "table_id": "table_001",
+                "page": 1,
+                "asset_page": 1,
+                "caption_block_id": "",
+                "caption_text": "",
+                "asset_block_id": "img1",
+                "asset_bbox": [100.0, 100.0, 500.0, 400.0],
+                "has_asset": True,
+                "match_score": 0.45,
+            }
+        ],
+        "official_table_count": 1,
+    }
+
+    input_path = tmp_path / "r3a_assoc_input.json"
+    input_path.write_text(
+        json.dumps(
+            {
+                "grouping_cases": [
+                    {
+                        "case_id": cid,
+                        "page": 1,
+                        "max_nodes": 64,
+                        "assets": [_ap_json(a) for a in assets],
+                        "profiles": {k: _prof_json(v) for k, v in profs.items()},
+                        "pair_edges": [_edge_json(e) for e in edges],
+                        "captions": [_cap_json(c) for c in caps],
+                    }
+                    for cid, assets, profs, edges, caps in grouping_specs
+                ],
+                "caption_texts": caption_samples,
+                "figure_inventory": rs_fig_inv,
+                "table_inventory": rs_tbl_inv,
+                "structured_blocks": py_blocks,
+                "resolve_conflicts": True,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    rs_out = json.loads(_run_rs(bin_path, "shadow-assoc", str(input_path), "--max-nodes", "64", "--json").stdout)
+
+    # Assert 100% caption parsing parity
+    for text, rs_ref in zip(caption_samples, rs_out["parsed_captions"], strict=True):
+        py_ref = parse_caption_ref(text)
+        if py_ref is None:
+            assert rs_ref is None, f"Rust unexpectedly parsed inline/invalid caption: {text!r} -> {rs_ref}"
+        else:
+            assert rs_ref is not None, f"Rust missed valid caption: {text!r} (py={py_ref})"
+            assert rs_ref["kind"] == py_ref.kind, f"kind mismatch on {text!r}"
+            assert rs_ref["namespace"] == py_ref.namespace, f"namespace mismatch on {text!r}"
+            assert rs_ref["number"] == py_ref.number, f"number mismatch on {text!r}"
+            assert rs_ref["is_continuation"] == py_ref.is_continuation, f"cont mismatch on {text!r}"
+
+    # Assert 100% grouping cluster membership & recognizer tags parity
+    for (cid, assets, profs, edges, caps), rs_grp in zip(grouping_specs, rs_out["grouping_results"], strict=True):
+        py_clusters = group_page_assets(bundle1, assets, profs, edges, [], tuple(caps), max_nodes=64)
+        py_sig = [
+            (c.cluster_id, sorted(a.proposal_id for a in c.assets), sorted(c.recognizer_tags))
+            for c in py_clusters
+        ]
+        rs_sig = [
+            (c["cluster_id"], sorted(a["proposal_id"] for a in c["assets"]), sorted(c["recognizer_tags"]))
+            for c in rs_grp["clusters"]
+        ]
+        assert rs_sig == py_sig, f"Grouping parity mismatch in {cid}:\n  py={py_sig}\n  rs={rs_sig}"
+
+    # Assert conflict resolution + Seam-4 writeback parity
+    py_blocks_copy = json.loads(json.dumps(py_blocks))
+    py_res = resolve_media_asset_conflicts(py_fig_inv, py_tbl_inv, structured=py_blocks_copy)
+    py_wb = apply_object_writebacks(
+        structured_blocks=py_blocks_copy,
+        figure_inventory=py_fig_inv,
+        table_inventory=py_tbl_inv,
+    )
+    assert len(rs_out["conflict_resolutions"]) == len(py_res)
+    assert rs_out["conflict_resolutions"][0]["winner"] == py_res[0]["winner"]
+    assert rs_out["table_inventory"]["tables"][0]["has_asset"] == py_tbl_inv["tables"][0]["has_asset"]
+    assert rs_out["writebacks"]["conflicts"] == []
+    assert py_wb["conflicts"] == []
+
+    for py_b, rs_b in zip(py_blocks_copy, rs_out["structured_blocks"], strict=True):
+        assert rs_b["block_id"] == py_b["block_id"]
+        assert rs_b["role"] == py_b["role"], f"role mismatch on {py_b['block_id']}: py={py_b['role']} rs={rs_b['role']}"
+        assert rs_b.get("_object_owner_id") == py_b.get("_object_owner_id"), (
+            f"owner mismatch on {py_b['block_id']}: py={py_b.get('_object_owner_id')} rs={rs_b.get('_object_owner_id')}"
+        )
+        assert rs_b.get("_object_association_reason") == py_b.get("_object_association_reason"), (
+            f"reason mismatch on {py_b['block_id']}"
+        )
+
+    assert rs_out["figure_inventory"]["matched_figures"][0]["crop_bbox"] == py_fig_inv["matched_figures"][0]["crop_bbox"]
+
+    # 4. Cross-page table family pairing check (Table 1 + Table 1 cont. across pages 2-3)
+    pair_input = tmp_path / "r3a_pair_input.json"
+    pair_input.write_text(
+        json.dumps(
+            {
+                "pair_captions": [
+                    {
+                        "caption_id": "cap_t1",
+                        "page": 2,
+                        "bbox": {"x0": 0.1, "y0": 0.1, "x1": 0.9, "y1": 0.14},
+                        "source_block_ids": ["c_t1"],
+                        "text": "Table 1. Primary cohort.",
+                    },
+                    {
+                        "caption_id": "cap_t1_cont",
+                        "page": 3,
+                        "bbox": {"x0": 0.1, "y0": 0.1, "x1": 0.9, "y1": 0.14},
+                        "source_block_ids": ["c_t1_c"],
+                        "text": "Table 1 (cont.). Primary cohort.",
+                    },
+                ],
+                "pair_clusters": [
+                    {
+                        "cluster_id": "clu_p2_0",
+                        "page": 2,
+                        "bbox": {"x0": 0.1, "y0": 0.15, "x1": 0.9, "y1": 0.85},
+                        "assets": [
+                            {
+                                "proposal_id": "t1_p2",
+                                "page": 2,
+                                "bbox": {"x0": 0.1, "y0": 0.15, "x1": 0.9, "y1": 0.85},
+                                "source_block_ids": ["t1_p2"],
+                                "has_table_html": True,
+                            }
+                        ],
+                        "profile": {"semantic_kind": "table", "representation": "html_table"},
+                    },
+                    {
+                        "cluster_id": "clu_p3_0",
+                        "page": 3,
+                        "bbox": {"x0": 0.1, "y0": 0.15, "x1": 0.9, "y1": 0.65},
+                        "assets": [
+                            {
+                                "proposal_id": "t1_p3",
+                                "page": 3,
+                                "bbox": {"x0": 0.1, "y0": 0.15, "x1": 0.9, "y1": 0.65},
+                                "source_block_ids": ["t1_p3"],
+                                "has_table_html": True,
+                            }
+                        ],
+                        "profile": {"semantic_kind": "table", "representation": "html_table"},
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    pair_out = json.loads(_run_rs(bin_path, "shadow-assoc", str(pair_input), "--json").stdout)
+    assert len(pair_out["table_inventory"]["tables"]) == 1
+    assert len(pair_out["table_inventory"]["tables"][0]["segments"]) == 2
+    assert pair_out["table_inventory"]["official_table_count"] == 1
+
+    print(
+        f"\n[R3-A Assoc parity | {bin_path.parent.name}] "
+        f"captions={len(caption_samples)} OK | grouping={len(grouping_specs)} OK | "
+        f"conflict+writeback OK | cross-page table family OK"
+    )
+
+
+def test_r3a_grouping_64_and_256_benchmark(tmp_path: Path) -> None:
+    import math
+
+    from paperforge_ocr.voe.grouping import group_page_assets
+    from paperforge_ocr.voe.schema import AssetProposal, ObjectProfile, PageEvidenceBundle, PageGeometry, PairEdgeScore
+
+    bin_path = _require_rust_bin()
+    bundle = PageEvidenceBundle(page=1, geometry=PageGeometry(page=1, width_pt=612.0, height_pt=792.0))
+
+    def _build_grid(n: int) -> tuple[list[AssetProposal], dict[str, ObjectProfile], list[PairEdgeScore]]:
+        cols = math.ceil(math.sqrt(n))
+        step = 0.88 / cols
+        assets = []
+        edges = []
+        for i in range(n):
+            r, c = divmod(i, cols)
+            x0, y0 = 0.05 + c * step, 0.05 + r * step
+            assets.append(
+                AssetProposal(
+                    proposal_id=f"a_{i:04d}",
+                    page=1,
+                    bbox=BBox(x0, y0, x0 + step * 0.8, y0 + step * 0.8, space=CoordinateSpace.PAGE_NORMALIZED),
+                    source_block_ids=(f"a_{i:04d}",),
+                )
+            )
+            if (i + 1) % cols != 0 and i + 1 < n:
+                edges.append(
+                    PairEdgeScore(
+                        src_id=f"a_{i:04d}",
+                        dst_id=f"a_{i + 1:04d}",
+                        probability=0.82 if i % 4 == 0 else 0.30,
+                    )
+                )
+        profiles = {a.proposal_id: ObjectProfile(semantic_kind="figure", representation="raster") for a in assets}
+        return assets, profiles, edges
+
+    # 64-node parity benchmark (Python vs Rust)
+    a64, p64, e64 = _build_grid(64)
+    _ = group_page_assets(bundle, a64, p64, e64, [], max_nodes=64)
+    t0 = time.perf_counter()
+    py64 = group_page_assets(bundle, a64, p64, e64, [], max_nodes=64)
+    py64_ms = (time.perf_counter() - t0) * 1000.0
+
+    # 256-node enhanced Rust benchmark
+    a256, p256, e256 = _build_grid(256)
+
+    def _case_json(cid: str, assets: list[AssetProposal], profs: dict[str, ObjectProfile], edges: list[PairEdgeScore], max_nodes: int) -> dict[str, Any]:
+        return {
+            "case_id": cid,
+            "page": 1,
+            "max_nodes": max_nodes,
+            "assets": [
+                {
+                    "proposal_id": a.proposal_id,
+                    "page": a.page,
+                    "bbox": {"x0": a.bbox.x0, "y0": a.bbox.y0, "x1": a.bbox.x1, "y1": a.bbox.y1},
+                    "source_block_ids": list(a.source_block_ids),
+                }
+                for a in assets
+            ],
+            "profiles": {
+                k: {"semantic_kind": v.semantic_kind, "representation": v.representation, "role": v.role}
+                for k, v in profs.items()
+            },
+            "pair_edges": [
+                {"src_id": e.src_id, "dst_id": e.dst_id, "probability": e.probability, "hard_barrier": e.hard_barrier}
+                for e in edges
+            ],
+        }
+
+    bench_path = tmp_path / "r3a_bench.json"
+    bench_path.write_text(
+        json.dumps(
+            {
+                "grouping_cases": [
+                    _case_json("n64_parity", a64, p64, e64, 64),
+                    _case_json("n256_warmup", a256, p256, e256, 256),
+                    _case_json("n256_enhanced", a256, p256, e256, 256),
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    rs_out = json.loads(_run_rs(bin_path, "shadow-assoc", str(bench_path), "--json").stdout)
+    rs64 = rs_out["grouping_results"][0]
+    rs256 = rs_out["grouping_results"][2]
+
+    py64_sig = [sorted(a.proposal_id for a in c.assets) for c in py64]
+    rs64_sig = [sorted(a["proposal_id"] for a in c["assets"]) for c in rs64["clusters"]]
+    assert rs64_sig == py64_sig, "64-node parity mismatch"
+
+    rs64_us = rs64["elapsed_us"]
+    rs256_us = rs256["elapsed_us"]
+    if bin_path.parent.name == "release":
+        assert rs256_us < 3000, f"Expected 256-node release latency < 3 ms (sub-ms in Rust bench), got {rs256_us} us"
+
+    print(
+        f"\n[R3-A Grouping bench | {bin_path.parent.name}]\n"
+        f"  n=64  (parity)   : Python {py64_ms:.3f} ms vs Rust {rs64_us} us ({(py64_ms * 1000.0) / max(1, rs64_us):.1f}x) clusters={len(rs64['clusters'])}\n"
+        f"  n=256 (enhanced) : Rust {rs256_us} us ({rs256_us / 1000.0:.3f} ms) clusters={len(rs256['clusters'])}"
+    )
+
+
+def test_r3b_export_markdown_consistency_and_atomic_bundle(tmp_path: Path) -> None:
+    bin_path = _require_rust_bin()
+
+    def sbox(x0: float, y0: float, x1: float, y1: float) -> dict[str, Any]:
+        return {
+            "x0": x0,
+            "y0": y0,
+            "x1": x1,
+            "y1": y1,
+            "space": "page_normalized",
+        }
+
+    inner_contained_sentinel = "INNER_CONTAINED_Y_AXIS_SENTINEL_9912"
+    inner_side_sentinel = "INNER_SIDE_NOMOGRAM_SENTINEL_8831"
+
+    doc_payload = {
+        "doc_id": "r3b_parity_doc",
+        "schema_version": "2.0.0",
+        "blocks": [
+            {
+                "block_id": "b_abs_h",
+                "page": 1,
+                "text": "Abstract",
+                "bbox": sbox(0.10, 0.05, 0.45, 0.08),
+                "role": "abstract_heading",
+                "zone": "abstract",
+                "reading_order": 0,
+            },
+            {
+                "block_id": "b_abs_b",
+                "page": 1,
+                "text": "We evaluate diagnostic accuracy with AUC = $ 0.94 $and sensitivity 91%.",
+                "bbox": sbox(0.10, 0.09, 0.90, 0.16),
+                "role": "abstract_body",
+                "zone": "abstract",
+                "reading_order": 1,
+            },
+            {
+                "block_id": "b_h1",
+                "page": 1,
+                "text": "1 Introduction",
+                "bbox": sbox(0.10, 0.17, 0.50, 0.20),
+                "role": "section_heading",
+                "zone": "body",
+                "reading_order": 2,
+            },
+            {
+                "block_id": "b_asset_1",
+                "page": 1,
+                "text": "",
+                "bbox": sbox(0.10, 0.22, 0.80, 0.50),
+                "role": "figure_asset",
+                "zone": "body",
+                "reading_order": 3,
+                "owner_id": "figure_001",
+                "owner_family": "figure",
+                "consumed": True,
+            },
+            {
+                "block_id": "b_inner_1",
+                "page": 1,
+                "text": inner_contained_sentinel,
+                "bbox": sbox(0.14, 0.28, 0.30, 0.36),
+                "role": "figure_inner_text",
+                "zone": "body",
+                "reading_order": 4,
+                "owner_id": "figure_001",
+                "owner_family": "figure",
+                "association_reason": "contained",
+                "consumed": True,
+            },
+            {
+                "block_id": "b_inner_2",
+                "page": 1,
+                "text": inner_side_sentinel,
+                "bbox": sbox(0.05, 0.30, 0.11, 0.44),
+                "role": "figure_inner_text",
+                "zone": "body",
+                "reading_order": 5,
+                "owner_id": "figure_001",
+                "owner_family": "figure",
+                "association_reason": "side_adjacent",
+                "consumed": True,
+            },
+            {
+                "block_id": "b_cap_1",
+                "page": 1,
+                "text": "Figure 1. Receiver operating characteristic curve across cohorts.",
+                "bbox": sbox(0.10, 0.52, 0.85, 0.58),
+                "role": "figure_caption",
+                "zone": "body",
+                "reading_order": 6,
+                "owner_id": "figure_001",
+                "owner_family": "figure",
+                "consumed": False,
+            },
+            {
+                "block_id": "b_tcap_1",
+                "page": 2,
+                "text": "Table 1. Cohort summary metrics.",
+                "bbox": sbox(0.10, 0.10, 0.80, 0.14),
+                "role": "table_caption",
+                "zone": "body",
+                "reading_order": 7,
+                "owner_id": "table_001",
+                "owner_family": "table",
+                "consumed": False,
+            },
+            {
+                "block_id": "b_tasset_1",
+                "page": 2,
+                "text": "",
+                "bbox": sbox(0.10, 0.16, 0.80, 0.38),
+                "role": "table_asset",
+                "zone": "body",
+                "reading_order": 8,
+                "owner_id": "table_001",
+                "owner_family": "table",
+                "consumed": True,
+            },
+            {
+                "block_id": "b_ref_h",
+                "page": 2,
+                "text": "References",
+                "bbox": sbox(0.10, 0.50, 0.45, 0.53),
+                "role": "reference_heading",
+                "zone": "references",
+                "reading_order": 9,
+            },
+            {
+                "block_id": "b_ref_1",
+                "page": 2,
+                "text": "1. Smith J. Example study. 2025.",
+                "bbox": sbox(0.10, 0.55, 0.85, 0.59),
+                "role": "reference_item",
+                "zone": "references",
+                "reading_order": 10,
+            },
+        ],
+        "figures": [
+            {
+                "figure_id": "figure_001",
+                "figure_number": 1,
+                "page": 1,
+                "legend_block_id": "b_cap_1",
+                "asset_block_ids": ["b_asset_1"],
+                "inner_text_block_ids": ["b_inner_1", "b_inner_2"],
+                "caption_text": "Figure 1. Receiver operating characteristic curve across cohorts.",
+                "crop_bbox": sbox(0.05, 0.22, 0.80, 0.50),
+                "image_path": "assets/figures/figure_001.png",
+                "status": "matched",
+                "confidence": 0.98,
+            }
+        ],
+        "tables": [
+            {
+                "table_id": "table_001",
+                "table_number": 1,
+                "page": 2,
+                "caption_block_id": "b_tcap_1",
+                "asset_block_ids": ["b_tasset_1"],
+                "caption_text": "Table 1. Cohort summary metrics.",
+                "crop_bbox": sbox(0.10, 0.16, 0.80, 0.38),
+                "html_content": "<table><tr><th>Metric</th><th>Score &amp; CI</th></tr><tr><td>AUC</td><td>0.94 | high</td></tr></table>",
+                "status": "matched",
+                "confidence": 0.95,
+            }
+        ],
+    }
+
+    in_path = tmp_path / "r3b_doc.json"
+    in_path.write_text(json.dumps(doc_payload), encoding="utf-8")
+
+    for fmt in ("gfm", "obsidian"):
+        out_dir = tmp_path / f"bundle_{fmt}"
+        proc = _run_rs(
+            bin_path,
+            "shadow-export",
+            str(in_path),
+            "--output",
+            str(out_dir),
+            "--format",
+            fmt,
+            "--json",
+        )
+        res = json.loads(proc.stdout)
+        assert res["consistency_passed"] is True, f"consistency failed ({fmt}): {res['consistency_errors']}"
+        assert res["leaked_inner_text"] is False
+        assert res["markdown_bytes"] > 0
+        assert res["elapsed_us"] >= 0
+
+        for rel in RESULT_HASH_ARTIFACTS:
+            assert (out_dir / rel).is_file(), f"missing hash artifact {rel} ({fmt})"
+        for rel in (
+            "derived/resolved_document.json",
+            "quality/health.json",
+            "quality/readiness.json",
+            "quality/consistency.json",
+            "bundle.manifest.json",
+            "result-hash.txt",
+        ):
+            assert (out_dir / rel).is_file(), f"missing bundle file {rel} ({fmt})"
+
+        md = (out_dir / "exports" / "fulltext.md").read_text(encoding="utf-8")
+        assert inner_contained_sentinel not in md
+        assert inner_side_sentinel not in md
+        if fmt == "gfm":
+            assert "![Figure 1](assets/figures/figure_001.png)" in md
+            assert "| Metric | Score & CI |" in md
+            assert "0.94 \\| high" in md
+        else:
+            assert "![[render/figures/figure_001.md]]" in md
+            assert "![[render/tables/table_001.md]]" in md
+
+        rmap = json.loads((out_dir / "exports" / "render-map.json").read_text(encoding="utf-8"))
+        assert all(ev["role"] != "figure_inner_text" for ev in rmap["emitted_blocks"])
+
+        disk_hash = (out_dir / "result-hash.txt").read_text(encoding="utf-8").strip()
+        py_hash = compute_result_hash(out_dir)
+        assert py_hash is not None
+        assert res["result_hash"] == disk_hash == py_hash
+
+        print(
+            f"\n[R3-B Export parity | {fmt}] "
+            f"bytes={res['markdown_bytes']} hash={res['result_hash'][:12]}... "
+            f"consistency=PASS leaked_inner_text=False elapsed_us={res['elapsed_us']}"
         )

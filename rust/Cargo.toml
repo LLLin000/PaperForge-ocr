@@ -4,8 +4,11 @@ members = [
     "crates/paperforge-ocr-ir",
     "crates/paperforge-ocr-core",
     "crates/paperforge-ocr-layout",
+    "crates/paperforge-ocr-semantics",
     "crates/paperforge-ocr-evidence",
     "crates/paperforge-ocr-arbiter",
+    "crates/paperforge-ocr-assoc",
+    "crates/paperforge-ocr-export",
     "crates/paperforge-ocr-cli",
 ]
 
@@ -28,8 +31,11 @@ thiserror = "2"
 paperforge-ocr-ir = { path = "crates/paperforge-ocr-ir" }
 paperforge-ocr-core = { path = "crates/paperforge-ocr-core" }
 paperforge-ocr-layout = { path = "crates/paperforge-ocr-layout" }
+paperforge-ocr-semantics = { path = "crates/paperforge-ocr-semantics" }
 paperforge-ocr-evidence = { path = "crates/paperforge-ocr-evidence" }
 paperforge-ocr-arbiter = { path = "crates/paperforge-ocr-arbiter" }
+paperforge-ocr-assoc = { path = "crates/paperforge-ocr-assoc" }
+paperforge-ocr-export = { path = "crates/paperforge-ocr-export" }
 
 [profile.release]
 lto = "thin"

@@ -1,0 +1,15 @@
+[package]
+name = "paperforge-ocr-semantics"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Deterministic seed roles, structural gates, V3 pre/post-match normalization, and Seam 1 feature extraction"
+
+[dependencies]
+paperforge-ocr-ir.workspace = true
+paperforge-ocr-layout.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
