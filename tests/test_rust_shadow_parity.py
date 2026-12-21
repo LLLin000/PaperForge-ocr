@@ -373,9 +373,9 @@ def test_rs_version_and_doctor() -> None:
     }
     assert expected_crates.issubset(set(payload["crates"]))
     assert len(payload["crates"]) == 10
-    assert {"native_pdf", "preparsed"}.issubset(set(payload["providers"]))
+    assert {"mineru", "native_pdf", "paddleocr", "preparsed"}.issubset(set(payload["providers"]))
     assert isinstance(payload["provider_status"], list)
-    assert len(payload["provider_status"]) == 2
+    assert len(payload["provider_status"]) == 4
     assert payload["seam1_block_feat_dim"] == 51
     assert payload["meta_callout_feat_dim"] == 65
     assert payload["npz_keys_count"] == 119
@@ -1993,7 +1993,7 @@ def test_r4_end_to_end_parse_rebuild_determinism_and_providers(tmp_path: Path) -
     providers = prov_out["providers"]
     assert isinstance(providers, list)
     by_name = {p["name"]: p for p in providers}
-    assert {"native_pdf", "preparsed"}.issubset(set(by_name.keys()))
+    assert {"mineru", "native_pdf", "paddleocr", "preparsed"}.issubset(set(by_name.keys()))
     required_keys = {
         "name",
         "aliases",
@@ -2007,6 +2007,7 @@ def test_r4_end_to_end_parse_rebuild_determinism_and_providers(tmp_path: Path) -
         "max_batch_pages",
         "state",
         "ready",
+        "requires_api_key",
         "reason",
         "credential_env",
         "help_url",
@@ -2015,6 +2016,10 @@ def test_r4_end_to_end_parse_rebuild_determinism_and_providers(tmp_path: Path) -
         assert required_keys.issubset(set(item.keys()))
     assert by_name["preparsed"]["ready"] is True
     assert by_name["preparsed"]["state"] == "ready"
+    assert by_name["preparsed"]["requires_api_key"] is False
+    assert by_name["native_pdf"]["requires_api_key"] is False
+    assert by_name["mineru"]["requires_api_key"] is True
+    assert by_name["paddleocr"]["requires_api_key"] is True
 
     help_text = _run_rs(bin_path, "parse", "--help").stdout
     assert "--cancel-stdin" in help_text

@@ -37,8 +37,8 @@ use paperforge_ocr_ir::{
 };
 use paperforge_ocr_layout::{decode_macro_zones, xy_cut_plus_order_ids, LayoutBlock};
 use paperforge_ocr_providers::{
-    canonical_provider_name, default_provider_for, NativePdfOptions, NativePdfProvider,
-    PreParsedProvider, ProviderError,
+    canonical_provider_name, default_provider_for, MinerUProvider, NativePdfOptions,
+    NativePdfProvider, PaddleOcrProvider, PreParsedProvider, ProviderError,
 };
 use paperforge_ocr_semantics::{
     apply_chrome_suppression, assign_seed_roles, detect_chrome_and_watermark_keys,
@@ -115,6 +115,7 @@ pub struct ParseArgs {
     pub source: PathBuf,
     pub bundle_dir: PathBuf,
     pub provider: Option<String>,
+    pub provider_config: Option<Value>,
     pub doc_id: Option<String>,
     pub engine: EngineArgs,
 }
@@ -352,6 +353,7 @@ pub fn parse_parse_args(args: &[String]) -> Result<ParseArgs, String> {
     let source = PathBuf::from(&args[0]);
     let mut bundle_dir: Option<PathBuf> = None;
     let mut provider: Option<String> = None;
+    let mut provider_config: Option<Value> = None;
     let mut doc_id: Option<String> = None;
     let mut engine = EngineArgs::default();
 
@@ -375,11 +377,26 @@ pub fn parse_parse_args(args: &[String]) -> Result<ParseArgs, String> {
                 provider = Some(val.clone());
                 i += 2;
             }
-            "--provider-config" | "--provider-config-file" => {
-                // Accepted for drop-in PaperForge-sdk compatibility.
-                let _ = args
+            "--provider-config" => {
+                let raw = args
                     .get(i + 1)
-                    .ok_or_else(|| format!("{} requires a value", args[i]))?;
+                    .ok_or_else(|| "--provider-config requires a JSON string".to_string())?;
+                let parsed: Value = serde_json::from_str(raw)
+                    .map_err(|e| format!("Invalid --provider-config JSON: {e}"))?;
+                provider_config = Some(parsed);
+                i += 2;
+            }
+            "--provider-config-file" => {
+                let cfg_path = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--provider-config-file requires a path".to_string())?;
+                let raw = std::fs::read_to_string(cfg_path).map_err(|e| {
+                    format!("Failed reading --provider-config-file `{cfg_path}`: {e}")
+                })?;
+                let parsed: Value = serde_json::from_str(&raw).map_err(|e| {
+                    format!("Invalid JSON in --provider-config-file `{cfg_path}`: {e}")
+                })?;
+                provider_config = Some(parsed);
                 i += 2;
             }
             "--doc-id" => {
@@ -398,6 +415,7 @@ pub fn parse_parse_args(args: &[String]) -> Result<ParseArgs, String> {
         source,
         bundle_dir,
         provider,
+        provider_config,
         doc_id,
         engine,
     })
@@ -485,6 +503,30 @@ pub fn cmd_parse(args: &ParseArgs) -> Result<PipelineExit, String> {
                 .map_err(|e| e.to_string())?;
             cached_evidence = Some(ev);
             doc
+        }
+        "mineru" => {
+            let prov = MinerUProvider::from_env_with_json(args.provider_config.as_ref())
+                .map_err(|e| e.to_string())?;
+            match prov.parse_file(&args.source, args.doc_id.as_deref(), Some(&cancel)) {
+                Ok(doc) => doc,
+                Err(ProviderError::Cancelled) => {
+                    emit_progress(progress, "cancelled", json!({}));
+                    return Ok(PipelineExit::Cancelled);
+                }
+                Err(other) => return Err(other.to_string()),
+            }
+        }
+        "paddleocr" => {
+            let prov = PaddleOcrProvider::from_env_with_json(args.provider_config.as_ref())
+                .map_err(|e| e.to_string())?;
+            match prov.parse_file(&args.source, args.doc_id.as_deref(), Some(&cancel)) {
+                Ok(doc) => doc,
+                Err(ProviderError::Cancelled) => {
+                    emit_progress(progress, "cancelled", json!({}));
+                    return Ok(PipelineExit::Cancelled);
+                }
+                Err(other) => return Err(other.to_string()),
+            }
         }
         other => return Err(format!("Unsupported provider: {other}")),
     };

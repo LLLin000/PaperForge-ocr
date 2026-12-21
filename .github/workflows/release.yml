@@ -86,19 +86,158 @@ jobs:
             dist/*.whl
             dist/checksums.txt
 
+  build-rust-binaries:
+    name: Build Rust CLI (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+            artifact_name: paperforge-ocr-rs-x86_64-unknown-linux-gnu
+            bin_name: paperforge-ocr-rs
+            smoke: native
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+            artifact_name: paperforge-ocr-rs-aarch64-unknown-linux-gnu
+            bin_name: paperforge-ocr-rs
+            smoke: native
+          - target: aarch64-apple-darwin
+            os: macos-14
+            artifact_name: paperforge-ocr-rs-aarch64-apple-darwin
+            bin_name: paperforge-ocr-rs
+            smoke: native
+          - target: x86_64-apple-darwin
+            os: macos-14
+            artifact_name: paperforge-ocr-rs-x86_64-apple-darwin
+            bin_name: paperforge-ocr-rs
+            smoke: cross-macos
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            artifact_name: paperforge-ocr-rs-x86_64-pc-windows-msvc.exe
+            bin_name: paperforge-ocr-rs.exe
+            smoke: native
+          - target: aarch64-pc-windows-msvc
+            os: windows-11-arm
+            artifact_name: paperforge-ocr-rs-aarch64-pc-windows-msvc.exe
+            bin_name: paperforge-ocr-rs.exe
+            smoke: native
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "rust -> target"
+          key: ${{ matrix.target }}
+
+      - name: Set up Python for verification
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build paperforge-ocr-rs (${{ matrix.target }})
+        working-directory: rust
+        run: cargo build --release --locked --target ${{ matrix.target }} -p paperforge-ocr-cli
+
+      - name: Stage binary and compute SHA-256
+        shell: bash
+        run: |
+          mkdir -p rust-dist
+          cp "rust/target/${{ matrix.target }}/release/${{ matrix.bin_name }}" "rust-dist/${{ matrix.artifact_name }}"
+          python - "rust-dist/${{ matrix.artifact_name }}" "${{ matrix.artifact_name }}" <<'PY'
+          import hashlib, sys
+          from pathlib import Path
+          p = Path(sys.argv[1])
+          name = sys.argv[2]
+          digest = hashlib.sha256(p.read_bytes()).hexdigest()
+          Path(f"{p}.sha256").write_text(f"{digest}  {name}\n", encoding="utf-8", newline="\n")
+          print(f"{digest}  {name}")
+          PY
+
+      - name: Smoke-test binary (--version & providers --json)
+        shell: bash
+        run: |
+          BIN="rust-dist/${{ matrix.artifact_name }}"
+          if [[ "${{ matrix.smoke }}" == "native" ]]; then
+            "$BIN" --version
+            "$BIN" providers --json > providers.json
+            python - providers.json <<'PY'
+          import json, sys
+          from pathlib import Path
+          data = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+          by_name = {p["name"]: p for p in data["providers"]}
+          for req in ("mineru", "native_pdf", "paddleocr", "preparsed"):
+              assert req in by_name, f"missing provider {req}: {list(by_name)}"
+              assert "ready" in by_name[req]
+              assert "requires_api_key" in by_name[req]
+              assert "credential_env" in by_name[req]
+          assert by_name["preparsed"]["ready"] is True
+          assert by_name["mineru"]["requires_api_key"] is True
+          assert by_name["paddleocr"]["requires_api_key"] is True
+          print("smoke test OK:", sorted(by_name.keys()))
+          PY
+          else
+            file "$BIN"
+            lipo -archs "$BIN"
+            if arch -x86_64 "$BIN" --version 2>/dev/null; then
+              arch -x86_64 "$BIN" providers --json > providers.json
+              python - providers.json <<'PY'
+          import json, sys
+          from pathlib import Path
+          data = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+          names = sorted(p["name"] for p in data["providers"])
+          assert names == ["mineru", "native_pdf", "paddleocr", "preparsed"], names
+          print("rosetta smoke test OK:", names)
+          PY
+            else
+              echo "Rosetta unavailable; verified Mach-O x86_64 binary header via file/lipo."
+            fi
+          fi
+
+      - name: Upload Rust binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: paperforge-ocr-rs-${{ matrix.target }}
+          path: |
+            rust-dist/${{ matrix.artifact_name }}
+            rust-dist/${{ matrix.artifact_name }}.sha256
+
   github-release:
-    needs: build-and-verify
+    needs: [build-and-verify, build-rust-binaries]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
       contents: write
 
     steps:
-      - name: Download release artifacts
+      - name: Download Python release artifacts
         uses: actions/download-artifact@v4
         with:
           name: paperforge-ocr-dist
           path: dist
+
+      - name: Download Rust binary artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: paperforge-ocr-rs-*
+          merge-multiple: true
+          path: rust-dist
+
+      - name: Merge binaries and SHA-256 checksums
+        run: |
+          cp rust-dist/paperforge-ocr-rs-* dist/
+          rm -f dist/*.sha256
+          cat rust-dist/*.sha256 >> dist/checksums.txt
+          sort -k2 -o dist/checksums.txt dist/checksums.txt
+          cat dist/checksums.txt
 
       - name: Verify checksums
         working-directory: dist
@@ -110,6 +249,7 @@ jobs:
           generate_release_notes: true
           files: |
             dist/*.whl
+            dist/paperforge-ocr-rs-*
             dist/checksums.txt
 
   publish-pypi:

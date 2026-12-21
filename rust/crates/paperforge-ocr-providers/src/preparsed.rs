@@ -258,7 +258,7 @@ fn value_text(v: Option<&Value>) -> String {
     }
 }
 
-fn normalize_paddleocr_payload(
+pub(crate) fn normalize_paddleocr_payload(
     payload: &Value,
     doc_id: &str,
     provider_name: &str,

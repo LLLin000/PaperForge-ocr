@@ -14,7 +14,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.6"
+version = "0.2.0"
 edition = "2021"
 license = "Apache-2.0"
 authors = ["PaperForge-ocr Contributors"]
@@ -28,6 +28,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 sha2 = "0.10"
 thiserror = "2"
+ureq = { version = "2", default-features = false, features = ["json", "tls"] }
 
 paperforge-ocr-ir = { path = "crates/paperforge-ocr-ir" }
 paperforge-ocr-core = { path = "crates/paperforge-ocr-core" }
