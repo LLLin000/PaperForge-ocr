@@ -89,6 +89,28 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(hasher.finalize())
 }
 
+/// Compute SHA-256 hex digest of a file using bounded 64 KiB streaming reads.
+pub fn sha256_file_hex(path: &Path) -> Result<String, CoreError> {
+    use std::io::Read;
+    let mut file = fs::File::open(path).map_err(|source| CoreError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf).map_err(|source| CoreError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
 /// Compute deterministic SHA-256 hex digest over the canonical bundle artifacts.
 ///
 /// Matches `paperforge_ocr.storage.bundle.compute_result_hash`:

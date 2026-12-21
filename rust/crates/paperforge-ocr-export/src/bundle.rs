@@ -42,6 +42,8 @@ pub struct BundleWriteOptions {
     pub provider_name: String,
     pub provider_version: String,
     pub raw_hash: String,
+    #[serde(default)]
+    pub pdf_fingerprint: Option<String>,
     pub check_assets_on_disk: bool,
     pub render_options: RenderOptions,
 }
@@ -55,6 +57,7 @@ impl Default for BundleWriteOptions {
             provider_name: "paperforge-ocr".to_string(),
             provider_version: env!("CARGO_PKG_VERSION").to_string(),
             raw_hash: String::new(),
+            pdf_fingerprint: None,
             check_assets_on_disk: false,
             render_options: RenderOptions::default(),
         }
@@ -136,6 +139,7 @@ fn table_inventory_json(doc: &ResolvedDocument) -> Value {
                 "asset_block_ids": t.asset_block_ids,
                 "caption_text": t.caption_text,
                 "crop_bbox": t.crop_bbox,
+                "image_path": t.image_path,
                 "assistive_text": t.html_content.clone().unwrap_or_default(),
                 "has_asset": !t.asset_block_ids.is_empty() || t.crop_bbox.is_some(),
                 "status": t.status,
@@ -202,8 +206,9 @@ pub fn write_document_bundle(
         )?;
     }
 
-    // 3. Write L5 exports
+    // 3. Write L5 exports (plus backward-compatible root fulltext.md)
     write_rel("exports/fulltext.md", &render_output.markdown)?;
+    write_rel("fulltext.md", &render_output.markdown)?;
     write_rel(
         "exports/render-map.json",
         &dump_canonical_json(&render_map)?,
@@ -268,6 +273,30 @@ pub fn write_document_bundle(
         "consistency_passed": consistency.passed,
     });
     write_rel("bundle.manifest.json", &dump_canonical_json(&manifest)?)?;
+    // Backward-compatible root meta.json for legacy Python / daemon readers.
+    let pdf_fp = options
+        .pdf_fingerprint
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("");
+    let meta = json!({
+        "status": "done",
+        "ocr_status": "done",
+        "pipeline_version": env!("CARGO_PKG_VERSION"),
+        "engine": "paperforge-ocr-rs",
+        "engine_version": env!("CARGO_PKG_VERSION"),
+        "provider": options.provider_name,
+        "pdf_fingerprint": pdf_fp,
+        "raw_version": {
+            "pdf_fingerprint": pdf_fp,
+        },
+        "page_count": page_count,
+        "block_count": doc.blocks.len(),
+        "figure_count": doc.figures.len(),
+        "table_count": doc.tables.len(),
+        "result_hash": result_hash,
+    });
+    write_rel("meta.json", &dump_canonical_json(&meta)?)?;
     write_rel("result-hash.txt", &format!("{result_hash}\n"))?;
 
     files_written.sort();

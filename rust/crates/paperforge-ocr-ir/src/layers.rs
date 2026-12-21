@@ -469,6 +469,8 @@ pub struct ResolvedTable {
     #[serde(default)]
     pub crop_bbox: Option<SpaceBBox>,
     #[serde(default)]
+    pub image_path: Option<String>,
+    #[serde(default)]
     pub html_content: Option<String>,
     #[serde(default = "default_matched")]
     pub status: String,

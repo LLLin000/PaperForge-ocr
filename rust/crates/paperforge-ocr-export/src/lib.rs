@@ -245,6 +245,7 @@ mod tests {
             asset_block_ids: vec!["b_tasset_1".to_string()],
             caption_text: "Table 1. Cohort characteristics.".to_string(),
             crop_bbox: Some(norm_box(0.10, 0.16, 0.80, 0.40)),
+            image_path: Some("assets/tables/table_001.png".to_string()),
             html_content: Some(
                 "<table><tr><th>Metric</th><th>Value &amp; CI</th></tr><tr><td>AUC</td><td>0.94 | high</td></tr></table>"
                     .to_string(),
@@ -486,12 +487,41 @@ mod tests {
 
         assert!(res.consistency.passed);
         assert!(dir.join("exports/fulltext.md").is_file());
+        assert!(dir.join("fulltext.md").is_file());
+        assert_eq!(
+            fs::read_to_string(dir.join("exports/fulltext.md")).unwrap(),
+            fs::read_to_string(dir.join("fulltext.md")).unwrap()
+        );
         assert!(dir.join("quality/health.json").is_file());
         assert!(dir.join("quality/readiness.json").is_file());
         assert!(dir.join("quality/consistency.json").is_file());
         assert!(dir.join("derived/resolved_document.json").is_file());
         assert!(dir.join("bundle.manifest.json").is_file());
+        assert!(dir.join("meta.json").is_file());
         assert!(dir.join("result-hash.txt").is_file());
+
+        let tbl_inv: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(dir.join("derived/table_inventory.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            tbl_inv["tables"][0]["image_path"].as_str(),
+            Some("assets/tables/table_001.png")
+        );
+
+        let meta: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(dir.join("meta.json")).unwrap()).unwrap();
+        assert_eq!(meta["status"].as_str(), Some("done"));
+        assert_eq!(meta["ocr_status"].as_str(), Some("done"));
+        assert_eq!(meta["engine"].as_str(), Some("paperforge-ocr-rs"));
+        assert_eq!(meta["result_hash"].as_str(), Some(res.result_hash.as_str()));
+        assert_eq!(meta["block_count"].as_u64(), Some(doc.blocks.len() as u64));
+        assert_eq!(
+            meta["figure_count"].as_u64(),
+            Some(doc.figures.len() as u64)
+        );
+        assert_eq!(meta["table_count"].as_u64(), Some(doc.tables.len() as u64));
+        assert_eq!(meta["raw_version"]["pdf_fingerprint"].as_str(), Some(""));
 
         for rel in RESULT_HASH_ARTIFACTS {
             assert!(dir.join(rel).is_file(), "missing hash artifact {rel}");
@@ -509,6 +539,42 @@ mod tests {
             .hard_red_triggers
             .contains(&"fulltext_too_short".to_string()));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_document_bundle_propagates_pdf_fingerprint_and_table_image_path() {
+        let dir = make_temp_dir("compat");
+        let doc = sample_doc_with_inner_text();
+        let opts = BundleWriteOptions {
+            pdf_fingerprint: Some("sha256:0123456789abcdef".to_string()),
+            provider_name: "native_pdf".to_string(),
+            page_count: 5,
+            ..BundleWriteOptions::default()
+        };
+        let res = write_document_bundle(&dir, &doc, &opts).unwrap();
+        let meta: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(dir.join("meta.json")).unwrap()).unwrap();
+        assert_eq!(
+            meta["pdf_fingerprint"].as_str(),
+            Some("sha256:0123456789abcdef")
+        );
+        assert_eq!(
+            meta["raw_version"]["pdf_fingerprint"].as_str(),
+            Some("sha256:0123456789abcdef")
+        );
+        assert_eq!(meta["provider"].as_str(), Some("native_pdf"));
+        assert_eq!(meta["page_count"].as_u64(), Some(5));
+        assert_eq!(meta["result_hash"].as_str(), Some(res.result_hash.as_str()));
+
+        let tbl_inv: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(dir.join("derived/table_inventory.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            tbl_inv["tables"][0]["image_path"].as_str(),
+            Some("assets/tables/table_001.png")
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -18,7 +18,7 @@ use paperforge_ocr_assoc::{
     DEFAULT_MAX_NODES_ENHANCED, DEFAULT_MERGE_THRESHOLD,
 };
 use paperforge_ocr_core::{
-    default_model_dir, dump_canonical_json, load_model_manifest, write_text_atomic,
+    default_model_dir, dump_canonical_json, load_model_manifest, sha256_file_hex, write_text_atomic,
 };
 use paperforge_ocr_evidence::{
     compute_pdf_fingerprint, probe_pdfium_library, read_evidence_cache,
@@ -733,16 +733,36 @@ fn resolve_arbiter_model_dir(explicit: Option<&Path>) -> Option<PathBuf> {
         }
         return None;
     }
-    let candidates = [
-        std::env::var_os("PAPERFORGE_OCR_MODEL_MANIFEST").map(PathBuf::from),
-        Some(PathBuf::from(
-            "src/paperforge_ocr/arbiter/models/manifest.json",
-        )),
-        Some(PathBuf::from(
-            "../src/paperforge_ocr/arbiter/models/manifest.json",
-        )),
-    ];
-    for cand in candidates.into_iter().flatten() {
+    let home = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from);
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(p) = std::env::var_os("PAPERFORGE_OCR_MODEL_MANIFEST").map(PathBuf::from) {
+        candidates.push(p);
+    }
+    if let Some(ref h) = home {
+        candidates.push(h.join(".paperforge/models/ocr-arbiter/manifest.json"));
+        candidates.push(h.join(".paperforge/models/manifest.json"));
+    }
+    if let Some(ref ed) = exe_dir {
+        if ed.join("ocr_arbiter_heads.npz").is_file() {
+            return Some(ed.clone());
+        }
+        candidates.push(ed.join("manifest.json"));
+        candidates.push(ed.join("models/manifest.json"));
+    }
+    candidates.push(PathBuf::from(
+        "src/paperforge_ocr/arbiter/models/manifest.json",
+    ));
+    candidates.push(PathBuf::from(
+        "../src/paperforge_ocr/arbiter/models/manifest.json",
+    ));
+
+    for cand in candidates {
         if cand.is_file() {
             if let Ok(mm) = load_model_manifest(&cand) {
                 if let Some(dir) = default_model_dir(&mm.bundle_version)
@@ -1368,6 +1388,7 @@ fn run_layers_3_to_5(
             asset_block_ids: asset_ids,
             caption_text: t.caption_text.clone(),
             crop_bbox: initial_crop,
+            image_path: None,
             html_content,
             status: if t.match_status.is_empty() {
                 "matched".to_string()
@@ -1397,7 +1418,7 @@ fn run_layers_3_to_5(
                     engine.pdfium_lib.as_deref(),
                     bundle_dir,
                     &mut resolved_figures,
-                    &resolved_tables,
+                    &mut resolved_tables,
                     &resolved_blocks,
                     cancel,
                     &mut degradations,
@@ -1426,6 +1447,9 @@ fn run_layers_3_to_5(
         .pages
         .len()
         .max(page_dims.keys().copied().max().unwrap_or(0) as usize);
+    let pdf_fingerprint = pdf_path
+        .and_then(|p| sha256_file_hex(p).ok())
+        .map(|hex| format!("sha256:{hex}"));
     let bundle_opts = BundleWriteOptions {
         page_count,
         ml_mode: effective_arbiter_mode.clone(),
@@ -1433,6 +1457,7 @@ fn run_layers_3_to_5(
         provider_name: raw_doc.provider_name.clone(),
         provider_version: raw_doc.provider_version.clone(),
         raw_hash: raw_doc.raw_hash.clone(),
+        pdf_fingerprint,
         check_assets_on_disk: engine.materialize_assets && pdf_path.is_some(),
         render_options: RenderOptions {
             obsidian_embeds: engine.format == "obsidian",
@@ -1518,7 +1543,7 @@ fn materialize_crops(
     pdfium_lib: Option<&Path>,
     bundle_dir: &Path,
     figures: &mut [ResolvedFigure],
-    tables: &[ResolvedTable],
+    tables: &mut [ResolvedTable],
     blocks: &[ResolvedBlock],
     cancel: &AtomicBool,
     degradations: &mut Vec<String>,
@@ -1575,7 +1600,7 @@ fn materialize_crops(
         }
     }
 
-    for tbl in tables {
+    for tbl in tables.iter_mut() {
         if cancel.load(Ordering::SeqCst) {
             return;
         }
@@ -1603,7 +1628,10 @@ fn materialize_crops(
         };
         let rel = format!("assets/tables/{}.png", tbl.table_id);
         let dst = bundle_dir.join(&rel);
-        let _ = crop_and_write_asset(bm, rect, &dst, &encoder, &tbl.table_id, "table", &rel);
+        if crop_and_write_asset(bm, rect, &dst, &encoder, &tbl.table_id, "table", &rel).is_ok() {
+            tbl.crop_bbox = Some(crop_bbox);
+            tbl.image_path = Some(rel);
+        }
     }
 }
 

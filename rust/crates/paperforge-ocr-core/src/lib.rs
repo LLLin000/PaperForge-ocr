@@ -5,8 +5,8 @@ pub mod manifest;
 
 pub use bundle::{
     compute_result_hash, compute_result_hash_for, dump_canonical_json, dump_canonical_jsonl,
-    dump_compact_json, replace_with_retry, sha256_hex, write_text_atomic, CoreError,
-    RESULT_HASH_ARTIFACTS,
+    dump_compact_json, replace_with_retry, sha256_file_hex, sha256_hex, write_text_atomic,
+    CoreError, RESULT_HASH_ARTIFACTS,
 };
 pub use manifest::{
     default_model_dir, load_engine_manifest_json, load_model_manifest, verify_model_bundle,
@@ -103,6 +103,16 @@ mod tests {
         assert!(!rep_bad.ok);
         assert_eq!(rep_bad.files[0].reason.as_deref(), Some("size_mismatch"));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sha256_file_hex_matches_in_memory_hash() {
+        let dir = make_temp_dir("sha_stream");
+        let path = dir.join("sample.bin");
+        let payload: Vec<u8> = (0..(128 * 1024 + 37)).map(|i| (i % 251) as u8).collect();
+        fs::write(&path, &payload).unwrap();
+        assert_eq!(sha256_file_hex(&path).unwrap(), sha256_hex(&payload));
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -799,6 +799,11 @@ fn figure_asset_ref(fig: &ResolvedFigure, options: &RenderOptions) -> Option<Str
 }
 
 fn table_asset_ref(tbl: &ResolvedTable, options: &RenderOptions) -> Option<String> {
+    if let Some(ref p) = tbl.image_path {
+        if !p.trim().is_empty() {
+            return Some(p.clone());
+        }
+    }
     let has_visual = !tbl.asset_block_ids.is_empty() || tbl.crop_bbox.is_some();
     if !has_visual {
         return None;
