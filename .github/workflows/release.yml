@@ -104,12 +104,12 @@ jobs:
             bin_name: paperforge-ocr-rs
             smoke: native
           - target: aarch64-apple-darwin
-            os: macos-14
+            os: macos-15
             artifact_name: paperforge-ocr-rs-aarch64-apple-darwin
             bin_name: paperforge-ocr-rs
             smoke: native
           - target: x86_64-apple-darwin
-            os: macos-14
+            os: macos-15
             artifact_name: paperforge-ocr-rs-x86_64-apple-darwin
             bin_name: paperforge-ocr-rs
             smoke: cross-macos
