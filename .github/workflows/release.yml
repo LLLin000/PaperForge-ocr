@@ -5,87 +5,11 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
-    inputs:
-      publish_pypi:
-        description: "Publish wheel to PyPI via OIDC Trusted Publishing"
-        required: false
-        default: false
-        type: boolean
 
 permissions:
   contents: read
 
 jobs:
-  build-and-verify:
-    runs-on: ubuntu-latest
-    outputs:
-      wheel_filename: ${{ steps.build.outputs.wheel_filename }}
-      wheel_sha256: ${{ steps.build.outputs.wheel_sha256 }}
-
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      - name: Set up Python 3.12
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      - name: Install build and dev dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install build setuptools wheel
-          pip install -e ".[dev]"
-
-      - name: Run ruff lint
-        run: ruff check src tests benchmarks ml scripts
-
-      - name: Run pytest
-        run: pytest -v
-
-      - name: Build deterministic release wheel
-        id: build
-        run: |
-          mkdir -p dist
-          python scripts/build_release_wheel.py --outdir dist --json > dist/release-meta.json
-          cat dist/release-meta.json
-          python - <<'PY'
-          import json
-          import os
-          from pathlib import Path
-          meta = json.loads(Path("dist/release-meta.json").read_text(encoding="utf-8"))
-          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
-              fh.write(f"wheel_filename={meta['wheel_filename']}\n")
-              fh.write(f"wheel_sha256={meta['wheel_sha256']}\n")
-          PY
-        shell: bash
-
-      - name: Verify isolated-venv wheel smoke test
-        run: |
-          python -m venv "${RUNNER_TEMP}/smoke-venv"
-          "${RUNNER_TEMP}/smoke-venv/bin/pip" install --upgrade pip
-          "${RUNNER_TEMP}/smoke-venv/bin/pip" install "dist/${{ steps.build.outputs.wheel_filename }}"
-          "${RUNNER_TEMP}/smoke-venv/bin/paperforge-ocr" doctor --json | tee "${RUNNER_TEMP}/doctor.json"
-          "${RUNNER_TEMP}/smoke-venv/bin/paperforge-ocr" providers --json | tee "${RUNNER_TEMP}/providers.json"
-          python - "${RUNNER_TEMP}/doctor.json" "${RUNNER_TEMP}/providers.json" <<'PY'
-          import json, sys
-          from pathlib import Path
-          doctor = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
-          providers = json.loads(Path(sys.argv[2]).read_text(encoding="utf-8"))
-          assert doctor["status"] == "ok", doctor
-          assert doctor["models"]["ok"] is True, doctor["models"]
-          assert len(providers["providers"]) >= 3, providers
-          PY
-
-      - name: Upload release artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: paperforge-ocr-dist
-          path: |
-            dist/*.whl
-            dist/checksums.txt
-
   build-rust-binaries:
     name: Build Rust CLI (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
@@ -162,17 +86,27 @@ jobs:
           print(f"{digest}  {name}")
           PY
 
-      - name: Smoke-test binary (--version & providers --json)
+      - name: Smoke-test standalone binary (embedded arbiter models, doctor & providers)
         shell: bash
         run: |
-          BIN="rust-dist/${{ matrix.artifact_name }}"
+          BIN="$(pwd)/rust-dist/${{ matrix.artifact_name }}"
+          SMOKE_DIR="${RUNNER_TEMP}/isolated-smoke"
+          rm -rf "$SMOKE_DIR" && mkdir -p "$SMOKE_DIR"
           if [[ "${{ matrix.smoke }}" == "native" ]]; then
-            "$BIN" --version
-            "$BIN" providers --json > providers.json
-            python - providers.json <<'PY'
+            (cd "$SMOKE_DIR" && "$BIN" --version)
+            (cd "$SMOKE_DIR" && "$BIN" doctor --json > doctor.json)
+            (cd "$SMOKE_DIR" && "$BIN" providers --json > providers.json)
+            python - "$SMOKE_DIR/doctor.json" "$SMOKE_DIR/providers.json" <<'PY'
           import json, sys
           from pathlib import Path
-          data = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+          doctor = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+          assert doctor["status"] == "ok", doctor
+          assert doctor["engine_version"] == doctor["version"], doctor
+          assert doctor["npz_keys_count"] == 119, doctor
+          mv = doctor.get("model_verification") or {}
+          assert mv.get("ok") is True, mv
+          assert mv.get("model_dir") == "<embedded>", mv
+          data = json.loads(Path(sys.argv[2]).read_text(encoding="utf-8"))
           by_name = {p["name"]: p for p in data["providers"]}
           for req in ("mineru", "native_pdf", "paddleocr", "preparsed"):
               assert req in by_name, f"missing provider {req}: {list(by_name)}"
@@ -182,20 +116,25 @@ jobs:
           assert by_name["preparsed"]["ready"] is True
           assert by_name["mineru"]["requires_api_key"] is True
           assert by_name["paddleocr"]["requires_api_key"] is True
-          print("smoke test OK:", sorted(by_name.keys()))
+          print("standalone smoke test OK:", doctor["version"], sorted(by_name.keys()))
           PY
           else
             file "$BIN"
             lipo -archs "$BIN"
             if arch -x86_64 "$BIN" --version 2>/dev/null; then
-              arch -x86_64 "$BIN" providers --json > providers.json
-              python - providers.json <<'PY'
+              (cd "$SMOKE_DIR" && arch -x86_64 "$BIN" doctor --json > doctor.json)
+              (cd "$SMOKE_DIR" && arch -x86_64 "$BIN" providers --json > providers.json)
+              python - "$SMOKE_DIR/doctor.json" "$SMOKE_DIR/providers.json" <<'PY'
           import json, sys
           from pathlib import Path
-          data = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+          doctor = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+          assert doctor["status"] == "ok", doctor
+          assert doctor["npz_keys_count"] == 119, doctor
+          assert (doctor.get("model_verification") or {}).get("ok") is True, doctor
+          data = json.loads(Path(sys.argv[2]).read_text(encoding="utf-8"))
           names = sorted(p["name"] for p in data["providers"])
           assert names == ["mineru", "native_pdf", "paddleocr", "preparsed"], names
-          print("rosetta smoke test OK:", names)
+          print("rosetta standalone smoke test OK:", doctor["version"], names)
           PY
             else
               echo "Rosetta unavailable; verified Mach-O x86_64 binary header via file/lipo."
@@ -211,19 +150,13 @@ jobs:
             rust-dist/${{ matrix.artifact_name }}.sha256
 
   github-release:
-    needs: [build-and-verify, build-rust-binaries]
+    needs: [build-rust-binaries]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
       contents: write
 
     steps:
-      - name: Download Python release artifacts
-        uses: actions/download-artifact@v4
-        with:
-          name: paperforge-ocr-dist
-          path: dist
-
       - name: Download Rust binary artifacts
         uses: actions/download-artifact@v4
         with:
@@ -231,11 +164,12 @@ jobs:
           merge-multiple: true
           path: rust-dist
 
-      - name: Merge binaries and SHA-256 checksums
+      - name: Stage self-contained binaries and merge SHA-256 checksums
         run: |
+          mkdir -p dist
           cp rust-dist/paperforge-ocr-rs-* dist/
           rm -f dist/*.sha256
-          cat rust-dist/*.sha256 >> dist/checksums.txt
+          cat rust-dist/*.sha256 > dist/checksums.txt
           sort -k2 -o dist/checksums.txt dist/checksums.txt
           cat dist/checksums.txt
 
@@ -248,30 +182,5 @@ jobs:
         with:
           generate_release_notes: true
           files: |
-            dist/*.whl
             dist/paperforge-ocr-rs-*
             dist/checksums.txt
-
-  publish-pypi:
-    needs: build-and-verify
-    if: >-
-      (github.event_name == 'workflow_dispatch' && inputs.publish_pypi == true) ||
-      (startsWith(github.ref, 'refs/tags/v') && vars.ENABLE_PYPI_PUBLISH == 'true')
-    runs-on: ubuntu-latest
-    environment:
-      name: pypi
-      url: https://pypi.org/p/paperforge-ocr
-    permissions:
-      id-token: write
-
-    steps:
-      - name: Download release artifacts
-        uses: actions/download-artifact@v4
-        with:
-          name: paperforge-ocr-dist
-          path: dist
-
-      - name: Publish wheel to PyPI via OIDC
-        uses: pypa/gh-action-pypi-publish@release/v1
-        with:
-          packages-dir: dist

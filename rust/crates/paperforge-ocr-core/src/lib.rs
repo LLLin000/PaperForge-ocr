@@ -9,9 +9,9 @@ pub use bundle::{
     CoreError, RESULT_HASH_ARTIFACTS,
 };
 pub use manifest::{
-    default_model_dir, load_engine_manifest_json, load_model_manifest, verify_model_bundle,
-    ModelFileEntry, ModelFileVerification, ModelManifest, ModelVerificationReport,
-    ENGINE_MANIFEST_JSON,
+    default_model_dir, load_engine_manifest_json, load_model_manifest, parse_model_manifest_str,
+    verify_model_bundle, verify_model_bundle_bytes, ModelFileEntry, ModelFileVerification,
+    ModelManifest, ModelVerificationReport, ENGINE_MANIFEST_JSON,
 };
 
 #[cfg(test)]
@@ -114,5 +114,30 @@ mod tests {
         fs::write(&path, &payload).unwrap();
         assert_eq!(sha256_file_hex(&path).unwrap(), sha256_hex(&payload));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verify_model_bundle_bytes_detects_ok_and_mismatch() {
+        let payload = b"embedded weights bytes";
+        let manifest_json = serde_json::json!({
+            "schema_version": 1,
+            "bundle_version": "embed-v1",
+            "files": {
+                "weights.bin": {
+                    "size_bytes": payload.len(),
+                    "sha256": sha256_hex(payload),
+                }
+            }
+        })
+        .to_string();
+        let manifest = parse_model_manifest_str(&manifest_json).unwrap();
+        let rep = verify_model_bundle_bytes(&manifest, &[("weights.bin", payload)], "<embedded>");
+        assert!(rep.ok);
+        assert_eq!(rep.model_dir, "<embedded>");
+
+        let rep_bad =
+            verify_model_bundle_bytes(&manifest, &[("weights.bin", b"tampered")], "<embedded>");
+        assert!(!rep_bad.ok);
+        assert_eq!(rep_bad.files[0].reason.as_deref(), Some("size_mismatch"));
     }
 }

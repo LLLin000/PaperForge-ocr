@@ -1,6 +1,6 @@
 """Train, validate (strictly unseen-journal), and export the PaperForge OCR Arbiter bundle.
 
-Exports into `--models-dir` (default: `src/paperforge_ocr/arbiter/models/`):
+Exports into `--models-dir` (default: `models/arbiter/`):
   1. `mobilenetv3_small_s16.onnx`  (fp32 ONNX stride-16 visual backbone)
   2. `ocr_arbiter_heads.npz`       (compressed float32 pure-NumPy heads + PCA/SVD projections)
   3. `manifest.json`               (SHA-256 digests, schema version, unseen-journal metrics)
