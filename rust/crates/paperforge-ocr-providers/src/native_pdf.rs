@@ -89,6 +89,7 @@ impl NativePdfProvider {
     pub fn from_evidence(&self, doc_id: &str, bundle: &CachedEvidenceBundle) -> RawDocument {
         let body_font_size = estimate_body_font_size(&bundle.page_spans);
         let mut pages = Vec::with_capacity(bundle.evidence.pages.len());
+        let mut in_references = false;
 
         for (pidx, pe) in bundle.evidence.pages.iter().enumerate() {
             let pw = pe.page_width_pt.max(1.0);
@@ -130,6 +131,11 @@ impl NativePdfProvider {
 
             let paragraphs = merge_lines_to_paragraphs(&line_infos, &v_rules, body_font_size);
             for para in paragraphs {
+                if is_reference_section_heading(&para.text) {
+                    in_references = true;
+                } else if in_references && is_post_reference_heading(&para.text) {
+                    in_references = false;
+                }
                 let raw_label = classify_paragraph_label(
                     pe.page,
                     &para.text,
@@ -138,6 +144,7 @@ impl NativePdfProvider {
                     para.is_bold,
                     body_font_size,
                     para.is_vertical,
+                    in_references,
                 );
                 let mut extra = BTreeMap::new();
                 extra.insert("source".to_string(), json!("native_pdf"));
@@ -362,6 +369,56 @@ fn re_reference_item() -> &'static Regex {
     })
 }
 
+fn re_bibliographic_cue() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)(?:\b(?:19|20)\d{2}\b|\bet\s+al\.?\b|\bdoi\s*:|\bpp?\.\s*\d|\bvol\.?\s*\d|\d+\s*:\s*\d+\s*[-–—]\s*\d+)")
+            .expect("valid bibliographic cue regex")
+    })
+}
+
+fn re_imrad_section_heading() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)^(?:(?:\d+(?:\.\d+){0,2}\.?|[IVX]+\.)\s+)?(?:abstract|summary|introduction|background|methods|materials\s+and\s+methods|patients\s+and\s+methods|experimental(?:\s+section)?|results|results\s+and\s+discussion|discussion|conclusions?|acknowledg(?:e)?ments?|references|bibliography|funding|conflict(?:s)?\s+of\s+interest|ethics\s+statement|data\s+availability|supplementary\s+(?:material|information|data)|appendix(?:\s+[A-Z0-9]+)?)\s*[:.]?$",
+        )
+        .expect("valid imrad section regex")
+    })
+}
+
+fn is_reference_section_heading(text: &str) -> bool {
+    let t = text.trim();
+    if matches!(t, "参考文献") {
+        return true;
+    }
+    let stripped = t
+        .trim_start_matches(|c: char| c.is_ascii_digit() || c == '.' || c.is_whitespace())
+        .trim_end_matches([':', '.'])
+        .trim()
+        .to_ascii_lowercase();
+    matches!(stripped.as_str(), "references" | "bibliography")
+}
+
+fn is_post_reference_heading(text: &str) -> bool {
+    let stripped = text
+        .trim()
+        .trim_start_matches(|c: char| c.is_ascii_digit() || c == '.' || c.is_whitespace())
+        .trim_end_matches([':', '.'])
+        .trim()
+        .to_ascii_lowercase();
+    stripped.starts_with("appendix")
+        || stripped.starts_with("supplementary")
+        || matches!(
+            stripped.as_str(),
+            "acknowledgments" | "acknowledgements" | "funding" | "data availability"
+        )
+}
+
+fn has_bibliographic_cue(text: &str) -> bool {
+    re_bibliographic_cue().is_match(text)
+}
+
 fn re_caption_prefix() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
@@ -440,6 +497,15 @@ fn should_merge_lines(
     {
         return false;
     }
+    let prev_trimmed = prev.text.trim();
+    if re_imrad_section_heading().is_match(prev_trimmed)
+        || (re_numbered_heading().is_match(prev_trimmed)
+            && !prev_trimmed.ends_with('.')
+            && prev_trimmed.len() < 80
+            && !has_bibliographic_cue(prev_trimmed))
+    {
+        return false;
+    }
     let prev_looks_heading = prev.is_bold
         && prev.text.len() < 100
         && !prev.text.ends_with('.')
@@ -450,10 +516,7 @@ fn should_merge_lines(
 
     // Explicit new-block cues (headings, captions, list/reference entries).
     let ct = curr.line.text.trim();
-    if re_starts_new_block().is_match(ct) {
-        return false;
-    }
-    true
+    !re_starts_new_block().is_match(ct)
 }
 
 fn join_paragraph_text(prev: &str, next: &str) -> String {
@@ -539,6 +602,7 @@ fn merge_lines_to_paragraphs(
     paras
 }
 
+#[allow(clippy::too_many_arguments)]
 fn classify_paragraph_label(
     page: i32,
     text: &str,
@@ -547,6 +611,7 @@ fn classify_paragraph_label(
     is_bold: bool,
     body_font_size: f64,
     is_vertical: bool,
+    in_references: bool,
 ) -> &'static str {
     let t = text.trim();
     if is_vertical {
@@ -561,26 +626,12 @@ fn classify_paragraph_label(
         }
         return "footer";
     }
-    let lower = t.to_ascii_lowercase();
-    if matches!(
-        lower.as_str(),
-        "abstract"
-            | "summary"
-            | "references"
-            | "bibliography"
-            | "introduction"
-            | "methods"
-            | "materials and methods"
-            | "results"
-            | "discussion"
-            | "conclusion"
-            | "conclusions"
-            | "acknowledgments"
-            | "acknowledgements"
-    ) || matches!(
-        t,
-        "摘要" | "引言" | "方法" | "结果" | "讨论" | "结论" | "参考文献"
-    ) {
+    if re_imrad_section_heading().is_match(t)
+        || matches!(
+            t,
+            "摘要" | "引言" | "方法" | "结果" | "讨论" | "结论" | "参考文献"
+        )
+    {
         return "paragraph_title";
     }
     if re_formal_figure_or_table().is_match(t)
@@ -590,16 +641,32 @@ fn classify_paragraph_label(
     {
         return "text";
     }
-    if re_reference_item().is_match(t) && t.len() > 25 {
-        return "reference";
-    }
     if page == 1 && bbox.y0 < 0.30 && font_size >= body_font_size * 1.35 && t.len() <= 240 {
         return "doc_title";
+    }
+    if !in_references {
+        if font_size >= body_font_size * 1.15 && t.len() <= 160 && !t.ends_with('.') {
+            return "paragraph_title";
+        }
+        if (is_bold && t.len() <= 120 && !t.ends_with('.'))
+            || (re_numbered_heading().is_match(t) && !t.ends_with('.') && !has_bibliographic_cue(t))
+        {
+            return "paragraph_title";
+        }
+    }
+    if re_reference_item().is_match(t) {
+        let is_bracketed = t.starts_with('[');
+        if (in_references && t.len() > 20)
+            || (is_bracketed && t.len() > 25 && (page >= 2 || has_bibliographic_cue(t)))
+            || (page >= 2 && t.len() > 35 && has_bibliographic_cue(t))
+        {
+            return "reference";
+        }
     }
     if font_size >= body_font_size * 1.15 && t.len() <= 160 && !t.ends_with('.') {
         return "paragraph_title";
     }
-    if (is_bold && t.len() <= 120 && !t.ends_with('.')) || re_numbered_heading().is_match(t) {
+    if is_bold && t.len() <= 120 && !t.ends_with('.') {
         return "paragraph_title";
     }
     "text"

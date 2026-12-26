@@ -42,6 +42,7 @@ const ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT: c_int = 1;
 const SLOT_GET_ERROR_MESSAGE: usize = 2;
 const SLOT_CREATE_ENV: usize = 3;
 const SLOT_CREATE_SESSION: usize = 7;
+const SLOT_CREATE_SESSION_FROM_ARRAY: usize = 8;
 const SLOT_RUN: usize = 9;
 const SLOT_CREATE_SESSION_OPTIONS: usize = 10;
 const SLOT_SET_GRAPH_OPT_LEVEL: usize = 23;
@@ -415,6 +416,11 @@ impl Drop for OnnxBackbone {
     }
 }
 
+enum OnnxModelSource<'a> {
+    Path(&'a Path),
+    Bytes(&'a [u8]),
+}
+
 impl OnnxBackbone {
     pub fn load(model_path: &Path, opts: OnnxOptions) -> Result<Self, BackboneError> {
         if !model_path.is_file() {
@@ -422,6 +428,25 @@ impl OnnxBackbone {
                 model_path.display().to_string(),
             ));
         }
+        Self::load_source(OnnxModelSource::Path(model_path), opts)
+    }
+
+    /// Load an ONNX model directly from in-memory bytes via ORT `CreateSessionFromArray` (zero disk I/O).
+    pub fn load_from_memory(model_bytes: &[u8], opts: OnnxOptions) -> Result<Self, BackboneError> {
+        if model_bytes.is_empty() {
+            return Err(BackboneError::ModelNotFound(
+                "<in-memory ONNX buffer is empty>".to_string(),
+            ));
+        }
+        Self::load_source(OnnxModelSource::Bytes(model_bytes), opts)
+    }
+
+    /// Load the compile-time embedded MobileNetV3-Small visual backbone directly from memory.
+    pub fn load_embedded(opts: OnnxOptions) -> Result<Self, BackboneError> {
+        Self::load_from_memory(crate::EMBEDDED_ARBITER_BACKBONE_ONNX, opts)
+    }
+
+    fn load_source(source: OnnxModelSource<'_>, opts: OnnxOptions) -> Result<Self, BackboneError> {
         let api = OrtApiFns::load(opts.ort_lib_path.as_deref())?;
         let input_name =
             CString::new(opts.input_name.as_str()).map_err(|e| BackboneError::OrtCall {
@@ -489,17 +514,42 @@ impl OnnxBackbone {
                 return Err(e);
             }
 
-            let model_path_os = to_ort_path(model_path)?;
-            let create_sess: unsafe extern "system" fn(
-                *const c_void,
-                *const OrtChar,
-                *const c_void,
-                *mut *mut c_void,
-            ) -> *mut c_void = api.slot(SLOT_CREATE_SESSION);
-            if let Err(e) = api.check_status(
-                create_sess(env, model_path_os.as_ptr(), sess_opts, &mut session),
-                "CreateSession",
-            ) {
+            let create_res = match source {
+                OnnxModelSource::Path(model_path) => {
+                    let model_path_os = to_ort_path(model_path)?;
+                    let create_sess: unsafe extern "system" fn(
+                        *const c_void,
+                        *const OrtChar,
+                        *const c_void,
+                        *mut *mut c_void,
+                    ) -> *mut c_void = api.slot(SLOT_CREATE_SESSION);
+                    api.check_status(
+                        create_sess(env, model_path_os.as_ptr(), sess_opts, &mut session),
+                        "CreateSession",
+                    )
+                }
+                OnnxModelSource::Bytes(model_bytes) => {
+                    let create_sess_mem: unsafe extern "system" fn(
+                        *const c_void,
+                        *const c_void,
+                        usize,
+                        *const c_void,
+                        *mut *mut c_void,
+                    )
+                        -> *mut c_void = api.slot(SLOT_CREATE_SESSION_FROM_ARRAY);
+                    api.check_status(
+                        create_sess_mem(
+                            env,
+                            model_bytes.as_ptr().cast::<c_void>(),
+                            model_bytes.len(),
+                            sess_opts,
+                            &mut session,
+                        ),
+                        "CreateSessionFromArray",
+                    )
+                }
+            };
+            if let Err(e) = create_res {
                 rel_so(sess_opts);
                 rel_env(env);
                 return Err(e);
@@ -1093,5 +1143,23 @@ mod tests {
         assert!(cache.get(2).is_none());
         assert_eq!(cache.get(1).unwrap().data[0], 1.0);
         assert_eq!(cache.get(3).unwrap().data[0], 3.0);
+    }
+
+    #[test]
+    fn embedded_onnx_loads_via_create_session_from_array_when_ort_available() {
+        assert!(!crate::EMBEDDED_ARBITER_BACKBONE_ONNX.is_empty());
+        if probe_ort_library(None).is_none() {
+            return;
+        }
+        let backbone =
+            OnnxBackbone::load_embedded(OnnxOptions::default()).expect("load embedded ONNX");
+        let chw = vec![0.0_f32; 3 * BACKBONE_INPUT_H * BACKBONE_INPUT_W];
+        let feats = backbone
+            .run_chw_batch(&chw, 1, 1)
+            .expect("run embedded ONNX inference");
+        assert_eq!(feats.len(), 1);
+        assert_eq!(feats[0].channels, BACKBONE_CHANNELS);
+        assert_eq!(feats[0].feat_h, BACKBONE_FEAT_H);
+        assert_eq!(feats[0].feat_w, BACKBONE_FEAT_W);
     }
 }

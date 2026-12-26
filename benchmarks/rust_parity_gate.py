@@ -46,7 +46,7 @@ SRC_ROOT = REPO_ROOT / "src"
 if SRC_ROOT.is_dir() and str(SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(SRC_ROOT))
 
-DEFAULT_MODEL_DIR = REPO_ROOT / "src" / "paperforge_ocr" / "arbiter" / "models"
+DEFAULT_MODEL_DIR = REPO_ROOT / "models" / "arbiter"
 DEFAULT_PROMO_DIR = REPO_ROOT / "build" / "promo_cache"
 DEFAULT_TARGET_DIR = REPO_ROOT / "target"
 DEFAULT_TMP_DIR = REPO_ROOT / "rust" / "target" / "gate_tmp"

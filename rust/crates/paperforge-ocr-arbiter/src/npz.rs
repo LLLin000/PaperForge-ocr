@@ -1084,8 +1084,7 @@ mod tests {
     #[test]
     fn loads_real_arbiter_bundle_all_119_keys() {
         let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let npz_path =
-            manifest_dir.join("../../../src/paperforge_ocr/arbiter/models/ocr_arbiter_heads.npz");
+        let npz_path = manifest_dir.join("../../../models/arbiter/ocr_arbiter_heads.npz");
         if !npz_path.is_file() {
             return;
         }

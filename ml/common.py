@@ -22,7 +22,7 @@ ML_DIR = Path(__file__).resolve().parent
 REPO_ROOT = ML_DIR.parent
 DEFAULT_DATA_DIR = ML_DIR / "data"
 DEFAULT_OUTPUT_DIR = ML_DIR / "outputs"
-DEFAULT_MODELS_DIR = REPO_ROOT / "src" / "paperforge_ocr" / "arbiter" / "models"
+DEFAULT_MODELS_DIR = REPO_ROOT / "models" / "arbiter"
 
 
 def _env_path(name: str, default: Path | None = None) -> Path | None:

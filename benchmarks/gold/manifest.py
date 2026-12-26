@@ -82,10 +82,9 @@ def _git_info(repo_root: Path = REPO_ROOT) -> dict[str, Any]:
 
 
 def _safe_load_engine_info() -> dict[str, Any]:
-    if str(SRC_ROOT) not in sys.path:
-        sys.path.insert(0, str(SRC_ROOT))
-    engine_manifest_path = SRC_ROOT / "paperforge_ocr" / "engine_manifest.json"
-    arbiter_manifest_path = SRC_ROOT / "paperforge_ocr" / "arbiter" / "models" / "manifest.json"
+    models_root = REPO_ROOT / "models"
+    engine_manifest_path = models_root / "engine_manifest.json"
+    arbiter_manifest_path = models_root / "arbiter" / "manifest.json"
 
     engine_manifest: dict[str, Any] = {}
     if engine_manifest_path.is_file():

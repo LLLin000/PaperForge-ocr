@@ -259,12 +259,19 @@ fn parse_engine_flag(
         "--arbiter" => {
             let val = args
                 .get(*idx + 1)
-                .ok_or_else(|| "--arbiter requires hybrid|geom_only|off".to_string())?;
+                .ok_or_else(|| "--arbiter requires hybrid|off".to_string())?;
             match val.as_str() {
-                "hybrid" | "geom_only" | "off" => engine.arbiter_mode = val.clone(),
+                "hybrid" | "model" => engine.arbiter_mode = "hybrid".to_string(),
+                "off" => engine.arbiter_mode = "off".to_string(),
+                "geom_only" => {
+                    eprintln!(
+                        "warning: --arbiter geom_only is retired; running with embedded ML arbiter (hybrid)"
+                    );
+                    engine.arbiter_mode = "hybrid".to_string();
+                }
                 other => {
                     return Err(format!(
-                        "Invalid --arbiter `{other}`; expected hybrid, geom_only, or off"
+                        "Invalid --arbiter `{other}`; expected hybrid (or model) or off"
                     ));
                 }
             }
@@ -753,14 +760,11 @@ fn resolve_arbiter_model_dir(explicit: Option<&Path>) -> Option<PathBuf> {
             return Some(ed.clone());
         }
         candidates.push(ed.join("manifest.json"));
+        candidates.push(ed.join("models/arbiter/manifest.json"));
         candidates.push(ed.join("models/manifest.json"));
     }
-    candidates.push(PathBuf::from(
-        "src/paperforge_ocr/arbiter/models/manifest.json",
-    ));
-    candidates.push(PathBuf::from(
-        "../src/paperforge_ocr/arbiter/models/manifest.json",
-    ));
+    candidates.push(PathBuf::from("models/arbiter/manifest.json"));
+    candidates.push(PathBuf::from("../models/arbiter/manifest.json"));
 
     for cand in candidates {
         if cand.is_file() {
@@ -779,6 +783,25 @@ fn resolve_arbiter_model_dir(explicit: Option<&Path>) -> Option<PathBuf> {
         }
     }
     None
+}
+
+fn load_arbiter_heads(explicit: Option<&Path>) -> Result<ArbiterHeads, String> {
+    if let Some(dir) = explicit {
+        let npz_path = dir.join("ocr_arbiter_heads.npz");
+        return ArbiterHeads::load_npz(&npz_path).map_err(|e| {
+            format!(
+                "failed to load arbiter heads from {}: {e}",
+                npz_path.display()
+            )
+        });
+    }
+    if let Some(model_dir) = resolve_arbiter_model_dir(None) {
+        let npz_path = model_dir.join("ocr_arbiter_heads.npz");
+        if let Ok(heads) = ArbiterHeads::load_npz(&npz_path) {
+            return Ok(heads);
+        }
+    }
+    ArbiterHeads::load_embedded().map_err(|e| format!("failed to load embedded arbiter heads: {e}"))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -931,49 +954,50 @@ fn run_layers_3_to_5(
         return Ok(PipelineExit::Cancelled);
     }
 
-    // ── L4: Optional Arbiter ML scoring + Grouping + Captions + Conflict Resolution + Writeback + post_match_normalize
+    // ── L4: Embedded/Disk Arbiter ML scoring + Grouping + Captions + Conflict Resolution + Writeback + post_match_normalize
     let t_l4 = Instant::now();
     let mut decisions: Vec<DecisionRecord> = Vec::new();
-    let mut effective_arbiter_mode = engine.arbiter_mode.clone();
+    let effective_arbiter_mode = engine.arbiter_mode.clone();
 
-    if engine.arbiter_mode == "hybrid" && !pre_blocks.is_empty() {
-        match resolve_arbiter_model_dir(engine.model_dir.as_deref()) {
-            Some(model_dir) => {
-                let npz_path = model_dir.join("ocr_arbiter_heads.npz");
-                match ArbiterHeads::load_npz(&npz_path) {
-                    Ok(heads) => {
-                        let seam1_feats: Vec<Vec<f32>> =
-                            extract_seam1_block_features(&pre_blocks, None, None)
-                                .into_iter()
-                                .map(|row| row.to_vec())
-                                .collect();
-                        let _mc_feats = extract_meta_callout_features(&pre_blocks, None, None);
-                        if let Ok(HeadOutput::Multiclass { probs }) =
-                            heads.predict_head("seam1_role", &seam1_feats)
-                        {
-                            for (blk, row_p) in pre_blocks.iter_mut().zip(probs.iter()) {
-                                if let Some((best_idx, &best_p)) =
-                                    row_p.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1))
-                                {
-                                    if best_p > blk.role_confidence as f32 {
-                                        blk.role_confidence = best_p as f64;
-                                    }
-                                    if best_p >= 0.90 && blk.role_source.is_empty() {
-                                        blk.role_source = format!("arbiter_seam1_c{best_idx}");
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        degradations.push(format!("arbiter_npz_load_failed:{e}"));
-                        effective_arbiter_mode = "geom_only".to_string();
-                    }
-                }
+    if engine.arbiter_mode != "off" && !pre_blocks.is_empty() {
+        let heads = load_arbiter_heads(engine.model_dir.as_deref())?;
+        let struct_feats = extract_seam1_block_features(&pre_blocks, None, None);
+        let seam1_rows: Vec<Vec<f32>> = if let Some(tfidf) = heads.tfidf_svd.get("seam1_role") {
+            pre_blocks
+                .iter()
+                .zip(struct_feats.iter())
+                .map(|(blk, sf)| {
+                    let mut row = Vec::with_capacity(sf.len() + tfidf.n_comp);
+                    row.extend_from_slice(sf);
+                    row.extend_from_slice(&tfidf.transform_one(&blk.text));
+                    row
+                })
+                .collect()
+        } else {
+            struct_feats.into_iter().map(|r| r.to_vec()).collect()
+        };
+        let _mc_feats = extract_meta_callout_features(&pre_blocks, None, None);
+        let probs = match heads.predict_head("seam1_role", &seam1_rows) {
+            Ok(HeadOutput::Multiclass { probs }) => probs,
+            Ok(other) => {
+                return Err(format!(
+                    "unexpected output kind from seam1_role head: {other:?}"
+                ));
             }
-            None => {
-                degradations.push("arbiter_models_not_found_fallback_geom_only".to_string());
-                effective_arbiter_mode = "geom_only".to_string();
+            Err(e) => {
+                return Err(format!("seam1_role arbiter inference failed: {e}"));
+            }
+        };
+        for (blk, row_p) in pre_blocks.iter_mut().zip(probs.iter()) {
+            if let Some((best_idx, &best_p)) =
+                row_p.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1))
+            {
+                if best_p > blk.role_confidence as f32 {
+                    blk.role_confidence = best_p as f64;
+                }
+                if best_p >= 0.90 && blk.role_source.is_empty() {
+                    blk.role_source = format!("arbiter_seam1_c{best_idx}");
+                }
             }
         }
     }

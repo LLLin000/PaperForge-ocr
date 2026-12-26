@@ -835,6 +835,15 @@ impl ArbiterHeads {
         Self::from_archive(&archive)
     }
 
+    pub fn load_npz_bytes(bytes: &[u8]) -> Result<Self, HeadError> {
+        let archive = NpzArchive::from_bytes(bytes.to_vec())?;
+        Self::from_archive(&archive)
+    }
+
+    pub fn load_embedded() -> Result<Self, HeadError> {
+        Self::load_npz_bytes(crate::EMBEDDED_ARBITER_HEADS_NPZ)
+    }
+
     pub fn from_archive(archive: &NpzArchive) -> Result<Self, HeadError> {
         let mut lgbm_heads = BTreeMap::new();
         for &name in LGBM_TASK_NAMES {
@@ -960,9 +969,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn loads_embedded_arbiter_heads_without_disk_io() {
+        let heads = ArbiterHeads::load_embedded().expect("load embedded heads");
+        assert_eq!(heads.npz_key_count, 119);
+        assert_eq!(heads.lgbm_heads.len(), 12);
+        assert_eq!(heads.mlp_heads.len(), 2);
+        assert_eq!(heads.tfidf_svd.len(), 2);
+        assert!(heads.mc_stacker.is_some());
+        assert_eq!(heads.loaded_head_names().len(), 15);
+    }
+
+    #[test]
     fn loads_all_arbiter_heads_and_evaluates_smoke() {
         let npz_path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../src/paperforge_ocr/arbiter/models/ocr_arbiter_heads.npz");
+            .join("../../../models/arbiter/ocr_arbiter_heads.npz");
         if !npz_path.is_file() {
             return;
         }

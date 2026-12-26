@@ -864,4 +864,80 @@ mod tests {
             .text
             .contains("pipeline across born-digital"));
     }
+
+    #[test]
+    fn native_pdf_imrad_numbered_headings_never_misclassified_as_reference() {
+        let mk_line = |text: &str, y0: f64, y1: f64| PdfLineEvidence {
+            page: 1,
+            text: text.to_string(),
+            bbox: SpaceBBox::new(0.1, y0, 0.9, y1, CoordinateSpace::PageNormalized).unwrap(),
+            source_bbox_pdf: None,
+            direction: [1.0, 0.0],
+            source: "pdf_span_line".to_string(),
+        };
+        let mk_span = |text: &str, y0: f64, y1: f64, size: f64, bold: bool| PdfCharSpan {
+            text: text.to_string(),
+            size,
+            font: "Helvetica".to_string(),
+            flags: 0,
+            color: 0,
+            bbox: Some(SpaceBBox::new(0.1, y0, 0.9, y1, CoordinateSpace::PageNormalized).unwrap()),
+            direction: Some([1.0, 0.0]),
+            wmode: 0,
+            is_bold: bold,
+            is_italic: false,
+        };
+        let bundle = CachedEvidenceBundle {
+            evidence: DocumentEvidence {
+                doc_id: "imrad".to_string(),
+                pages: vec![PageEvidence {
+                    page: 1,
+                    page_width_pt: 612.0,
+                    page_height_pt: 792.0,
+                    rotation: 0,
+                    spans_by_block: Default::default(),
+                    lines: vec![
+                        mk_line("1. Introduction", 0.12, 0.135),
+                        mk_line("Immune checkpoint blockade improves survival in NSCLC.", 0.142, 0.157),
+                        mk_line("2. Methods and Patient Cohort Overview", 0.20, 0.215),
+                        mk_line("We analyzed 240 patients treated between baseline and follow-up.", 0.222, 0.237),
+                        mk_line("3. Results", 0.28, 0.295),
+                        mk_line("Median overall survival reached 21.4 months with HR 0.62.", 0.302, 0.317),
+                        mk_line("References", 0.45, 0.465),
+                        mk_line("1. Smith J, Doe A. Checkpoint therapy in NSCLC. Nature Medicine. 2023;29:812-820.", 0.48, 0.495),
+                    ],
+                    vector_layout: None,
+                    visual_feature_ref: None,
+                }],
+                blueprint: DocumentBlueprint::default(),
+                native_hints: PdfNativeHints::default(),
+            },
+            page_spans: vec![vec![
+                mk_span("1. Introduction", 0.12, 0.135, 11.0, false),
+                mk_span("Immune checkpoint blockade improves survival in NSCLC.", 0.142, 0.157, 11.0, false),
+                mk_span("2. Methods and Patient Cohort Overview", 0.20, 0.215, 11.0, false),
+                mk_span("We analyzed 240 patients treated between baseline and follow-up.", 0.222, 0.237, 11.0, false),
+                mk_span("3. Results", 0.28, 0.295, 11.0, false),
+                mk_span("Median overall survival reached 21.4 months with HR 0.62.", 0.302, 0.317, 11.0, false),
+                mk_span("References", 0.45, 0.465, 11.0, false),
+                mk_span("1. Smith J, Doe A. Checkpoint therapy in NSCLC. Nature Medicine. 2023;29:812-820.", 0.48, 0.495, 10.0, false),
+            ]],
+            page_images: vec![vec![]],
+        };
+        let raw = NativePdfProvider::new().from_evidence("imrad", &bundle);
+        let labels: Vec<(&str, &str)> = raw.pages[0]
+            .blocks
+            .iter()
+            .map(|b| (b.text.as_str(), b.raw_label.as_str()))
+            .collect();
+        assert_eq!(labels.len(), 8, "unexpected blocks: {labels:?}");
+        assert_eq!(labels[0].1, "paragraph_title");
+        assert_eq!(labels[1].1, "text");
+        assert_eq!(labels[2].1, "paragraph_title");
+        assert_eq!(labels[3].1, "text");
+        assert_eq!(labels[4].1, "paragraph_title");
+        assert_eq!(labels[5].1, "text");
+        assert_eq!(labels[6].1, "paragraph_title");
+        assert_eq!(labels[7].1, "reference");
+    }
 }

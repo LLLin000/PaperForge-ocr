@@ -9,18 +9,17 @@ use sha2::{Digest, Sha256};
 
 use crate::bundle::CoreError;
 
-/// Embedded copy of `src/paperforge_ocr/engine_manifest.json` (zero drift).
-pub const ENGINE_MANIFEST_JSON: &str =
-    include_str!("../../../../src/paperforge_ocr/engine_manifest.json");
+/// Embedded copy of `models/engine_manifest.json` (zero drift).
+pub const ENGINE_MANIFEST_JSON: &str = include_str!("../../../../models/engine_manifest.json");
 
-/// Single file entry in `arbiter/models/manifest.json`.
+/// Single file entry in `models/arbiter/manifest.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelFileEntry {
     pub size_bytes: u64,
     pub sha256: String,
 }
 
-/// Parsed model bundle manifest (`arbiter/models/manifest.json`).
+/// Parsed model bundle manifest (`models/arbiter/manifest.json`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ModelManifest {
     pub schema_version: u32,
@@ -56,6 +55,11 @@ pub fn load_engine_manifest_json() -> Result<serde_json::Value, CoreError> {
     Ok(serde_json::from_str(ENGINE_MANIFEST_JSON)?)
 }
 
+/// Parse a model bundle manifest from raw JSON text (e.g. embedded bytes).
+pub fn parse_model_manifest_str(raw: &str) -> Result<ModelManifest, CoreError> {
+    Ok(serde_json::from_str(raw)?)
+}
+
 /// Load a model bundle manifest from `manifest.json` or a directory containing it.
 pub fn load_model_manifest(manifest_path: &Path) -> Result<ModelManifest, CoreError> {
     let target = if manifest_path.is_dir() {
@@ -67,8 +71,68 @@ pub fn load_model_manifest(manifest_path: &Path) -> Result<ModelManifest, CoreEr
         path: target,
         source,
     })?;
-    let manifest: ModelManifest = serde_json::from_str(&raw)?;
-    Ok(manifest)
+    parse_model_manifest_str(&raw)
+}
+
+/// Verify an in-memory model bundle (e.g. `include_bytes!`-embedded assets) against `manifest`.
+pub fn verify_model_bundle_bytes(
+    manifest: &ModelManifest,
+    files: &[(&str, &[u8])],
+    source_label: &str,
+) -> ModelVerificationReport {
+    let by_name: BTreeMap<&str, &[u8]> = files.iter().copied().collect();
+    let mut results = Vec::with_capacity(manifest.files.len());
+    let mut all_ok = true;
+
+    for (name, expected) in &manifest.files {
+        let Some(&bytes) = by_name.get(name.as_str()) else {
+            all_ok = false;
+            results.push(ModelFileVerification {
+                name: name.clone(),
+                expected_size_bytes: expected.size_bytes,
+                actual_size_bytes: None,
+                expected_sha256: expected.sha256.clone(),
+                actual_sha256: None,
+                ok: false,
+                reason: Some("missing_file".to_string()),
+            });
+            continue;
+        };
+        let actual_size = bytes.len() as u64;
+        let mut hasher = Sha256::new();
+        hasher.update(bytes);
+        let actual_sha = hex::encode(hasher.finalize());
+
+        let size_ok = actual_size == expected.size_bytes;
+        let sha_ok = actual_sha.eq_ignore_ascii_case(&expected.sha256);
+        let ok = size_ok && sha_ok;
+        let reason = if ok {
+            None
+        } else if !size_ok {
+            Some("size_mismatch".to_string())
+        } else {
+            Some("sha256_mismatch".to_string())
+        };
+        if !ok {
+            all_ok = false;
+        }
+        results.push(ModelFileVerification {
+            name: name.clone(),
+            expected_size_bytes: expected.size_bytes,
+            actual_size_bytes: Some(actual_size),
+            expected_sha256: expected.sha256.clone(),
+            actual_sha256: Some(actual_sha),
+            ok,
+            reason,
+        });
+    }
+
+    ModelVerificationReport {
+        bundle_version: manifest.bundle_version.clone(),
+        model_dir: source_label.to_string(),
+        ok: all_ok,
+        files: results,
+    }
 }
 
 /// Verify every file listed in `manifest.json` against `model_dir` (exact size + SHA-256).

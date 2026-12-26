@@ -2,7 +2,7 @@
 
 Offline ML pipeline for training, evaluating, and exporting the lightweight
 ONNX + pure-NumPy OCR Arbiter bundle shipped in
-`src/paperforge_ocr/arbiter/models/`.
+`models/arbiter/`.
 
 > **Runtime vs. Training Dependencies:** Production inference in `paperforge-ocr`
 > requires only `numpy` and `onnxruntime` (zero `torch`, `torchvision`,
@@ -31,7 +31,7 @@ All scripts accept standard CLI flags (`--vault-ocr-dir`, `--pdf-root`, `--db-pa
 | `PFOCR_DB_PATH` | `--db-path` | Optional SQLite metadata index (`paperforge.db`) | `ml/data/vault/.paperforge/indexes/paperforge.db` |
 | `PFOCR_DATA_DIR` | `--data-dir` | Private split manifests and teacher JSONL directory | `ml/data/` |
 | `PFOCR_OUTPUT_DIR` | `--output-dir` | Benchmark, audit, and preview output directory | `ml/outputs/` |
-| `PFOCR_MODELS_DIR` | `--models-dir` | Export destination for ONNX/NPZ/manifest bundle | `src/paperforge_ocr/arbiter/models/` |
+| `PFOCR_MODELS_DIR` | `--models-dir` | Export destination for ONNX/NPZ/manifest bundle | `models/arbiter/` |
 
 ## 3. Directory Layout
 
