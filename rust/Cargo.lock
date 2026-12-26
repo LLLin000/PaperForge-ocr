@@ -312,7 +312,7 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
 name = "paperforge-ocr-arbiter"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "flate2",
  "libloading",
@@ -322,7 +322,7 @@ dependencies = [
 
 [[package]]
 name = "paperforge-ocr-assoc"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "paperforge-ocr-ir",
  "regex",
@@ -332,7 +332,7 @@ dependencies = [
 
 [[package]]
 name = "paperforge-ocr-cli"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "paperforge-ocr-arbiter",
  "paperforge-ocr-assoc",
@@ -349,7 +349,7 @@ dependencies = [
 
 [[package]]
 name = "paperforge-ocr-core"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "hex",
  "serde",
@@ -360,7 +360,7 @@ dependencies = [
 
 [[package]]
 name = "paperforge-ocr-evidence"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "libloading",
  "paperforge-ocr-core",
@@ -372,7 +372,7 @@ dependencies = [
 
 [[package]]
 name = "paperforge-ocr-export"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "flate2",
  "paperforge-ocr-core",
@@ -386,7 +386,7 @@ dependencies = [
 
 [[package]]
 name = "paperforge-ocr-ir"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -395,7 +395,7 @@ dependencies = [
 
 [[package]]
 name = "paperforge-ocr-layout"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "paperforge-ocr-ir",
  "regex",
@@ -404,7 +404,7 @@ dependencies = [
 
 [[package]]
 name = "paperforge-ocr-providers"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "flate2",
  "paperforge-ocr-core",
@@ -420,7 +420,7 @@ dependencies = [
 
 [[package]]
 name = "paperforge-ocr-semantics"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "paperforge-ocr-ir",
  "paperforge-ocr-layout",
